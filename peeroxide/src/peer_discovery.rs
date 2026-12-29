@@ -189,32 +189,38 @@ async fn do_refresh(
     let mut problems = Vec::new();
 
     if config.is_server {
-        // Run topic-announce and self-announce on hash(pk) in parallel.
+        // Announce the topic and self-announce on hash(pk).
         // - Self-announce stores ForwardEntries on hash(pk)-close nodes,
         //   making them PEER_HANDSHAKE FE-holders for receivers' Phase 2
         //   (query_find_peer in connect_with_nodes).
         // - Topic-announce stores peer records on topic-close nodes, which
         //   are returned by `lookup(topic)` to discover this peer.
-        // Both are independent queries and parallelizing halves refresh
-        // latency on first start (which matters for short test windows).
         //
-        // On first refresh `current_relay_addresses` is empty — the topic
-        // record then carries no relay hints; receivers fall through Phase 1
-        // immediately into Phase 2 which queries FE-holders directly via
-        // FIND_PEER on hash(pk). On subsequent refreshes the prior cycle's
-        // self-announce will have populated `current_relay_addresses` from
-        // the hash(pk) acker set, which the topic-announce then propagates.
-        // Mirrors Node's `Announcer.relayAddresses` semantics.
+        // The topic record carries `current_relay_addresses`: the hash(pk)
+        // ackers of the last self-announce (Node's `Announcer.relayAddresses`).
+        // With them a receiver hand-shakes through a relay at once (Phase 1);
+        // without them it must first walk FIND_PEER on hash(pk) (Phase 2),
+        // about 5 s on the public network.
         let pk_target = hash(&key_pair.public_key);
-        let topic_relays: Vec<Ipv4Peer> = if relay_addresses.is_empty() {
+        let mut topic_relays: Vec<Ipv4Peer> = if relay_addresses.is_empty() {
             dht.current_relay_addresses()
         } else {
             relay_addresses.to_vec()
         };
 
-        let topic_announce = dht.announce(config.topic, key_pair, &topic_relays);
-        let self_announce = dht.announce(pk_target, key_pair, relay_addresses);
-        let (topic_res, self_res) = tokio::join!(topic_announce, self_announce);
+        // No relays known yet (the first refresh): self-announce first and put
+        // the relays it yields in the topic record, as hyperswarm listens
+        // before it announces a topic. Later refreshes reuse the last
+        // relays, so both announces run in parallel.
+        let (topic_res, self_res) = if topic_relays.is_empty() {
+            let self_res = dht.announce(pk_target, key_pair, relay_addresses).await;
+            topic_relays = dht.current_relay_addresses();
+            (dht.announce(config.topic, key_pair, &topic_relays).await, self_res)
+        } else {
+            let topic_announce = dht.announce(config.topic, key_pair, &topic_relays);
+            let self_announce = dht.announce(pk_target, key_pair, relay_addresses);
+            tokio::join!(topic_announce, self_announce)
+        };
 
         // An announce that no node confirmed taking is not known stored: it
         // failed, as Node's does ("Too few nodes responded").
