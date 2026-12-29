@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 #![deny(clippy::all)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -134,6 +134,9 @@ pub(crate) struct Query {
 
     inflight: usize,
     slowdown: bool,
+    /// In-flight phase-1 requests that went unanswered once (dht-rpc `_slow`), by address. They
+    /// don't hold a concurrency slot, and the query may finish without them.
+    slow: HashSet<String>,
     /// Successful replies received.
     pub successes: u32,
     /// Error / timeout replies received.
@@ -186,6 +189,7 @@ impl Query {
             commit,
             inflight: 0,
             slowdown: false,
+            slow: HashSet::new(),
             successes: 0,
             errors: 0,
             from_table: false,
@@ -296,6 +300,7 @@ impl Query {
         }
 
         let addr = format!("{}:{}", data.from.host, data.from.port);
+        self.slow.remove(&addr); // dht-rpc `_dec`
         self.seen.insert(addr, SeenState::Done);
 
         if self.committing {
@@ -375,6 +380,7 @@ impl Query {
             _ => vec![],
         };
 
+        self.slow.remove(&addr); // dht-rpc `_dec`
         self.seen.insert(addr, SeenState::Down);
 
         // Build DOWN_HINT requests to each referrer.
@@ -393,6 +399,19 @@ impl Query {
         }
 
         requests
+    }
+
+    /// A phase-1 request to `to` was resent after going unanswered (dht-rpc `_oncycle`): count it as
+    /// slow, so one more node is asked meanwhile.
+    pub(crate) fn on_cycle(&mut self, to: &Ipv4Peer) -> Vec<QueryRequest> {
+        if self.finished || self.committing {
+            return vec![];
+        }
+        let addr = format!("{}:{}", to.host, to.port);
+        if !matches!(self.seen.get(&addr), Some(SeenState::Pending(_))) || !self.slow.insert(addr) {
+            return vec![];
+        }
+        self.read_more()
     }
 
     /// Called when a commit-phase request completes (response or timeout).
@@ -426,7 +445,7 @@ impl Query {
             3_usize.min(self.concurrency)
         } else {
             self.concurrency
-        };
+        } + self.slow.len(); // slow requests don't hold a slot (dht-rpc `_readMore`)
 
         let mut requests = Vec::new();
 
@@ -464,8 +483,10 @@ impl Query {
             return requests;
         }
 
-        // All pending drained — check finish condition.
-        if self.inflight == 0 {
+        // All pending drained — check finish condition: nothing in flight, or
+        // every request still waited on is slow and the result is full
+        // (dht-rpc `_readMore`).
+        if self.inflight == 0 || (self.slow.len() == self.inflight && self.closest_replies.len() >= self.k) {
             // Fallback: if we got very few successes and haven't queried the
             // routing table yet, try populating from it.
             if !self.from_table && self.successes < self.k as u32 / 4 {
@@ -1026,5 +1047,58 @@ mod tests {
         let result =
             resolve_bootstrap_nodes(&["doesnotexist.invalid:1234".to_string()]).await;
         assert!(result.is_empty());
+    }
+
+    // ── slow requests (dht-rpc `_slow` / `_oncycle`) ──────────────────────────
+
+    fn sent_to(reqs: &[QueryRequest]) -> Vec<Ipv4Peer> {
+        reqs.iter()
+            .filter_map(|r| match r {
+                QueryRequest::Query(p) => Some(p.to.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_resent_request_frees_one_slot_once() {
+        let (mut q, _rx) = make_query([0u8; 32]); // concurrency 3
+        let nodes: Vec<(String, u16)> = (1..=6).map(|p| ("127.0.0.1".to_string(), p)).collect();
+        q.add_nodes(&nodes);
+        let first = sent_to(&q.poll_requests());
+        assert_eq!(first.len(), 3);
+
+        // A resent request no longer holds its slot: one more node is asked.
+        assert_eq!(sent_to(&q.on_cycle(&first[0])).len(), 1);
+        // Resent again, or a node never asked: nothing more.
+        assert!(q.on_cycle(&first[0]).is_empty());
+        assert!(q.on_cycle(&peer("127.0.0.1", 999)).is_empty());
+    }
+
+    #[test]
+    fn test_finishes_when_only_slow_requests_are_left_and_result_is_full() {
+        let (mut q, mut rx) = make_query_with_k([0u8; 32], 1);
+        q.add_nodes(&[("127.0.0.1".to_string(), 1)]);
+        let sent = sent_to(&q.poll_requests());
+        assert_eq!(sent.len(), 1);
+        q.push_closest(reply_with_id([1u8; 32], 9)); // a full result (k = 1)
+        assert!(!q.is_finished(), "a request is still in flight");
+
+        // The only request left is slow: the query need not wait for it.
+        q.on_cycle(&sent[0]);
+        assert!(q.is_finished());
+        assert!(rx.try_recv().is_ok(), "the result was not sent");
+    }
+
+    #[test]
+    fn test_a_slow_request_that_ends_stops_counting() {
+        let (mut q, _rx) = make_query([0u8; 32]);
+        let nodes: Vec<(String, u16)> = (1..=6).map(|p| ("127.0.0.1".to_string(), p)).collect();
+        q.add_nodes(&nodes);
+        let first = sent_to(&q.poll_requests());
+        q.on_cycle(&first[0]);
+        assert_eq!(q.slow.len(), 1);
+        q.on_timeout(&first[0]);
+        assert!(q.slow.is_empty());
     }
 }

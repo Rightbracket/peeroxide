@@ -803,6 +803,9 @@ impl DhtNode {
 
                 _ = tokio::time::sleep_until(timeout_at) => {
                     let timeouts = self.io.check_timeouts();
+                    for (tid, to) in self.io.take_cycled() {
+                        self.handle_cycle(tid, &to);
+                    }
                     for evt in timeouts {
                         self.handle_timeout(evt);
                     }
@@ -1340,6 +1343,29 @@ impl DhtNode {
                     }
                 }
             }
+        }
+    }
+
+    /// A query request went unanswered once and was resent (dht-rpc `_oncycle`): its query may
+    /// ask one more node meanwhile, and may finish without waiting for it.
+    fn handle_cycle(&mut self, tid: u16, to: &crate::messages::Ipv4Peer) {
+        let Some(&(query_id, false)) = self.tid_to_query.get(&tid) else {
+            return;
+        };
+        let reqs = self
+            .active_queries
+            .get_mut(&query_id)
+            .map(|q| q.on_cycle(to))
+            .unwrap_or_default();
+        self.dispatch_query_requests(query_id, reqs);
+        if self
+            .active_queries
+            .get(&query_id)
+            .map(|q| q.is_finished())
+            .unwrap_or(false)
+        {
+            self.active_queries.remove(&query_id);
+            self.on_query_removed(query_id);
         }
     }
 

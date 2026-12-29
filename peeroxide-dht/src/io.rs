@@ -294,6 +294,9 @@ pub struct Io {
     server_rx: tokio::sync::mpsc::UnboundedReceiver<Datagram>,
     inflight: Vec<InflightEntry>,
     congestion: CongestionWindow,
+    /// Requests `check_timeouts` resent since the last `take_cycled`, with their
+    /// destination (dht-rpc's `oncycle`), so queries can count them as slow.
+    cycled: Vec<(u16, Ipv4Peer)>,
     pending: VecDeque<PendingSend>,
     tid: u16,
     secrets: Option<[[u8; 32]; 2]>,
@@ -337,6 +340,7 @@ impl Io {
             server_rx,
             inflight: Vec::new(),
             congestion: CongestionWindow::new(config.max_window),
+            cycled: Vec::new(),
             pending: VecDeque::new(),
             tid,
             secrets: None,
@@ -457,6 +461,7 @@ impl Io {
         // Process retries first (in-place, no index shifts).
         for &i in &retry_indices {
             self.stats.retries += 1;
+            self.cycled.push((self.inflight[i].tid, self.inflight[i].to.clone()));
             self.send_inflight_at(i);
         }
 
@@ -477,6 +482,11 @@ impl Io {
             });
         }
         events
+    }
+
+    /// The requests resent since the last call (see `cycled`).
+    pub(crate) fn take_cycled(&mut self) -> Vec<(u16, Ipv4Peer)> {
+        std::mem::take(&mut self.cycled)
     }
 
     /// Create an outgoing request.
