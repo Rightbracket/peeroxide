@@ -848,7 +848,11 @@ impl HyperDhtHandle {
         let mut acknowledged = 0;
         let mut accepted_relays: Vec<RelayInfo> = Vec::new();
 
-        for reply in &replies {
+        // Every commit goes out at once, as Node's query `_flush` sends them, rather than one round trip after
+        // another; the acks are then read in reply order, so `acknowledged` and the first three relays are the
+        // same as with sequential commits. Dropping the set (a cancelled announce) stops waiting for the acks.
+        let mut commits: tokio::task::JoinSet<(usize, bool)> = tokio::task::JoinSet::new();
+        for (index, reply) in replies.iter().enumerate() {
             closest_nodes.push(reply.from.clone());
 
             let token = match &reply.token {
@@ -888,24 +892,37 @@ impl HyperDhtHandle {
             };
             let ann_bytes = encode_announce_to_bytes(&ann)?;
 
-            let ack = self
-                .dht
-                .request(
-                    UserRequestParams {
-                        token: Some(token),
-                        command: ANNOUNCE,
-                        target: Some(target),
-                        value: Some(ann_bytes),
-                        timeout_ms: None,
-                        retries: None,
-                    },
-                    &reply.from.host,
-                    reply.from.port,
-                )
-                .await;
-            // A node that did not take the announce is no relay for it, as
-            // Node's `Announcer._commit` returns on `res.error !== 0`.
-            if !matches!(ack, Ok(ref r) if r.error == 0) {
+            let dht = self.dht.clone();
+            let (host, port) = (reply.from.host.clone(), reply.from.port);
+            commits.spawn(async move {
+                let ack = dht
+                    .request(
+                        UserRequestParams {
+                            token: Some(token),
+                            command: ANNOUNCE,
+                            target: Some(target),
+                            value: Some(ann_bytes),
+                            timeout_ms: None,
+                            retries: None,
+                        },
+                        &host,
+                        port,
+                    )
+                    .await;
+                // A node that did not take the announce is no relay for it, as
+                // Node's `Announcer._commit` returns on `res.error !== 0`.
+                (index, matches!(ack, Ok(ref r) if r.error == 0))
+            });
+        }
+
+        let mut acked = vec![false; replies.len()];
+        while let Some(done) = commits.join_next().await {
+            if let Ok((index, ok)) = done {
+                acked[index] = ok;
+            }
+        }
+        for (index, reply) in replies.iter().enumerate() {
+            if !acked[index] {
                 continue;
             }
             acknowledged += 1;
