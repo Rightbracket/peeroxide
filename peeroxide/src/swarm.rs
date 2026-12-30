@@ -7,11 +7,13 @@ use rand::Rng;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use libudx::{RuntimeHandle, UdxRuntime, UdxSocket, UdxStream};
 use peeroxide_dht::crypto::hash;
-use peeroxide_dht::holepuncher::{HolepunchEvent, Holepuncher};
+use peeroxide_dht::holepuncher::{
+    HolepunchEvent, Holepuncher, PunchKind, RandomPunchTurn, RandomPunchTurns,
+};
 use peeroxide_dht::hyperdht::{
     self, HyperDhtConfig, HyperDhtError, HyperDhtHandle, KeyPair, PeerConnection, ServerEvent,
     StreamLimits,
@@ -19,7 +21,7 @@ use peeroxide_dht::hyperdht::{
 use peeroxide_dht::hyperdht_messages::{
     encode_handshake_to_bytes, encode_holepunch_msg_to_bytes, HandshakeMessage, HolepunchInfo,
     HolepunchMessage, HolepunchPayload, NoisePayload, RelayThroughInfo, SecretStreamInfo, UdxInfo,
-    ERROR_NONE, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
+    ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
     MODE_FROM_RELAY, MODE_FROM_SECOND_RELAY, MODE_FROM_SERVER, MODE_REPLY,
 };
 use peeroxide_dht::messages::Ipv4Peer;
@@ -50,8 +52,17 @@ const DEFAULT_MAX_PEERS: usize = 64;
 pub const MIN_STREAM_LIMIT: u32 = 64 * 1024;
 const DEFAULT_MAX_PARALLEL: usize = 3;
 
+/// How long a passive holepunch waits for the client to begin punching, or to
+/// reach us by itself where our puncher can't punch
+/// (`HANDSHAKE_INITIAL_TIMEOUT` in Node's `lib/server.js`). Our own punch,
+/// once begun, takes what it takes.
+const PASSIVE_PUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the client's stream may take to reach us after our last probe.
+const PASSIVE_PUNCH_GRACE: Duration = Duration::from_secs(2);
+
 /// How long the reply to a server-side PEER_HANDSHAKE is kept for duplicates
-/// of the same request: the passive holepunch window (10 s) plus the 10 s
+/// of the same request: the time to begin a passive holepunch (10 s) plus the 10 s
 /// Node hyperdht keeps a settled handshake around (`HANDSHAKE_CLEAR_WAIT` in
 /// `lib/server.js`).
 const HANDSHAKE_REPLY_TTL: Duration = Duration::from_secs(20);
@@ -657,9 +668,10 @@ struct SwarmActor {
     // creating a UDX connection. The entry persists across PEER_HOLEPUNCH
     // rounds (preserving SecurePayload tokens + the Holepuncher's NAT
     // analysis) and is resolved into a real SwarmConnection only when the
-    // firewall hook on the puncher's primary socket commits the 4-tuple.
+    // firewall hook on one of the puncher's sockets commits the 4-tuple.
     connects: HashMap<u64, InFlightHolepunch>,
     pending_handshakes: HashMap<[u8; 32], u64>,
+    random_punches: RandomPunchTurns,
     /// The retry each waiting peer waits for: a `RetryDue` of any other is
     /// stale, from a retry since replaced or cancelled.
     retry_tokens: HashMap<[u8; 32], u64>,
@@ -775,8 +787,8 @@ fn encode_server_handshake_reply(
 }
 
 /// State carried between the initial server handshake and the moment the
-/// passive Holepuncher's primary socket sees its first probe. Owned
-/// directly by `SwarmActor` (single-threaded mutation, no `Arc<Mutex>`).
+/// client's stream reaches one of the passive Holepuncher's sockets. Owned
+/// directly by `SwarmActor`; only `listeners` is shared.
 struct InFlightHolepunch {
     remote_pk: [u8; 32],
     /// Persists across rounds so `token()` derivation is stable per Node
@@ -787,18 +799,11 @@ struct InFlightHolepunch {
     /// can be reconstructed from the incoming round.
     puncher: Option<Holepuncher>,
     /// Dropped with the entry (the punch landed, or was given up), which
-    /// tells the spawned `punch()` task to destroy the puncher. Until then
-    /// the puncher keeps answering the client's probes after its own probe
-    /// loop is over, as Node's does until it is destroyed.
+    /// tells the spawned `punch()` task to destroy the puncher.
     puncher_done: Option<oneshot::Sender<()>>,
-    /// Listening-mode UDX stream whose `set_firewall_hook` will commit the
-    /// 4-tuple when the first probe lands.
-    udx_stream: UdxStream,
-    /// Clone of the puncher's primary `UdxSocket`. Held independently so
-    /// the live UDP socket survives even after `puncher` is moved into a
-    /// spawned `punch()` task, and so we have something to hand to
-    /// `PeerConnection::new` when finalizing.
-    udx_socket: UdxSocket,
+    /// The streams that wait for the client, one on each of the puncher's
+    /// sockets.
+    listeners: PunchListeners,
     /// Kept verbatim from the original handshake; consumed by `SecretStream::from_session`
     /// when the punch lands.
     noise_result: NoiseWrapResult,
@@ -806,7 +811,8 @@ struct InFlightHolepunch {
     /// reordered PEER_HOLEPUNCH duplicates; replies always echo
     /// `remote_hp.round` to stay in lockstep with the client loop.
     round: u64,
-    /// 10s deadline. Cancelled when the firewall hook fires or when a new
+    /// The deadline for the client to begin punching, [`PASSIVE_PUNCH_TIMEOUT`].
+    /// Cancelled when it does, when the firewall hook fires or when a new
     /// handshake from the same remote_pk preempts this entry.
     abort_task: Option<JoinHandle<()>>,
     /// Pre-computed addresses advertised in PEER_HOLEPUNCH reply
@@ -815,14 +821,97 @@ struct InFlightHolepunch {
     local_punch_addrs: Vec<Ipv4Peer>,
 }
 
+/// A UDX stream waiting on one of a passive puncher's sockets for the client,
+/// whose first packet commits the 4-tuple through the stream's firewall hook.
+struct PunchListener {
+    stream: UdxStream,
+    /// Held independently of the puncher, so that the UDP socket survives it,
+    /// and to hand to `PeerConnection::new` when finalizing.
+    socket: UdxSocket,
+}
+
+/// The listeners of one passive holepunch: the first on the puncher's primary
+/// socket and, behind a random NAT, one on each birthday socket, as the client
+/// can reach us on whichever of them the punch lands on. All have the stream
+/// id that our handshake reply gave. Shared with the puncher, which adds one
+/// for each birthday socket it opens.
+type PunchListeners = Arc<Mutex<Vec<PunchListener>>>;
+
+/// What the listeners of one passive holepunch have in common.
+#[derive(Clone)]
+struct PunchTarget {
+    holepunch_id: u64,
+    local_stream_id: u32,
+    remote_stream_id: u32,
+    limits: StreamLimits,
+    runtime: Arc<RuntimeHandle>,
+    event_tx: mpsc::UnboundedSender<PassiveHolepunchEvent>,
+    listeners: PunchListeners,
+}
+
+impl PunchTarget {
+    /// Listen for the client on `socket`.
+    async fn listen_on(&self, socket: UdxSocket) -> Result<(), libudx::UdxError> {
+        let stream = UdxRuntime::shared(Arc::clone(&self.runtime))
+            .create_stream(self.local_stream_id)
+            .await?;
+        apply_limits(&stream, self.limits);
+
+        let mut listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        // Single-fire hook: the FIRST inbound packet whose 4-tuple matches
+        // (local_id == this stream, source is currently unknown) commits
+        // the remote address and unblocks the connection. The closure must
+        // be FnOnce + Send + 'static, so we send the result to the actor
+        // through an mpsc channel rather than awaiting anything inline.
+        let id = self.holepunch_id;
+        let listener = listeners.len();
+        let event_tx = self.event_tx.clone();
+        stream.set_firewall_hook(&socket, self.remote_stream_id, move |_sock, port, ip| {
+            let addr = SocketAddr::new(ip, port);
+            let _ = event_tx.send(PassiveHolepunchEvent::Punched { id, listener, addr });
+            true
+        })?;
+        listeners.push(PunchListener { stream, socket });
+        Ok(())
+    }
+}
+
+/// Punch towards the client of passive holepunch `id` until it lands or is
+/// replaced (`done_rx`), or until the client's time to reach us is up, which
+/// is told with [`PassiveHolepunchEvent::Abort`].
+///
+/// `_turn` is a random punch's, held until the puncher is destroyed.
+async fn run_passive_punch(
+    id: u64,
+    mut puncher: Holepuncher,
+    _turn: Option<RandomPunchTurn>,
+    runtime: UdxRuntime,
+    event_tx: mpsc::UnboundedSender<PassiveHolepunchEvent>,
+    done_rx: oneshot::Receiver<()>,
+) {
+    let pool = SocketPool::new("0.0.0.0".into());
+    let punch = async {
+        puncher.punch(&pool, &runtime).await;
+        tokio::time::sleep(PASSIVE_PUNCH_GRACE).await;
+    };
+    tokio::select! {
+        _ = punch => {
+            let _ = event_tx.send(PassiveHolepunchEvent::Abort { id });
+        }
+        _ = done_rx => {}
+    }
+    puncher.destroy();
+}
+
 /// Internal actor-loop events fired by the passive-holepunch path.
 /// Decoupled from `SwarmCommand` because the firewall-hook closure must be
 /// `FnOnce + Send + 'static` and cannot await the public command channel.
 enum PassiveHolepunchEvent {
-    /// Firewall hook fired — the puncher's primary socket has bound a
-    /// remote 4-tuple at `addr`. Time to finalize the SecretStream.
-    Punched { id: u64, addr: SocketAddr },
-    /// 10s deadline elapsed without the hook firing.
+    /// Firewall hook fired — the stream at `listener` in the punch's
+    /// [`PunchListeners`] has bound a remote 4-tuple at `addr`. Time to
+    /// finalize the SecretStream.
+    Punched { id: u64, listener: usize, addr: SocketAddr },
+    /// The deadline elapsed without a hook firing.
     Abort { id: u64 },
 }
 
@@ -917,6 +1006,7 @@ pub async fn spawn(
         flush_waiters: Vec::new(),
         connects: HashMap::new(),
         pending_handshakes: HashMap::new(),
+        random_punches: RandomPunchTurns::default(),
         retry_tokens: HashMap::new(),
         next_retry_token: 0,
         next_join: 0,
@@ -1990,7 +2080,7 @@ impl SwarmActor {
     }
 
     /// Stage a passive Holepuncher, create its listening UdxStream, wire
-    /// the firewall hook, and arm the 10s abort timer — all the work that
+    /// the firewall hook, and arm the abort timer — all the work that
     /// must happen *before* the handshake reply goes out (the reply has
     /// to advertise the puncher's bound port and the session id).
     async fn try_setup_passive_holepunch(
@@ -2020,7 +2110,7 @@ impl SwarmActor {
         // construction is the passive side of the punch. The HolepunchEvent
         // channel is intentionally discarded (`_event_rx` is dropped): the
         // passive puncher never emits `Connected` itself — the libudx
-        // firewall hook on its primary socket is the authoritative
+        // firewall hook on each of its sockets is the authoritative
         // punch-landed signal for the server side.
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<HolepunchEvent>();
         let mut puncher = Holepuncher::new(&pool, &runtime, true, false, remote_firewall, event_tx)
@@ -2052,30 +2142,32 @@ impl SwarmActor {
         })?;
         let puncher_port = socket_addr.port();
 
-        let udx_stream = runtime.create_stream(local_stream_id).await?;
-        apply_limits(&udx_stream, self.config.limits);
-
         let holepunch_id = self.next_holepunch_id;
         self.next_holepunch_id = self.next_holepunch_id.wrapping_add(1);
 
-        // Single-fire hook: the FIRST inbound packet whose 4-tuple matches
-        // (local_id == this stream, source is currently unknown) commits
-        // the remote address and unblocks the connection. The closure must
-        // be FnOnce + Send + 'static, so we send the result to the actor
-        // through an mpsc channel rather than awaiting anything inline.
-        let event_tx = self.passive_hp_event_tx.clone();
-        udx_stream.set_firewall_hook(&socket, remote_id, move |_sock, port, ip| {
-            let addr = SocketAddr::new(ip, port);
-            let _ = event_tx.send(PassiveHolepunchEvent::Punched {
-                id: holepunch_id,
-                addr,
-            });
-            true
-        })?;
+        let target = PunchTarget {
+            holepunch_id,
+            local_stream_id,
+            remote_stream_id: remote_id,
+            limits: self.config.limits,
+            runtime: self.runtime_handle.clone(),
+            event_tx: self.passive_hp_event_tx.clone(),
+            listeners: PunchListeners::default(),
+        };
+        target.listen_on(socket).await?;
+        let listeners = Arc::clone(&target.listeners);
+        puncher.set_birthday_socket_hook(move |socket| {
+            let target = target.clone();
+            async move {
+                if let Err(e) = target.listen_on(socket).await {
+                    tracing::debug!(err = %e, "passive holepunch: cannot listen on birthday socket");
+                }
+            }
+        });
 
         let abort_tx = self.passive_hp_event_tx.clone();
         let abort_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(PASSIVE_PUNCH_TIMEOUT).await;
             let _ = abort_tx.send(PassiveHolepunchEvent::Abort { id: holepunch_id });
         });
 
@@ -2083,8 +2175,7 @@ impl SwarmActor {
             id: holepunch_id,
             puncher_port,
             puncher,
-            udx_stream,
-            udx_socket: socket,
+            listeners,
             abort_task,
         })
     }
@@ -2128,8 +2219,7 @@ impl SwarmActor {
                 payload,
                 puncher: Some(setup.puncher),
                 puncher_done: None,
-                udx_stream: setup.udx_stream,
-                udx_socket: setup.udx_socket,
+                listeners: setup.listeners,
                 noise_result,
                 round: 0,
                 abort_task: Some(setup.abort_task),
@@ -2185,7 +2275,7 @@ impl SwarmActor {
             // `puncher.analyze(false).await` would deadlock forever
             // here, blocking the entire SwarmActor event loop. The
             // passive side's success signal is the firewall hook on
-            // the puncher's primary UDX stream firing when the punch
+            // one of the puncher's UDX streams firing when the punch
             // probe lands — not a NAT classification gate.
         }
 
@@ -2197,37 +2287,37 @@ impl SwarmActor {
         // initiator asks us to punch. `puncher.punch()` takes &mut self and
         // runs a long-lived probe loop, so the puncher is moved out and
         // owned by the task — subsequent rounds just keep building replies.
-        if remote_hp.punching && entry.puncher.is_some() {
-            if let Some(mut puncher) = entry.puncher.take() {
+        //
+        // Where the puncher can't punch, it stays, and answers the client's
+        // probes until the deadline: the client may still reach us by itself.
+        let mut error = ERROR_NONE;
+        let punch_kind = entry.puncher.as_ref().and_then(Holepuncher::punch_kind);
+        if let (true, Some(kind)) = (remote_hp.punching, punch_kind) {
+            let random = kind == PunchKind::Random;
+            let turn = random.then(|| self.random_punches.try_take()).flatten();
+            if random && turn.is_none() {
+                // Node's `_abort(h, ERROR.TRY_LATER)`: the session ends, once
+                // the reply below is sent.
+                error = ERROR_TRY_LATER;
+            } else if let Some(puncher) = entry.puncher.take() {
+                if let Some(task) = entry.abort_task.take() {
+                    task.abort();
+                }
                 let (done_tx, done_rx) = oneshot::channel::<()>();
                 entry.puncher_done = Some(done_tx);
-                tokio::spawn(async move {
-                    let mut done_rx = done_rx;
-                    let pool = SocketPool::new("0.0.0.0".into());
-                    if let Ok(rt) = UdxRuntime::new() {
-                        tokio::select! {
-                            // Its probes sent, the puncher goes on answering
-                            // the client's until the punch lands or is given
-                            // up.
-                            _ = puncher.punch(&pool, &rt) => {
-                                let _ = (&mut done_rx).await;
-                            }
-                            // Landed or given up first: the probes stop.
-                            _ = &mut done_rx => {}
-                        }
-                    }
-                    puncher.destroy();
-                });
+                let runtime = UdxRuntime::shared(self.runtime_handle.clone());
+                let event_tx = self.passive_hp_event_tx.clone();
+                tokio::spawn(run_passive_punch(msg.id, puncher, turn, runtime, event_tx, done_rx));
             }
         }
 
         let server_firewall = self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
         let reply_hp = HolepunchPayload {
-            error: ERROR_NONE,
+            error,
             firewall: server_firewall,
             round: remote_hp.round,
             connected: false,
-            punching: remote_hp.punching,
+            punching: remote_hp.punching && error == ERROR_NONE,
             addresses: Some(entry.local_punch_addrs.clone()),
             remote_address: Some(peer_address.clone()),
             token: Some(entry.payload.token(&peer_address.host)),
@@ -2262,11 +2352,33 @@ impl SwarmActor {
         };
 
         let _ = reply_tx.send(encode_holepunch_msg_to_bytes(&reply_msg).ok());
+        if error != ERROR_NONE {
+            self.abort_passive_holepunch(msg.id);
+        }
+    }
+
+    /// End a staged passive holepunch, if it has not landed or ended yet.
+    fn abort_passive_holepunch(&mut self, id: u64) {
+        let Some(mut entry) = self.connects.remove(&id) else {
+            return;
+        };
+        if let Some(task) = entry.abort_task.take() {
+            task.abort();
+        }
+        self.pending_handshakes.remove(&entry.remote_pk);
+        if let Some(mut puncher) = entry.puncher.take() {
+            puncher.destroy();
+        }
+        tracing::warn!(
+            id,
+            pk = %short_hex(&entry.remote_pk),
+            "passive holepunch given up"
+        );
     }
 
     async fn handle_passive_holepunch_event(&mut self, event: PassiveHolepunchEvent) {
         match event {
-            PassiveHolepunchEvent::Punched { id, addr } => {
+            PassiveHolepunchEvent::Punched { id, listener, addr } => {
                 let Some(mut entry) = self.connects.remove(&id) else {
                     return;
                 };
@@ -2287,8 +2399,18 @@ impl SwarmActor {
                     return;
                 }
 
+                // The others go: the client uses the one it reached first.
+                let mut listeners =
+                    std::mem::take(&mut *entry.listeners.lock().unwrap_or_else(|e| e.into_inner()));
+                if listener >= listeners.len() {
+                    return;
+                }
+                let PunchListener { stream, socket } = listeners.swap_remove(listener);
+                drop(listeners);
+
                 tracing::debug!(
                     id,
+                    listener,
                     pk = %short_hex(&entry.remote_pk),
                     ?addr,
                     "passive holepunch landed; finalizing SecretStream"
@@ -2301,7 +2423,7 @@ impl SwarmActor {
                 let remote_pk = entry.remote_pk;
 
                 tokio::spawn(async move {
-                    let async_stream = entry.udx_stream.into_async_stream();
+                    let async_stream = stream.into_async_stream();
                     let session = async {
                         SecretStream::from_session(
                             false,
@@ -2323,29 +2445,13 @@ impl SwarmActor {
                         }
                     };
 
-                    let conn = PeerConnection::new(ss, remote_pk, entry.udx_socket, None);
+                    let conn = PeerConnection::new(ss, remote_pk, socket, None);
                     if let Some(swarm_conn) = SwarmConnection::new(conn, false, vec![], runtime, slot) {
                         deliver(conn_tx, swarm_conn).await;
                     }
                 });
             }
-            PassiveHolepunchEvent::Abort { id } => {
-                let Some(mut entry) = self.connects.remove(&id) else {
-                    return;
-                };
-                if let Some(task) = entry.abort_task.take() {
-                    task.abort();
-                }
-                self.pending_handshakes.remove(&entry.remote_pk);
-                if let Some(mut puncher) = entry.puncher.take() {
-                    puncher.destroy();
-                }
-                tracing::warn!(
-                    id,
-                    pk = %short_hex(&entry.remote_pk),
-                    "passive holepunch timed out"
-                );
-            }
+            PassiveHolepunchEvent::Abort { id } => self.abort_passive_holepunch(id),
         }
     }
 }
@@ -2406,8 +2512,7 @@ struct HolepunchSetup {
     id: u64,
     puncher_port: u16,
     puncher: Holepuncher,
-    udx_stream: UdxStream,
-    udx_socket: UdxSocket,
+    listeners: PunchListeners,
     abort_task: JoinHandle<()>,
 }
 
@@ -2950,6 +3055,50 @@ mod tests {
         let m = decode_handshake_from_bytes(&bytes).expect("decode");
         assert_eq!(m.mode, MODE_REPLY);
         assert!(m.peer_address.is_none());
+    }
+
+    /// Behind a random NAT the client reaches us on whichever of the puncher's
+    /// sockets the punch landed on, so each has to have a stream that takes it.
+    #[tokio::test]
+    async fn a_passive_punch_listens_on_every_socket_it_is_given() {
+        const LOCAL_ID: u32 = 10;
+        const REMOTE_ID: u32 = 20;
+        let runtime = UdxRuntime::new().unwrap();
+        let bind = async || {
+            let socket = runtime.create_socket().await.unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let addr = socket.local_addr().await.unwrap();
+            (socket, addr)
+        };
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let target = PunchTarget {
+            holepunch_id: 7,
+            local_stream_id: LOCAL_ID,
+            remote_stream_id: REMOTE_ID,
+            limits: StreamLimits::default(),
+            runtime: runtime.handle(),
+            event_tx,
+            listeners: PunchListeners::default(),
+        };
+        let (primary, _) = bind().await;
+        let (birthday, birthday_addr) = bind().await;
+        target.listen_on(primary).await.unwrap();
+        target.listen_on(birthday).await.unwrap();
+
+        let (client_socket, client_addr) = bind().await;
+        let client = runtime.create_stream(REMOTE_ID).await.unwrap();
+        client.connect(&client_socket, LOCAL_ID, birthday_addr).await.unwrap();
+        client.write(b"hello").await.unwrap();
+
+        let Some(PassiveHolepunchEvent::Punched { id, listener, addr }) = event_rx.recv().await
+        else {
+            panic!("expected Punched");
+        };
+        assert_eq!((id, listener, addr), (7, 1, client_addr));
+        let mut landed = target.listeners.lock().unwrap().swap_remove(listener);
+        assert_eq!(landed.socket.local_addr().await.unwrap(), birthday_addr);
+        assert_eq!(landed.stream.read().await.unwrap().unwrap(), b"hello");
     }
 
     #[tokio::test]

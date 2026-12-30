@@ -18,6 +18,9 @@
 //! - `handshake_from_connected_peer_releases_its_staged_holepunch`: a new
 //!   relayed handshake from an already-connected peer is staged (the server
 //!   only learns the peer's key from Noise), then released and not cached.
+//! - `random_punches_go_one_at_a_time_and_past_the_handshake_timeout`: a
+//!   punch with a client behind a random NAT outlives the 10 s a client has to
+//!   begin one, and another such client is told to try later meanwhile.
 //! - `rust_client_connects_directly_to_firewalled_server`: a Rust client sends
 //!   its handshake straight to a firewalled swarm server (no relay). The
 //!   server now dials such a client, as Node does; this guards that Rust to
@@ -31,7 +34,7 @@ use peeroxide_dht::crypto::hash;
 use peeroxide_dht::hyperdht::{spawn, HyperDhtConfig, KeyPair};
 use peeroxide_dht::hyperdht_messages::{
     decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, HolepunchPayload, NoisePayload,
-    RelayInfo, UdxInfo, ERROR_NONE, FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
+    RelayInfo, UdxInfo, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
     PEER_HANDSHAKE, PEER_HOLEPUNCH,
 };
 use peeroxide_dht::messages::Ipv4Peer;
@@ -299,13 +302,26 @@ impl RelayedTestnet {
         id: u64,
         secure: &SecurePayload,
     ) -> Result<Option<HolepunchPayload>, Box<dyn std::error::Error>> {
+        self.send_holepunch(id, secure, FIREWALL_UNKNOWN, false).await
+    }
+
+    /// The same, from a client that takes its own NAT to be `firewall` and
+    /// asks the server to punch if `punching`.
+    async fn send_holepunch(
+        &self,
+        id: u64,
+        secure: &SecurePayload,
+        firewall: u64,
+        punching: bool,
+    ) -> Result<Option<HolepunchPayload>, Box<dyn std::error::Error>> {
+        let address = Ipv4Peer { host: "127.0.0.1".to_string(), port: 9 };
         let probe = HolepunchPayload {
             error: ERROR_NONE,
-            firewall: FIREWALL_UNKNOWN,
+            firewall,
             round: 0,
             connected: false,
-            punching: false,
-            addresses: Some(vec![]),
+            punching,
+            addresses: Some(if punching { vec![address] } else { vec![] }),
             remote_address: None,
             token: Some([7; 32]),
             remote_token: None,
@@ -318,6 +334,20 @@ impl RelayedTestnet {
         let reply = decode_holepunch_msg_from_bytes(&reply)?;
         assert_eq!(reply.id, id);
         Ok(Some(secure.decrypt(&reply.payload)?))
+    }
+
+    /// Have the server stage a holepunch with a new client.
+    async fn stage_holepunch(&self) -> Result<(u64, SecurePayload), Box<dyn std::error::Error>> {
+        let mut nw = self.noise_initiator();
+        let request =
+            Router::encode_client_handshake(nw.send(&client_noise_payload())?, None, None)?;
+        let value = self
+            .request(PEER_HANDSHAKE, request, 0)
+            .await?
+            .ok_or("handshake reply without a value")?;
+        let payload = nw.recv(&decode_handshake_from_bytes(&value)?.noise)?;
+        let holepunch = payload.holepunch.ok_or("no holepunch offered")?;
+        Ok((holepunch.id, SecurePayload::new(nw.finalize()?.holepunch_secret)))
     }
 
     async fn destroy(self) -> Result<(), Box<dyn std::error::Error>> {
@@ -445,6 +475,47 @@ async fn run_already_connected() -> Result<(), Box<dyn std::error::Error>> {
     assert!(
         net.probe_holepunch(holepunch.id, &secure).await?.is_none(),
         "a rejected handshake must not keep a staged holepunch session"
+    );
+
+    net.destroy().await
+}
+
+#[tokio::test]
+async fn random_punches_go_one_at_a_time_and_past_the_handshake_timeout() {
+    with_timeout("random punch test", run_random_punches()).await;
+}
+
+async fn run_random_punches() -> Result<(), Box<dyn std::error::Error>> {
+    let net = RelayedTestnet::start(64).await?;
+
+    let (first, first_secure) = net.stage_holepunch().await?;
+    let reply = net
+        .send_holepunch(first, &first_secure, FIREWALL_RANDOM, true)
+        .await?
+        .ok_or("no reply to the first punch")?;
+    assert_eq!((reply.error, reply.punching), (ERROR_NONE, true));
+
+    // A second one is turned down, and its session is over.
+    let (second, second_secure) = net.stage_holepunch().await?;
+    let reply = net
+        .send_holepunch(second, &second_secure, FIREWALL_RANDOM, true)
+        .await?
+        .ok_or("no reply to the second punch")?;
+    assert_eq!((reply.error, reply.punching), (ERROR_TRY_LATER, false));
+    assert!(net.probe_holepunch(second, &second_secure).await?.is_none());
+
+    // A punch that guesses no ports is not held up by the first.
+    let (third, third_secure) = net.stage_holepunch().await?;
+    let reply = net
+        .send_holepunch(third, &third_secure, FIREWALL_CONSISTENT, true)
+        .await?
+        .ok_or("no reply to the third punch")?;
+    assert_eq!((reply.error, reply.punching), (ERROR_NONE, true));
+
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(
+        net.probe_holepunch(first, &first_secure).await?.is_some(),
+        "a random punch goes on for longer than a client has to begin one"
     );
 
     net.destroy().await

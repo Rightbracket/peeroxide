@@ -167,13 +167,14 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 | Unit tests (nat) | `cargo test -p peeroxide-dht --lib nat` | Unit | 23 |
 | Unit tests (socket_pool) | `cargo test -p peeroxide-dht --lib socket_pool` | Unit | 8 |
 | Unit tests (router) | `cargo test -p peeroxide-dht --lib router` | Unit | 27 |
-| Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 16 |
+| Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 19 |
 | Unit tests (noise_wrap) | `cargo test -p peeroxide-dht --lib noise_wrap` | Unit | 6 |
 | Unit tests (secure_payload) | `cargo test -p peeroxide-dht --lib secure_payload` | Unit | 11 |
 | Golden fixtures (IK) | `cargo test -p peeroxide-dht --test noise_ik_golden_interop` | Golden | 3 |
 | Golden fixtures (secure_payload) | `cargo test -p peeroxide-dht --test secure_payload_golden_interop` | Golden | 3 |
 | Integration (2-node handshake) | `cargo test -p peeroxide-dht --test hyperdht_connect_interop` | Live | 1 |
 | Docker NAT simulation | `bash tests/docker/run-nat-test.sh` | Docker | (manual) |
+| Docker random-NAT simulation | `bash tests/docker/run-nat-random-test.sh` | Docker | (manual) |
 
 **Fixtures**: `tests/interop/noise-ik-fixtures.json`, `tests/interop/secure-payload-fixtures.json`
 **Generator**: `node tests/node/generate-noise-ik-golden.js` (secure-payload fixtures are pre-generated)
@@ -201,9 +202,9 @@ Passing result: Protomux framing and blind-relay control messages are byte-ident
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 36 |
+| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 37 |
 | Live interop | `cargo test -p peeroxide --test hyperswarm_interop` | Live | 4 |
-| Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 5 |
+| Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 6 |
 | Connection dedup | `cargo test -p peeroxide --test dedup` | Integration | 1 |
 | Peer cap | `cargo test -p peeroxide --test max_peers` | Integration | 6 |
 | Join by key | `cargo test -p peeroxide --test join_peer` | Integration | 1 |
@@ -228,6 +229,7 @@ Passing result:
 - `retry`: a peer whose dial failed is dialled again once its backoff is over.
 - `discovery_retry`: a swarm that joins a topic while no DHT node is reachable is announced and found within seconds of one becoming reachable, not at the next 10-minute refresh (#56).
 - `impostor_announce`: only the holder of a key may take or drop the DHT's handshake routing and peer record for that key's target; another key announcing or unannouncing under it must not make the server unreachable (#69).
+- `server_handshake_dedup::random_punches_go_one_at_a_time_and_past_the_handshake_timeout`: a firewalled server punches with a client that says its NAT is random, still does 12 s later, and answers another such client with `ERROR_TRY_LATER` meanwhile. A punch with a consistent NAT is not held up.
 - `server_handshake_dedup::rust_client_connects_directly_to_firewalled_server`: a Rust client sends its handshake straight to a firewalled swarm server; the server dials it and data flows both ways (guards Rust to Rust direct connections against the server-side dial).
 
 ### Live Network Validation
@@ -280,7 +282,7 @@ Pure Rust UDX protocol implementation replacing C FFI bindings. All tests now ru
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
 | Wire format | `cargo test -p libudx --test wire_format` | Unit | 8 |
-| Socket | `cargo test -p libudx --test socket` | Unit | 5 |
+| Socket | `cargo test -p libudx --test socket` | Unit | 7 |
 | Stream lifecycle | `cargo test -p libudx --test stream_lifecycle` | Integration | 23 |
 | Stream interop | `cargo test -p libudx --test stream_interop` | Live | 3 |
 | Async stream | `cargo test -p libudx --test async_stream` | Integration | 7 |
@@ -295,7 +297,7 @@ Pure Rust UDX protocol implementation replacing C FFI bindings. All tests now ru
 | MTU probing | `cargo test -p libudx --test mtu_probing` | Integration | 5 |
 | Network simulation | `cargo test -p libudx --test network_sim` | Integration | 15 |
 
-**Total**: 343 tests (233 unit + 110 integration)
+**Total**: 345 tests (233 unit + 112 integration)
 
 **Shared utilities**: `libudx/tests/common/mod.rs` — `create_runtime()`, `create_bound_socket()`, `create_connected_pair()`, `random_payload()`, `verify_payload()`, `with_timeout()`
 

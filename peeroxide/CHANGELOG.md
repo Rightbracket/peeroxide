@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A server behind a random-port NAT, or with a client behind one, can now be reached by holepunching** (part of #80). Behind such a NAT the server listened only on the puncher's primary socket, while the client reached one of the up to 256 others; it now listens on all of them. And the server gave up 10 s after the handshake, while finding a port by chance is given about 35 s on both sides. As in Node, the 10 s are now for the client to begin punching, and the punch ends when its probes are sent. Needs the `peeroxide-dht` fixes. Two peers both behind random-port NATs still can't connect.
+
+### Changed
+
+- A server does one random punch at a time and starts the next at least 20 s after it, as Node's `randomPunchInterval`. Meanwhile it answers other clients that need one with `ERROR_TRY_LATER`. Other punches are not held up.
+
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-v1.8.2...peeroxide-v1.8.3) - 2026-11-23
 
 ### Other

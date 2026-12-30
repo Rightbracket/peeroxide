@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `UdxSocket::send_to_with_ttl`: sends one datagram with an IP time-to-live of its own and leaves the socket's as it was. `set_ttl` followed by `send_to` can't: `send_to` sends from a task, by when the TTL may have been changed back.
+
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/libudx-v1.8.2...libudx-v1.8.3) - 2026-11-23
 
 ### Other

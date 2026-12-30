@@ -123,6 +123,16 @@ impl SocketRef {
         Ok(())
     }
 
+    /// Send a probe that expires on the way: it opens our NAT towards `addr`
+    /// without reaching the peer. The socket's TTL stays as it was, so that a
+    /// stream on this socket, or the answer to a probe, reaches the peer.
+    pub(crate) async fn send_low_ttl_holepunch(&self, addr: SocketAddr) -> Result<()> {
+        self.socket
+            .send_to_with_ttl(HOLEPUNCH_MSG, addr, HOLEPUNCH_TTL)
+            .await?;
+        Ok(())
+    }
+
     pub fn send_holepunch_to(&self, host: &str, port: u16, low_ttl: bool) -> Result<()> {
         let addr: SocketAddr = format!("{host}:{port}").parse()?;
         self.send_holepunch(addr, low_ttl)

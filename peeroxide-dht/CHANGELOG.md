@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Holepuncher::set_birthday_socket_hook`, called with each socket that a punch opens behind a random NAT before anything is sent on it, so that the passive side can listen there, and `Holepuncher::punch_kind`, whether a punch can be done and has to find a port by chance (`PunchKind`).
+- `RandomPunchTurns`, which lets one random punch go on at a time and the next start at least 20 s after it, as Node's `randomPunchInterval`.
+- `HyperDhtError::HolepunchTryLater`: the server answered a request to punch with `ERROR_TRY_LATER`.
+
+### Changed
+
+- `run_server` does one random punch at a time and answers other clients that need one with `ERROR_TRY_LATER`, as Node.
+
+### Fixed
+
+- **A client behind a random-port NAT did not connect when its punch landed** (part of #80). Such a punch opens up to 256 sockets, and the peer reaches whichever has the port it guessed. The client then made its stream on the puncher's primary socket, whose NAT mapping the peer had not reached, so the connection timed out. `ConnectResult::udx_socket` is now the socket the punch landed on, as Node's `onconnect` gives it.
+- A connect no longer gives up on a holepunch 30 s after its first probe, before a random punch, about 35 s by itself, has run its course. As in Node, a punch once begun ends when its probes are sent. A server that turns the punch down now ends it at once, and one that answers `ERROR_TRY_LATER` is not tried again through its other relays.
+- **Sockets opened for a random-port NAT kept the low TTL of their first probe.** It was set to 5 for a probe meant to open the NAT without reaching the peer, and only a later probe on the same socket set it back, so what the stream sent could expire on the way. The TTL now holds for that one probe.
+
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-dht-v1.8.2...peeroxide-dht-v1.8.3) - 2026-11-23
 
 ### Fixed

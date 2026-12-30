@@ -65,6 +65,65 @@ async fn socket_send_recv_datagram() {
 }
 
 #[tokio::test]
+async fn send_to_with_ttl_leaves_the_sockets_ttl() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    with_timeout(DEFAULT_TIMEOUT, async {
+        let runtime = create_runtime();
+        let (socket_a, addr_a) = create_bound_socket(&runtime).await;
+        let (socket_b, addr_b) = create_bound_socket(&runtime).await;
+        socket_a.set_ttl(50).expect("set_ttl failed");
+
+        let mut rx = socket_b.recv_start().expect("recv_start failed");
+        socket_a
+            .send_to_with_ttl(b"near", addr_b, 5)
+            .await
+            .expect("send_to_with_ttl failed");
+        assert_eq!(socket_a.ttl().expect("ttl failed"), 50);
+
+        let datagram = rx.recv().await.expect("channel closed");
+        assert_eq!(datagram.data, b"near");
+        assert_eq!(datagram.addr, addr_a);
+
+        // Nor does a send that fails: broadcasting takes a permission.
+        let broadcast = SocketAddr::from(([255, 255, 255, 255], 9));
+        assert!(socket_a.send_to_with_ttl(b"near", broadcast, 5).await.is_err());
+        assert_eq!(socket_a.ttl().expect("ttl failed"), 50);
+    })
+    .await;
+}
+
+/// Two sends at a time each put back the TTL they found, which must not be the
+/// one the other has lent its datagram.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_send_to_with_ttl_leaves_the_sockets_ttl() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    with_timeout(DEFAULT_TIMEOUT, async {
+        let runtime = create_runtime();
+        let (socket_a, _) = create_bound_socket(&runtime).await;
+        let (_socket_b, addr_b) = create_bound_socket(&runtime).await;
+        socket_a.set_ttl(50).expect("set_ttl failed");
+
+        let senders: Vec<_> = (0..4)
+            .map(|_| {
+                let socket = socket_a.clone();
+                tokio::spawn(async move {
+                    for _ in 0..2000 {
+                        socket.send_to_with_ttl(b"near", addr_b, 5).await.expect("send failed");
+                    }
+                })
+            })
+            .collect();
+        for sender in senders {
+            sender.await.expect("sender panicked");
+        }
+        assert_eq!(socket_a.ttl().expect("ttl failed"), 50);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn socket_close() {
     let _ = tracing_subscriber::fmt::try_init();
 
