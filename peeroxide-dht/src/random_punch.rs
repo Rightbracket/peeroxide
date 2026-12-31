@@ -81,6 +81,36 @@ impl Drop for RandomPunchPermit {
     }
 }
 
+/// A puncher's permit, shared with the guard that frees it when a `punch`
+/// future is dropped part-way: the future's own state cannot reach the
+/// puncher it borrows, and a cancelled punch must not keep the node's slot.
+#[derive(Clone, Default)]
+pub(crate) struct PermitSlot(Arc<Mutex<Option<RandomPunchPermit>>>);
+
+impl PermitSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<RandomPunchPermit>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    pub(crate) fn hold(&self, permit: RandomPunchPermit) {
+        *self.lock() = Some(permit);
+    }
+
+    pub(crate) fn mark_started(&self) {
+        if let Some(permit) = self.lock().as_mut() {
+            permit.mark_started();
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        *self.lock() = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

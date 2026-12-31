@@ -2646,7 +2646,31 @@ struct PassivePunch {
     /// The staged puncher timed out unused and its socket was given back:
     /// the handshake is no longer answered.
     expired: bool,
+    /// The task that runs the puncher once a punching round took it. Dropping
+    /// the handshake's state (the server stopping, the handshake replaced)
+    /// aborts it, which drops the puncher and with it its sockets and the
+    /// node's randomized-punch slot.
+    task: Option<tokio::task::JoinHandle<()>>,
 }
+
+impl PassivePunch {
+    /// Holds sockets: a staged puncher, or one whose task is still running.
+    fn holds_sockets(&self) -> bool {
+        self.puncher.is_some() || self.task.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for PassivePunch {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Most handshakes of one server that may hold a puncher's sockets at once;
+/// a further handshake's holepunch message goes unanswered until one frees.
+const MAX_PASSIVE_PUNCHERS: usize = 32;
 
 /// How often `run_server` looks for staged punchers past their deadline.
 const PASSIVE_PUNCHER_SWEEP: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2729,6 +2753,11 @@ async fn run_server_with(
                 target: _,
                 reply_tx,
             } => {
+                let staged_now = session
+                    .holepunch_secrets
+                    .values()
+                    .filter(|s| s.passive.as_ref().is_some_and(PassivePunch::holds_sockets))
+                    .count();
                 let state = session.holepunch_secrets.values_mut().find(|state| {
                     SecurePayload::new(state.holepunch_secret)
                         .decrypt(&msg.payload)
@@ -2742,6 +2771,7 @@ async fn run_server_with(
                             &runtime,
                             &dht,
                             timing.stage_ttl,
+                            staged_now,
                             state,
                             &msg,
                             &peer_address,
@@ -2770,6 +2800,7 @@ async fn handle_server_holepunch(
     runtime: &UdxRuntime,
     dht: &DhtHandle,
     stage_ttl: std::time::Duration,
+    staged_now: usize,
     state: &mut ServerPeerState,
     msg: &HolepunchMessage,
     peer_address: &Ipv4Peer,
@@ -2778,6 +2809,9 @@ async fn handle_server_holepunch(
     let remote_hp = sp.decrypt(&msg.payload).ok()?;
 
     if state.passive.is_none() {
+        if staged_now >= MAX_PASSIVE_PUNCHERS {
+            return None;
+        }
         // No receiver: the puncher's events are only used by clients.
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         let (puncher, local_addrs) =
@@ -2789,10 +2823,24 @@ async fn handle_server_holepunch(
             local_addrs,
             stage_deadline: tokio::time::Instant::now() + stage_ttl,
             expired: false,
+            task: None,
         });
     }
     let passive = state.passive.as_mut()?;
+    // The sweep runs only every few seconds; a message past the deadline
+    // must not start the punch it would have.
+    if tokio::time::Instant::now() >= passive.stage_deadline {
+        if let Some(mut puncher) = passive.puncher.take() {
+            puncher.destroy();
+            passive.expired = true;
+        }
+    }
     if passive.expired {
+        return None;
+    }
+    // The punch ran its course and the puncher is gone: its addresses are
+    // stale, so the handshake is no longer answered.
+    if passive.puncher.is_none() && passive.task.as_ref().is_none_or(|t| t.is_finished()) {
         return None;
     }
 
@@ -2808,14 +2856,14 @@ async fn handle_server_holepunch(
                 // reply gives it, punching first, then for as long as Node
                 // keeps a puncher waiting, and is then destroyed.
                 if let Some(mut puncher) = passive.puncher.take() {
-                    tokio::spawn(async move {
+                    passive.task = Some(tokio::spawn(async move {
                         let pool = SocketPool::new("0.0.0.0".into());
                         if let Ok(rt) = UdxRuntime::new() {
                             puncher.punch(&pool, &rt).await;
                         }
                         tokio::time::sleep(PASSIVE_PUNCHER_WAIT).await;
                         puncher.destroy();
-                    });
+                    }));
                 }
             } else {
                 try_later = true;
@@ -4391,6 +4439,15 @@ mod run_server_random_punch_tests {
     }
 
     async fn holepunch(server: &Server, secret: [u8; 32], mode: u64, punching: bool) -> Reply {
+        try_holepunch(server, secret, mode, punching).await.expect("holepunch reply")
+    }
+
+    async fn try_holepunch(
+        server: &Server,
+        secret: [u8; 32],
+        mode: u64,
+        punching: bool,
+    ) -> Option<Reply> {
         let sp = SecurePayload::new(secret);
         let payload = sp
             .encrypt(&HolepunchPayload {
@@ -4416,9 +4473,9 @@ mod run_server_random_punch_tests {
                 reply_tx,
             })
             .expect("send holepunch");
-        let bytes = reply_rx.await.expect("reply").expect("holepunch reply");
+        let bytes = reply_rx.await.expect("reply")?;
         let msg = decode_holepunch_msg_from_bytes(&bytes).expect("decode");
-        Reply { mode: msg.mode, payload: sp.decrypt(&msg.payload).expect("decrypt") }
+        Some(Reply { mode: msg.mode, payload: sp.decrypt(&msg.payload).expect("decrypt") })
     }
 
     /// Node 6.37 allows one randomized punch per DHT node: while another
@@ -4497,6 +4554,66 @@ mod run_server_random_punch_tests {
         assert!(reply_rx.await.expect("reply").is_none(), "expired handshake is not answered");
 
         let _ = server.handle.destroy().await;
+    }
+
+    /// The sweep runs every few seconds, so a message that arrives past the
+    /// deadline between sweeps must find the staged puncher already expired.
+    #[tokio::test]
+    async fn a_message_past_the_deadline_is_not_answered_before_the_sweep_runs() {
+        let server = start_server_with(PassiveTiming {
+            stage_ttl: std::time::Duration::from_millis(100),
+            sweep: std::time::Duration::from_secs(3600),
+        })
+        .await;
+        let secret = handshake(&server).await;
+        assert!(try_holepunch(&server, secret, MODE_FROM_RELAY, false).await.is_some());
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(try_holepunch(&server, secret, MODE_FROM_RELAY, true).await.is_none());
+
+        let _ = server.handle.destroy().await;
+    }
+
+    /// Handshakes holding a puncher's sockets are bounded: past the cap, a
+    /// handshake's holepunch message goes unanswered and opens nothing.
+    #[tokio::test]
+    async fn staged_punchers_are_capped() {
+        let server = start_server().await;
+        let mut secrets = Vec::new();
+        for _ in 0..=MAX_PASSIVE_PUNCHERS {
+            secrets.push(handshake(&server).await);
+        }
+        for secret in &secrets[..MAX_PASSIVE_PUNCHERS] {
+            assert!(try_holepunch(&server, *secret, MODE_FROM_RELAY, false).await.is_some());
+        }
+        assert!(
+            try_holepunch(&server, secrets[MAX_PASSIVE_PUNCHERS], MODE_FROM_RELAY, false)
+                .await
+                .is_none()
+        );
+
+        let _ = server.handle.destroy().await;
+    }
+
+    /// Dropping a handshake's state (the server stopping, the handshake
+    /// replaced) ends the task that runs its taken puncher.
+    #[tokio::test]
+    async fn dropping_a_handshake_aborts_its_punch_task() {
+        let (alive_tx, alive_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _alive = alive_tx;
+            std::future::pending::<()>().await;
+        });
+        let passive = PassivePunch {
+            puncher: None,
+            local_addrs: vec![],
+            stage_deadline: tokio::time::Instant::now(),
+            expired: false,
+            task: Some(task),
+        };
+        assert!(passive.holds_sockets());
+        drop(passive);
+        assert!(alive_rx.await.is_err(), "the task was aborted and dropped its sender");
     }
 
     /// Repeating holepunch messages on one handshake must not open a socket

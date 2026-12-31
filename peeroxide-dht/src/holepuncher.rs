@@ -27,7 +27,7 @@ use tokio::time::{sleep, Duration};
 use crate::hyperdht_messages::{FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN};
 use crate::messages::Ipv4Peer;
 use crate::nat::Nat;
-use crate::random_punch::{RandomPunchGate, RandomPunchPermit};
+use crate::random_punch::{PermitSlot, RandomPunchGate};
 use crate::socket_pool::{
     coerce_firewall, random_port, HolepunchEvent as ProbeEvent, SocketPool, SocketRef,
 };
@@ -46,6 +46,21 @@ pub struct RemoteAddress {
     pub host: String,
     pub port: u16,
     pub verified: bool,
+}
+
+/// Frees a puncher's slot when the `punch` future holding it is dropped
+/// before it finished.
+struct ReleaseOnCancel {
+    slot: PermitSlot,
+    armed: bool,
+}
+
+impl Drop for ReleaseOnCancel {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.release();
+        }
+    }
 }
 
 pub struct Holepuncher {
@@ -79,7 +94,7 @@ pub struct Holepuncher {
     random_gate: Option<RandomPunchGate>,
     /// Held from the moment a randomized punch is admitted until the probe
     /// loops end or the puncher is destroyed or dropped.
-    random_permit: Option<RandomPunchPermit>,
+    random_permit: PermitSlot,
 }
 
 impl Holepuncher {
@@ -115,7 +130,7 @@ impl Holepuncher {
             connected_flag,
             recv_tasks: RecvTasks(recv_task.into_iter().collect()),
             random_gate: None,
-            random_permit: None,
+            random_permit: PermitSlot::default(),
         })
     }
 
@@ -125,6 +140,9 @@ impl Holepuncher {
     /// does not admit. Unbound punchers are unlimited, as before.
     pub fn limit_random_punches(&mut self, dht: &crate::rpc::DhtHandle) {
         self.random_gate = Some(dht.random_punch_gate().clone());
+        // A reservation on the node it was bound to before would count
+        // against this one.
+        self.random_permit.release();
     }
 
     /// Whether punching this pair means a randomized punch (either side
@@ -139,7 +157,7 @@ impl Holepuncher {
     /// budget, already holding the slot, or the slot was free) and `false`
     /// when the caller must answer "try later" instead of punching.
     pub fn reserve_random_punch(&mut self) -> bool {
-        if !self.is_random_punch() || self.random_permit.is_some() {
+        if !self.is_random_punch() || self.random_permit.is_held() {
             return true;
         }
         let Some(gate) = &self.random_gate else {
@@ -147,7 +165,7 @@ impl Holepuncher {
         };
         match gate.try_acquire() {
             Some(permit) => {
-                self.random_permit = Some(permit);
+                self.random_permit.hold(permit);
                 true
             }
             None => false,
@@ -296,10 +314,15 @@ impl Holepuncher {
         pool: &SocketPool,
         runtime: &libudx::UdxRuntime,
     ) -> bool {
+        // A future dropped part-way (a timeout, a select arm that lost) leaves
+        // the puncher with the owner, who may keep it; the slot must not stay
+        // held for as long as that lasts.
+        let mut guard = ReleaseOnCancel { slot: self.random_permit.clone(), armed: true };
         let started = self.punch_inner(pool, runtime).await;
+        guard.armed = false;
         if !started {
             // Nothing is probing, so a slot reserved up front frees now.
-            self.random_permit = None;
+            self.random_permit.release();
         }
         started
     }
@@ -328,6 +351,14 @@ impl Holepuncher {
         let Some(verified_addr) = verified else {
             return false;
         };
+        // An address the loops cannot send to must not take the node's slot,
+        // nor start its interval, for a punch that sends nothing.
+        if format!("{}:{}", verified_addr.host, verified_addr.port)
+            .parse::<SocketAddr>()
+            .is_err()
+        {
+            return false;
+        }
 
         if local == FIREWALL_CONSISTENT && remote >= FIREWALL_RANDOM {
             if !self.start_random_punch() {
@@ -358,9 +389,7 @@ impl Holepuncher {
             self.punching = false;
             return false;
         }
-        if let Some(permit) = self.random_permit.as_mut() {
-            permit.mark_started();
-        }
+        self.random_permit.mark_started();
         true
     }
 
@@ -521,7 +550,7 @@ impl Holepuncher {
     fn auto_destroy(&mut self) {
         // The probe loops are over, so the node's slot frees even when a
         // connected puncher stays up to answer the peer.
-        self.random_permit = None;
+        self.random_permit.release();
         if !self.connected {
             self.destroy();
         }
@@ -535,7 +564,7 @@ impl Holepuncher {
         self.punching = false;
         self.sockets.clear();
         self.nat.destroy();
-        self.random_permit = None;
+        self.random_permit.release();
 
         self.recv_tasks.abort_all();
 
@@ -1070,5 +1099,90 @@ mod random_punch_limit_tests {
 
         puncher.destroy();
         assert!(gate.try_acquire().is_none(), "interval runs from the end of a started punch");
+    }
+    /// A cancelled `punch` whose owner keeps the puncher frees the node's
+    /// slot at once; the owner holding the puncher is not a punch running.
+    #[tokio::test]
+    async fn a_cancelled_punch_frees_the_slot_though_its_owner_is_kept() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let gate = RandomPunchGate::with_interval(Duration::ZERO);
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(gate.clone());
+        puncher.nat.firewall = FIREWALL_CONSISTENT;
+        puncher.update_remote(
+            true,
+            FIREWALL_RANDOM,
+            &[Ipv4Peer { host: "192.0.2.1".into(), port: 9 }],
+            Some("192.0.2.1"),
+        );
+
+        {
+            let punch = puncher.punch(&pool, &runtime);
+            tokio::pin!(punch);
+            tokio::select! {
+                _ = &mut punch => panic!("the probe loop runs for tens of seconds"),
+                _ = sleep(Duration::from_millis(100)) => {
+                    assert!(gate.try_acquire().is_none(), "slot held while punching");
+                }
+            }
+        }
+        assert!(gate.try_acquire().is_some(), "slot freed by the cancellation");
+        drop(puncher);
+    }
+
+    /// An address the probe loops cannot send to neither takes the slot nor
+    /// starts the interval.
+    #[tokio::test]
+    async fn an_unsendable_address_takes_no_slot_and_starts_no_interval() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(gate.clone());
+        puncher.nat.firewall = FIREWALL_CONSISTENT;
+        puncher.update_remote(
+            true,
+            FIREWALL_RANDOM,
+            &[Ipv4Peer { host: "not an address".into(), port: 9 }],
+            Some("not an address"),
+        );
+
+        assert!(!puncher.punch(&pool, &runtime).await);
+        assert!(gate.try_acquire().is_some(), "no slot taken, no wait started");
+    }
+
+    /// Binding a puncher to a node drops a reservation made on another.
+    #[tokio::test]
+    async fn rebinding_drops_a_reservation_on_the_old_node() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let old_gate = RandomPunchGate::with_interval(Duration::ZERO);
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, false, FIREWALL_RANDOM, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(old_gate.clone());
+        assert!(puncher.reserve_random_punch());
+        assert!(old_gate.try_acquire().is_none(), "reserved on the old node");
+
+        let (_task, handle) = spawn(
+            &runtime,
+            DhtConfig { bootstrap: vec![], ephemeral: Some(true), ..DhtConfig::default() },
+        )
+        .await
+        .expect("spawn");
+        puncher.limit_random_punches(&handle);
+        assert!(old_gate.try_acquire().is_some(), "old node's slot freed");
+        assert!(puncher.reserve_random_punch(), "the new node's slot is taken afresh");
     }
 }
