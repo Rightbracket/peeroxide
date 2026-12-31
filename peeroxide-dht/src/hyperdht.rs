@@ -23,9 +23,10 @@ use crate::hyperdht_messages::{
     decode_hyper_peer_from_bytes,
     decode_lookup_raw_reply_from_bytes, decode_mutable_get_response_from_bytes,
     encode_announce_to_bytes, encode_hyper_peer_to_bytes,
-    encode_mutable_put_request_to_bytes, AnnounceMessage, HandshakeMessage, HolepunchMessage,
-    HolepunchPayload, HyperPeer, MutablePutRequest, NoisePayload, RelayInfo, RelayThroughInfo,
-    SecretStreamInfo, UdxInfo, ANNOUNCE, ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIND_PEER,
+    encode_mutable_put_request_to_bytes, AnnounceMessage, HandshakeMessage, HolepunchInfo,
+    HolepunchMessage, HolepunchPayload, HyperPeer, MutablePutRequest, NoisePayload, RelayInfo,
+    RelayThroughInfo, SecretStreamInfo, UdxInfo, ANNOUNCE, ERROR_ABORTED, ERROR_NONE,
+    ERROR_TRY_LATER, FIND_PEER,
     FIREWALL_OPEN, FIREWALL_UNKNOWN, IMMUTABLE_GET, IMMUTABLE_PUT, LOOKUP, MUTABLE_GET,
     MUTABLE_PUT, PEER_HANDSHAKE, PEER_HOLEPUNCH, UNANNOUNCE,
 };
@@ -58,6 +59,19 @@ pub(crate) const STREAM_SETUP_TIMEOUT: std::time::Duration = std::time::Duration
 /// How long the server side keeps a passive puncher answering a client's
 /// probes, as Node's `HANDSHAKE_INITIAL_TIMEOUT`.
 const PASSIVE_PUNCHER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long [`run_server`] answers a handshake's PEER_HOLEPUNCH rounds,
+/// counted from the handshake. Node's server gives a handshake's puncher
+/// `HANDSHAKE_INITIAL_TIMEOUT` (10 s) to start punching and answers the
+/// handshake nothing once that puncher is gone.
+const SERVER_HANDSHAKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The most handshakes [`run_server`] holds state for at once. Node's server
+/// bounds its list by time alone, but a remote peer can complete handshakes
+/// with fresh keys as fast as it likes, so time alone does not bound it.
+/// Past this the oldest is dropped first: a flood can cost a client its
+/// holepunch, never its handshake. Legitimate traffic stays far below it.
+const MAX_SERVER_HANDSHAKES: usize = 1024;
 
 /// How long a connection through a relay has from the start of its
 /// connection to the relay to the relay's pairing, as Node's `relayTimeout`.
@@ -2618,9 +2632,69 @@ fn reserve_dial_punch(puncher: &mut Holepuncher) -> Result<(), HyperDhtError> {
 // ── Server-side event handler ─────────────────────────────────────────────────
 
 /// Per-server state for pending handshake and holepunch exchanges.
+///
+/// As Node's server (`_holepunches` in `lib/server.js`), a handshake's reply
+/// gives it an id, and its PEER_HOLEPUNCH rounds carry that id, so a round
+/// is matched to its handshake without trying every secret held.
 pub struct ServerSession {
-    /// Cached holepunch secrets indexed by remote public key.
-    holepunch_secrets: std::collections::HashMap<[u8; 32], ServerPeerState>,
+    /// Each handshake held, with the time its window ends, oldest first.
+    /// All share one window, so they also end in this order.
+    handshakes: std::collections::VecDeque<(tokio::time::Instant, ServerPeerState)>,
+    /// The id of the first handshake in `handshakes`; ids follow on by one.
+    first_id: u64,
+    window: std::time::Duration,
+    capacity: usize,
+}
+
+impl ServerSession {
+    fn new(window: std::time::Duration, capacity: usize) -> Self {
+        Self {
+            handshakes: std::collections::VecDeque::new(),
+            first_id: 0,
+            window,
+            capacity,
+        }
+    }
+
+    /// The id the next handshake given to [`insert`](Self::insert) is held
+    /// under. Dropping handshakes does not change it.
+    fn next_id(&self) -> u64 {
+        self.first_id + self.handshakes.len() as u64
+    }
+
+    /// Hold a handshake's state under [`next_id`](Self::next_id) for the
+    /// window, dropping the oldest handshake when as many as the capacity are
+    /// held.
+    fn insert(&mut self, state: ServerPeerState) {
+        self.retire();
+        if self.handshakes.len() >= self.capacity {
+            self.handshakes.pop_front();
+            self.first_id += 1;
+        }
+        let ends = tokio::time::Instant::now() + self.window;
+        self.handshakes.push_back((ends, state));
+    }
+
+    /// The state of the handshake `id` names, while its window lasts.
+    fn get(&self, id: u64) -> Option<&ServerPeerState> {
+        let index = usize::try_from(id.checked_sub(self.first_id)?).ok()?;
+        let (ends, state) = self.handshakes.get(index)?;
+        (tokio::time::Instant::now() < *ends).then_some(state)
+    }
+
+    /// Drop every handshake whose window has ended.
+    fn retire(&mut self) {
+        let now = tokio::time::Instant::now();
+        while self.handshakes.front().is_some_and(|(ends, _)| *ends <= now) {
+            self.handshakes.pop_front();
+            self.first_id += 1;
+        }
+    }
+
+    /// When the oldest handshake's window ends, if one is held.
+    fn next_end(&self) -> Option<tokio::time::Instant> {
+        self.handshakes.front().map(|(ends, _)| *ends)
+    }
 }
 
 #[allow(dead_code)]
@@ -2633,18 +2707,45 @@ struct ServerPeerState {
 }
 
 /// Run the server-side request loop for peer handshakes and holepunches.
+///
+/// A handshake's state is held for 10 s from the handshake, and at most 1024
+/// handshakes are held at once, the oldest dropped first. A PEER_HOLEPUNCH
+/// round names its handshake by the id the handshake's reply gave it; a round
+/// for a handshake no longer held gets no reply.
 pub async fn run_server(
-    mut event_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    event_rx: mpsc::UnboundedReceiver<ServerEvent>,
     config: ServerConfig,
     runtime: UdxRuntime,
     dht: DhtHandle,
 ) {
-    let mut session = ServerSession {
-        holepunch_secrets: std::collections::HashMap::new(),
-    };
+    let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+    serve(event_rx, config, runtime, dht, &mut session).await;
+}
+
+async fn serve(
+    mut event_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    config: ServerConfig,
+    runtime: UdxRuntime,
+    dht: DhtHandle,
+    session: &mut ServerSession,
+) {
     let pool = SocketPool::new("0.0.0.0".into());
 
-    while let Some(event) = event_rx.recv().await {
+    loop {
+        // A handshake's state is dropped when its window ends, not only when
+        // the next event comes, so its secret does not outlive the window.
+        let event = match session.next_end() {
+            Some(ends) => tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(ends) => {
+                    session.retire();
+                    continue;
+                }
+                event = event_rx.recv() => event,
+            },
+            None => event_rx.recv().await,
+        };
+        let Some(event) = event else { break };
         match event {
             ServerEvent::PeerHandshake {
                 msg,
@@ -2655,7 +2756,7 @@ pub async fn run_server(
             } => {
                 let reply = handle_server_handshake(
                     &config,
-                    &mut session,
+                    session,
                     msg,
                     &from,
                     target.as_ref(),
@@ -2669,15 +2770,7 @@ pub async fn run_server(
                 target: _,
                 reply_tx,
             } => {
-                let holepunch_secret =
-                    session.holepunch_secrets.values().find_map(|state| {
-                        let sp = SecurePayload::new(state.holepunch_secret);
-                        if sp.decrypt(&msg.payload).is_ok() {
-                            Some(state.holepunch_secret)
-                        } else {
-                            None
-                        }
-                    });
+                let holepunch_secret = session.get(msg.id).map(|state| state.holepunch_secret);
                 let reply: Option<Vec<u8>> = if let Some(secret) = holepunch_secret {
                     let (event_tx, _event_rx) = mpsc::unbounded_channel();
                     match build_passive_holepunch_reply(
@@ -2747,7 +2840,14 @@ fn handle_server_handshake(
         version: 1,
         error: 0,
         firewall: config.firewall,
-        holepunch: None,
+        // The id names this handshake's state in its PEER_HOLEPUNCH rounds,
+        // as Node's server gives it. No relays: run_server announces none,
+        // and clients holepunch only through a relay the server names, so
+        // they connect as they did when this was empty.
+        holepunch: Some(HolepunchInfo {
+            id: session.next_id(),
+            relays: vec![],
+        }),
         addresses4: vec![],
         addresses6: vec![],
         udx: Some(UdxInfo {
@@ -2771,25 +2871,23 @@ fn handle_server_handshake(
         Err(_) => return None,
     };
 
-    session.holepunch_secrets.insert(
-        nw_result.remote_public_key,
-        ServerPeerState {
-            holepunch_secret: nw_result.holepunch_secret,
-            remote_public_key: nw_result.remote_public_key,
-            client_address: from.clone(),
-            local_stream_id,
-            remote_udx: remote_payload.udx.clone(),
-        },
-    );
-
     let reply_msg = HandshakeMessage {
         mode: crate::hyperdht_messages::MODE_REPLY,
         noise: noise_reply,
         peer_address: Some(from.clone()),
         relay_address: None,
     };
+    let reply = crate::hyperdht_messages::encode_handshake_to_bytes(&reply_msg).ok()?;
 
-    crate::hyperdht_messages::encode_handshake_to_bytes(&reply_msg).ok()
+    session.insert(ServerPeerState {
+        holepunch_secret: nw_result.holepunch_secret,
+        remote_public_key: nw_result.remote_public_key,
+        client_address: from.clone(),
+        local_stream_id,
+        remote_udx: remote_payload.udx.clone(),
+    });
+
+    Some(reply)
 }
 
 /// Result returned by [`build_passive_holepunch_reply`].
@@ -4257,5 +4355,269 @@ mod dial_random_punch_tests {
         assert!(reply.puncher.reserve_random_punch(), "free again once the other punch ends");
 
         let _ = handle.destroy().await;
+    }
+}
+
+/// `run_server`'s handshake state. A remote peer can complete handshakes with
+/// fresh keys as fast as it likes, so the state for them must end with each
+/// handshake's window and stay under a cap, and a round must be matched to
+/// its handshake by the id the handshake's reply gave it, as Node's server
+/// does, rather than by trying every secret held.
+#[cfg(test)]
+mod server_session_tests {
+    use super::*;
+    use crate::hyperdht_messages::{
+        decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, FIREWALL_CONSISTENT,
+        MODE_FROM_RELAY,
+    };
+    use std::time::Duration;
+
+    fn client_address() -> Ipv4Peer {
+        Ipv4Peer { host: "127.0.0.1".into(), port: 40000 }
+    }
+
+    fn relay_address() -> Ipv4Peer {
+        Ipv4Peer { host: "127.0.0.1".into(), port: 49737 }
+    }
+
+    /// A fresh client's first Noise message to the server `server_pk`, as a
+    /// relay hands it on, with the client's side of the handshake.
+    fn client_hello(server_pk: [u8; 32]) -> (NoiseWrap, HandshakeMessage) {
+        let mut nw = NoiseWrap::new_initiator(KeyPair::generate().to_noise_keypair(), server_pk);
+        let noise = nw
+            .send(&NoisePayload {
+                version: 1,
+                error: ERROR_NONE,
+                firewall: FIREWALL_CONSISTENT,
+                holepunch: None,
+                addresses4: vec![client_address()],
+                addresses6: vec![],
+                udx: Some(UdxInfo { version: 1, reusable_socket: false, id: 1, seq: 0 }),
+                secret_stream: Some(SecretStreamInfo { version: 1 }),
+                relay_through: None,
+                relay_addresses: None,
+            })
+            .expect("client noise");
+        let msg = HandshakeMessage {
+            mode: MODE_FROM_RELAY,
+            noise,
+            peer_address: Some(client_address()),
+            relay_address: None,
+        };
+        (nw, msg)
+    }
+
+    /// The holepunch id the server's reply names, and the holepunch secret
+    /// the client derives from that reply.
+    fn client_finish(mut nw: NoiseWrap, reply: &[u8]) -> (u64, [u8; 32]) {
+        let reply = decode_handshake_from_bytes(reply).expect("decode handshake reply");
+        let payload = nw.recv(&reply.noise).expect("server noise");
+        let id = payload.holepunch.expect("the reply names a holepunch id").id;
+        (id, nw.finalize().expect("finalize").holepunch_secret)
+    }
+
+    fn handshake(config: &ServerConfig, session: &mut ServerSession) -> (u64, [u8; 32]) {
+        let (nw, msg) = client_hello(config.key_pair.public_key);
+        let reply = handle_server_handshake(config, session, msg, &relay_address(), None)
+            .expect("the server answers the handshake");
+        client_finish(nw, &reply)
+    }
+
+    /// The window is Node's: its server gives a handshake's puncher 10 s
+    /// (`HANDSHAKE_INITIAL_TIMEOUT`) to start punching, and a Node client
+    /// starts within it.
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_is_held_under_its_id_for_ten_seconds() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let (first, first_secret) = handshake(&config, &mut session);
+        let (second, second_secret) = handshake(&config, &mut session);
+        assert_eq!(session.get(first).map(|s| s.holepunch_secret), Some(first_secret));
+        assert_eq!(session.get(second).map(|s| s.holepunch_secret), Some(second_secret));
+
+        tokio::time::advance(Duration::from_millis(9_999)).await;
+        assert!(session.get(first).is_some(), "held until 10 s have passed");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(session.get(first).is_none(), "not held once 10 s have passed");
+        session.retire();
+        assert!(session.handshakes.is_empty(), "and its state is dropped");
+    }
+
+    /// Past its capacity the session drops the oldest handshake, so however
+    /// many handshakes come it holds no more, and new ones are still answered.
+    #[tokio::test]
+    async fn past_its_capacity_the_session_drops_the_oldest_handshake() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, 3);
+        let held: Vec<u64> = (0..3).map(|_| handshake(&config, &mut session).0).collect();
+        let (newest, _) = handshake(&config, &mut session);
+        assert!(session.get(held[0]).is_none(), "the oldest is dropped");
+        for id in [held[1], held[2], newest] {
+            assert!(session.get(id).is_some(), "the others are held");
+        }
+
+        for _ in 0..50 {
+            handshake(&config, &mut session);
+        }
+        assert_eq!(session.handshakes.len(), 3, "never more than its capacity");
+    }
+
+    /// `serve` running on its own task, as `run_server` runs it, with a
+    /// session of the given window and capacity.
+    struct Server {
+        key: [u8; 32],
+        events: mpsc::UnboundedSender<ServerEvent>,
+        task: JoinHandle<ServerSession>,
+        dht: DhtHandle,
+        _dht_task: JoinHandle<Result<(), DhtError>>,
+        _runtime: UdxRuntime,
+    }
+
+    impl Server {
+        async fn start(window: Duration, capacity: usize) -> Self {
+            let runtime = UdxRuntime::new().expect("runtime");
+            let (dht_task, dht) = crate::rpc::spawn(
+                &runtime,
+                DhtConfig {
+                    bootstrap: vec![],
+                    host: "127.0.0.1".into(),
+                    ephemeral: Some(true),
+                    ..DhtConfig::default()
+                },
+            )
+            .await
+            .expect("spawn dht");
+            let key_pair = KeyPair::generate();
+            let key = key_pair.public_key;
+            let config = ServerConfig::new(key_pair, FIREWALL_CONSISTENT);
+            let (events, event_rx) = mpsc::unbounded_channel();
+            let server_runtime = UdxRuntime::new().expect("server runtime");
+            let server_dht = dht.clone();
+            let task = tokio::spawn(async move {
+                let mut session = ServerSession::new(window, capacity);
+                serve(event_rx, config, server_runtime, server_dht, &mut session).await;
+                session
+            });
+            Self { key, events, task, dht, _dht_task: dht_task, _runtime: runtime }
+        }
+
+        async fn handshake(&self) -> (u64, [u8; 32]) {
+            let (nw, msg) = client_hello(self.key);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.events
+                .send(ServerEvent::PeerHandshake {
+                    msg,
+                    from: relay_address(),
+                    peer_address: Some(client_address()),
+                    target: None,
+                    reply_tx,
+                })
+                .expect("server running");
+            let reply = reply_rx
+                .await
+                .expect("server answers")
+                .expect("the server replies to the handshake");
+            client_finish(nw, &reply)
+        }
+
+        /// A probe round naming handshake `id`, encrypted with `secret`, and
+        /// the server's reply decrypted with `secret`, if it replied.
+        async fn round(&self, id: u64, secret: [u8; 32]) -> Option<HolepunchPayload> {
+            let token = [9u8; 32];
+            let payload = SecurePayload::new(secret)
+                .encrypt(&HolepunchPayload {
+                    error: ERROR_NONE,
+                    firewall: FIREWALL_CONSISTENT,
+                    round: 0,
+                    connected: false,
+                    punching: false,
+                    addresses: Some(vec![client_address()]),
+                    remote_address: None,
+                    token: Some(token),
+                    remote_token: None,
+                })
+                .expect("encrypt round");
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.events
+                .send(ServerEvent::PeerHolepunch {
+                    msg: HolepunchMessage {
+                        mode: MODE_FROM_RELAY,
+                        id,
+                        payload,
+                        peer_address: Some(client_address()),
+                    },
+                    from: relay_address(),
+                    peer_address: client_address(),
+                    target: None,
+                    reply_tx,
+                })
+                .expect("server running");
+            let reply = reply_rx.await.expect("server answers")?;
+            let reply = decode_holepunch_msg_from_bytes(&reply).expect("decode round reply");
+            let reply = SecurePayload::new(secret)
+                .decrypt(&reply.payload)
+                .expect("the reply is encrypted for this handshake");
+            assert_eq!(reply.remote_token, Some(token), "the reply answers this round");
+            Some(reply)
+        }
+
+        /// Close the server's events and return its session once it ends.
+        async fn stop(self) -> ServerSession {
+            drop(self.events);
+            let session = self.task.await.expect("server task");
+            let _ = self.dht.destroy().await;
+            session
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_for_an_expired_handshake_gets_no_reply() {
+        let window = Duration::from_secs(1);
+        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
+        let (id, secret) = server.handshake().await;
+        assert!(server.round(id, secret).await.is_some(), "answered within its window");
+
+        tokio::time::sleep(window).await;
+        assert!(server.round(id, secret).await.is_none(), "no reply once its window has ended");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_round_for_an_evicted_handshake_gets_no_reply() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, 2).await;
+        let (oldest, oldest_secret) = server.handshake().await;
+        let (middle, middle_secret) = server.handshake().await;
+        let (newest, newest_secret) = server.handshake().await;
+        assert!(server.round(oldest, oldest_secret).await.is_none(), "the oldest was dropped");
+        assert!(server.round(middle, middle_secret).await.is_some());
+        assert!(server.round(newest, newest_secret).await.is_some());
+        server.stop().await;
+    }
+
+    /// Only the secret of the handshake a round's id names is tried, so a
+    /// round costs one decrypt however many handshakes are held.
+    #[tokio::test]
+    async fn a_round_is_tried_only_against_the_handshake_its_id_names() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let (first, _) = server.handshake().await;
+        let (second, second_secret) = server.handshake().await;
+        assert!(
+            server.round(first, second_secret).await.is_none(),
+            "a round encrypted for another handshake gets no reply"
+        );
+        assert!(server.round(second, second_secret).await.is_some());
+        server.stop().await;
+    }
+
+    /// A handshake's state, its secret included, is dropped when its window
+    /// ends even when nothing else comes to the server.
+    #[tokio::test]
+    async fn a_handshake_is_dropped_when_its_window_ends_with_no_other_event() {
+        let window = Duration::from_millis(200);
+        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
+        server.handshake().await;
+        tokio::time::sleep(window).await;
+        let session = server.stop().await;
+        assert!(session.handshakes.is_empty());
     }
 }
