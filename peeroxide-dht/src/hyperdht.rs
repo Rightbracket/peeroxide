@@ -2763,6 +2763,7 @@ async fn run_server_with(
 /// round that would be a randomized punch while the node's single slot is
 /// taken, or too soon after the last one, is answered `ERROR_TRY_LATER` and
 /// opens nothing, as Node `hyperdht` `server.js`.
+#[allow(clippy::too_many_arguments)]
 async fn handle_server_holepunch(
     config: &ServerConfig,
     pool: &SocketPool,

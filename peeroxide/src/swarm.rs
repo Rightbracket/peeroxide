@@ -2030,7 +2030,7 @@ impl SwarmActor {
                     "passive holepunch: socket pool acquire failed: {e}"
                 )))
             })?;
-        // mutation
+        puncher.limit_random_punches(self.dht.dht());
 
         // Seed the passive puncher's NAT BEFORE punch() can run. auto_sample
         // takes ownership of the puncher socket's dht_reply_rx and must be
