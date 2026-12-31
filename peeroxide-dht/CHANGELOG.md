@@ -7,10 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Security
+### Fixed
 
-- **`peeroxide-dht` requires `curve25519-dalek` 4.1.4 or later** ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)), where it accepted any 4.x. Before 4.1.4, the crate's AVX-512 backend could compute a wrong result when it multiplied a point the remote chose, which `peeroxide-dht` does in the Noise handshake's key exchange and when verifying signatures against peer-supplied keys. That backend is built only by a nightly Rust compiler for x86_64, and used only on a CPU with AVX-512 IFMA and VL. A project that depends on `peeroxide-dht` gets the fixed version when it moves to this release, whatever its own `Cargo.lock` held.
-
+- **Randomized holepunches are limited to one at a time per DHT node.** A node behind a random-class NAT opened up to 256 birthday sockets for every punch it was asked to start, with no limit across punches, so a few requests could exhaust its file descriptors. As Node's `hyperdht` 6.37, one randomized punch runs at a time per node, shared by its servers and its own dials; the next starts at least 20 s after the last ends; other requests get `ERROR_TRY_LATER` (in `MODE_FROM_SERVER` for a relayed request, so the relay passes it on). `run_server` now keeps one puncher per handshake instead of one per holepunch message. Thanks to @ianfollett, whose pull request #82 reported and first addressed the problem.
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-dht-v1.8.2...peeroxide-dht-v1.8.3) - 2026-11-23
 
 ### Fixed
