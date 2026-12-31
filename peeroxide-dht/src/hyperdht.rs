@@ -4130,8 +4130,8 @@ mod passive_holepunch_helper_tests {
     }
 }
 
-/// The real `run_server` reply to holepunch messages
-/// that would start a randomized punch.
+/// The client side of the node's randomized-punch limit: the dial's
+/// reservation, its final-round check, and the passive reply's binding.
 #[cfg(test)]
 mod dial_random_punch_tests {
     use super::*;
@@ -4199,5 +4199,63 @@ mod dial_random_punch_tests {
             check_final_round_reply(&reply_with_error(ERROR_TRY_LATER)),
             Err(HyperDhtError::HolepunchFailed)
         ));
+    }
+
+    /// A passive puncher built for a node draws on that node's one slot:
+    /// while another punch holds it, the puncher cannot reserve it.
+    #[tokio::test]
+    async fn passive_reply_puncher_is_bound_to_the_nodes_slot() {
+        let rt = UdxRuntime::new().expect("runtime");
+        let cfg = HyperDhtConfig {
+            dht: crate::rpc::DhtConfig {
+                bootstrap: vec![],
+                ephemeral: Some(true),
+                ..crate::rpc::DhtConfig::default()
+            },
+            ..HyperDhtConfig::default()
+        };
+        let (_task, handle, _rx) = spawn(&rt, cfg).await.expect("spawn");
+        let pool = SocketPool::new("127.0.0.1".into());
+        let secret = [3u8; 32];
+        let client = Ipv4Peer { host: "127.0.0.1".into(), port: 40000 };
+        let incoming = SecurePayload::new(secret)
+            .encrypt(&HolepunchPayload {
+                error: 0,
+                firewall: FIREWALL_RANDOM,
+                round: 0,
+                connected: false,
+                punching: true,
+                addresses: Some(vec![client.clone()]),
+                remote_address: None,
+                token: Some([9u8; 32]),
+                remote_token: None,
+            })
+            .expect("encrypt");
+        let other_punch = handle
+            .dht()
+            .random_punch_gate()
+            .try_acquire()
+            .expect("an idle node admits a punch");
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut reply = build_passive_holepunch_reply(
+            FIREWALL_RANDOM,
+            &pool,
+            &rt,
+            &client,
+            secret,
+            &incoming,
+            7,
+            event_tx,
+            Some(handle.dht()),
+        )
+        .await
+        .expect("passive reply");
+        assert!(!reply.puncher.reserve_random_punch(), "the node's slot is taken");
+
+        drop(other_punch);
+        assert!(reply.puncher.reserve_random_punch(), "free again once the other punch ends");
+
+        let _ = handle.destroy().await;
     }
 }
