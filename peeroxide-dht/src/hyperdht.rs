@@ -60,10 +60,15 @@ pub(crate) const STREAM_SETUP_TIMEOUT: std::time::Duration = std::time::Duration
 /// probes, as Node's `HANDSHAKE_INITIAL_TIMEOUT`.
 const PASSIVE_PUNCHER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long [`run_server`] answers a handshake's PEER_HOLEPUNCH rounds,
-/// counted from the handshake. Node's server gives a handshake's puncher
-/// `HANDSHAKE_INITIAL_TIMEOUT` (10 s) to start punching and answers the
-/// handshake nothing once that puncher is gone.
+/// How long [`run_server`] holds a handshake's state and answers its
+/// PEER_HOLEPUNCH rounds: a fixed 10 s from the handshake. The length is
+/// Node's `HANDSHAKE_INITIAL_TIMEOUT`, the time its server gives a
+/// handshake's puncher to start punching. Node's lifetime is not fixed,
+/// though: it cancels that timer once punching starts, keeps the handshake's
+/// slot until `HANDSHAKE_CLEAR_WAIT` (10 s) after its puncher or stream
+/// closes, answers a round for a slot without a usable puncher with an
+/// encrypted abort, and reuses freed slots. run_server keeps no puncher in a
+/// handshake's state and sends no abort, so a fixed deadline bounds it.
 const SERVER_HANDSHAKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The most handshakes [`run_server`] holds state for at once. Node's server
