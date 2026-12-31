@@ -28,10 +28,11 @@ use std::time::Duration;
 use libudx::UdxRuntime;
 use peeroxide::{spawn as spawn_swarm, JoinOpts, SwarmConfig, SwarmConnection, SwarmHandle};
 use peeroxide_dht::crypto::hash;
+use peeroxide_dht::holepuncher::Holepuncher;
 use peeroxide_dht::hyperdht::{spawn, HyperDhtConfig, KeyPair};
 use peeroxide_dht::hyperdht_messages::{
     decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, HolepunchPayload, NoisePayload,
-    RelayInfo, UdxInfo, ERROR_NONE, FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
+    RelayInfo, UdxInfo, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
     PEER_HANDSHAKE, PEER_HOLEPUNCH,
 };
 use peeroxide_dht::messages::Ipv4Peer;
@@ -39,6 +40,7 @@ use peeroxide_dht::noise::Keypair as NoiseKeypair;
 use peeroxide_dht::noise_wrap::NoiseWrap;
 use peeroxide_dht::rpc::{DhtConfig, UserRequestParams};
 use peeroxide_dht::secure_payload::SecurePayload;
+use peeroxide_dht::socket_pool::SocketPool;
 use peeroxide_dht::Router;
 
 fn local_dht(bootstrap: Vec<String>, firewalled: bool) -> HyperDhtConfig {
@@ -320,6 +322,33 @@ impl RelayedTestnet {
         Ok(Some(secure.decrypt(&reply.payload)?))
     }
 
+    /// Send a PEER_HOLEPUNCH `punching=true` round from a client behind a
+    /// random-class NAT, the kind of punch a node may run one of at a time.
+    async fn probe_random_punch(
+        &self,
+        id: u64,
+        secure: &SecurePayload,
+    ) -> Result<Option<HolepunchPayload>, Box<dyn std::error::Error>> {
+        let round = HolepunchPayload {
+            error: ERROR_NONE,
+            firewall: FIREWALL_RANDOM,
+            round: 1,
+            connected: false,
+            punching: true,
+            addresses: Some(vec![Ipv4Peer { host: "127.0.0.1".to_string(), port: 9 }]),
+            remote_address: None,
+            token: Some([7; 32]),
+            remote_token: None,
+        };
+        let value = Router::encode_client_holepunch(id, secure.encrypt(&round)?, None)?;
+        let reply = match self.request(PEER_HOLEPUNCH, value, 0).await {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let reply = decode_holepunch_msg_from_bytes(&reply)?;
+        Ok(Some(secure.decrypt(&reply.payload)?))
+    }
+
     async fn destroy(self) -> Result<(), Box<dyn std::error::Error>> {
         self.server.destroy().await?;
         self.client.destroy().await?;
@@ -483,6 +512,53 @@ async fn run_direct_rust_client() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "timed out reading on the client")??
         .ok_or("client stream closed")?;
     assert_eq!(got, b"pong");
+
+    net.destroy().await
+}
+
+/// A swarm server shares its node's one randomized-punch slot: while another
+/// punch holds it, a relayed punching round is answered `ERROR_TRY_LATER`
+/// through the relay, and once it is free the round is admitted.
+#[tokio::test]
+async fn swarm_server_answers_try_later_while_the_nodes_slot_is_taken() {
+    with_timeout("swarm try-later test", run_busy_slot()).await;
+}
+
+async fn run_busy_slot() -> Result<(), Box<dyn std::error::Error>> {
+    let net = RelayedTestnet::start(64).await?;
+    let mut nw = net.noise_initiator();
+    let request = Router::encode_client_handshake(nw.send(&client_noise_payload())?, None, None)?;
+    let reply = net
+        .request(PEER_HANDSHAKE, request, 0)
+        .await?
+        .ok_or("handshake reply without a value")?;
+    let payload = nw.recv(&decode_handshake_from_bytes(&reply)?.noise)?;
+    let holepunch = payload.holepunch.ok_or("the server should offer a holepunch")?;
+    let secure = SecurePayload::new(nw.finalize()?.holepunch_secret);
+
+    // Another punch on the server's node, standing in for one of its other
+    // servers or its own dials.
+    let pool = SocketPool::new("127.0.0.1".to_string());
+    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut other_punch = Holepuncher::new(&pool, &net._rt, true, true, FIREWALL_RANDOM, event_tx).await?;
+    other_punch.limit_random_punches(net.server.dht().dht());
+    assert!(other_punch.reserve_random_punch(), "an idle node admits a punch");
+
+    let busy = net
+        .probe_random_punch(holepunch.id, &secure)
+        .await?
+        .ok_or("no reply: a relay dropped the try-later answer")?;
+    assert_eq!(busy.error, ERROR_TRY_LATER);
+    assert!(!busy.punching);
+
+    // That punch never began, so the node waits nothing once it is dropped.
+    drop(other_punch);
+    let admitted = net
+        .probe_random_punch(holepunch.id, &secure)
+        .await?
+        .ok_or("no reply after the slot was freed")?;
+    assert_eq!(admitted.error, ERROR_NONE);
+    assert!(admitted.punching);
 
     net.destroy().await
 }
