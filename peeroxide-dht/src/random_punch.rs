@@ -51,20 +51,33 @@ impl RandomPunchGate {
         state.active = true;
         Some(RandomPunchPermit {
             state: Arc::clone(&self.state),
+            started: false,
         })
     }
 }
 
-/// Holds the slot until dropped; dropping starts the interval.
+/// Holds the slot until dropped. The interval runs from the end of a punch
+/// that started, so dropping a permit whose punch never began (a refused
+/// round, a punch that could not start) frees the slot with no wait.
 pub(crate) struct RandomPunchPermit {
     state: Arc<Mutex<State>>,
+    started: bool,
+}
+
+impl RandomPunchPermit {
+    /// Record that the punch has begun sending probes or opening sockets.
+    pub(crate) fn mark_started(&mut self) {
+        self.started = true;
+    }
 }
 
 impl Drop for RandomPunchPermit {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active = false;
-        state.last_ended = Some(Instant::now());
+        if self.started {
+            state.last_ended = Some(Instant::now());
+        }
     }
 }
 
@@ -84,10 +97,19 @@ mod tests {
     #[test]
     fn next_punch_waits_the_interval_after_the_last_ends() {
         let gate = RandomPunchGate::with_interval(Duration::from_millis(150));
-        drop(gate.try_acquire().expect("idle node admits a punch"));
+        let mut permit = gate.try_acquire().expect("idle node admits a punch");
+        permit.mark_started();
+        drop(permit);
         assert!(gate.try_acquire().is_none(), "inside the interval");
         std::thread::sleep(Duration::from_millis(200));
         assert!(gate.try_acquire().is_some(), "after the interval");
+    }
+
+    #[test]
+    fn a_punch_that_never_started_leaves_no_wait() {
+        let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
+        drop(gate.try_acquire().expect("idle node admits a punch"));
+        assert!(gate.try_acquire().is_some());
     }
 
     #[test]

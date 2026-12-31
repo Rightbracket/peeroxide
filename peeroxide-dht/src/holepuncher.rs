@@ -130,7 +130,7 @@ impl Holepuncher {
     /// Whether punching this pair means a randomized punch (either side
     /// behind a random-class NAT), the kind that opens birthday sockets or
     /// sprays probes.
-    pub fn is_random_punch(&self) -> bool {
+    fn is_random_punch(&self) -> bool {
         self.remote_firewall >= FIREWALL_RANDOM || self.nat.firewall >= FIREWALL_RANDOM
     }
 
@@ -330,8 +330,7 @@ impl Holepuncher {
         };
 
         if local == FIREWALL_CONSISTENT && remote >= FIREWALL_RANDOM {
-            if !self.reserve_random_punch() {
-                self.punching = false;
+            if !self.start_random_punch() {
                 return false;
             }
             self.random_probes(&verified_addr).await;
@@ -339,8 +338,7 @@ impl Holepuncher {
         }
 
         if local >= FIREWALL_RANDOM && remote == FIREWALL_CONSISTENT {
-            if !self.reserve_random_punch() {
-                self.punching = false;
+            if !self.start_random_punch() {
                 return false;
             }
             self.open_birthday_sockets(pool, runtime, &verified_addr).await;
@@ -351,6 +349,19 @@ impl Holepuncher {
         }
 
         false
+    }
+
+    /// Take the node's slot if not yet held, and mark the punch as begun so
+    /// the 20 s interval runs from its end. `false` when the slot is busy.
+    fn start_random_punch(&mut self) -> bool {
+        if !self.reserve_random_punch() {
+            self.punching = false;
+            return false;
+        }
+        if let Some(permit) = self.random_permit.as_mut() {
+            permit.mark_started();
+        }
+        true
     }
 
     fn first_verified_address(&self) -> Option<Ipv4Peer> {
@@ -974,8 +985,8 @@ mod random_punch_limit_tests {
     use crate::rpc::{spawn, DhtConfig};
     use libudx::UdxRuntime;
 
-    /// GHSA-hqmm-cjjj-h69x: a puncher behind a random-class NAT opened up to
-    /// 256 birthday sockets per punch with no limit across punches.
+    /// A puncher behind a random-class NAT opened up to 256 birthday sockets
+    /// per punch with no limit across punches.
     #[tokio::test]
     async fn punch_opens_no_birthday_sockets_while_the_nodes_slot_is_taken() {
         let runtime = UdxRuntime::new().expect("runtime");
@@ -1017,7 +1028,7 @@ mod random_punch_limit_tests {
     #[tokio::test]
     async fn a_punch_that_does_not_start_frees_the_slot() {
         let runtime = UdxRuntime::new().expect("runtime");
-        let gate = RandomPunchGate::with_interval(Duration::ZERO);
+        let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
 
         let pool = SocketPool::new("127.0.0.1".to_string());
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -1030,6 +1041,35 @@ mod random_punch_limit_tests {
 
         // No remote addresses: there is nothing to punch toward.
         assert!(!puncher.punch(&pool, &runtime).await);
-        assert!(gate.try_acquire().is_some(), "slot freed");
+        assert!(gate.try_acquire().is_some(), "slot freed, with no wait");
+    }
+
+    #[tokio::test]
+    async fn a_started_punch_holds_the_slot_then_the_interval() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(gate.clone());
+        puncher.nat.firewall = FIREWALL_RANDOM;
+        puncher.update_remote(
+            true,
+            FIREWALL_CONSISTENT,
+            &[Ipv4Peer { host: "127.0.0.1".into(), port: 9 }],
+            Some("127.0.0.1"),
+        );
+
+        // Birthday sockets open, then the keep-alive loop runs for tens of
+        // seconds; cut it off while the punch is under way.
+        let _ = tokio::time::timeout(Duration::from_millis(500), puncher.punch(&pool, &runtime)).await;
+        assert!(puncher.sockets.len() > 1, "the punch opened birthday sockets");
+        assert!(gate.try_acquire().is_none(), "slot held while punching");
+
+        puncher.destroy();
+        assert!(gate.try_acquire().is_none(), "interval runs from the end of a started punch");
     }
 }

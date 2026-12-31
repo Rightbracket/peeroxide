@@ -1923,6 +1923,10 @@ impl HyperDhtHandle {
         //      `ERROR_TRY_LATER` is retried in the next probe round,
         //      `ERROR_ABORTED` returns `HolepunchAborted`, anything else
         //      returns `HolepunchFailed`.
+        //   5. A randomized punch needs the node's one slot, taken before the
+        //      final round: when it is busy, or the server answers the final
+        //      round with an error such as `ERROR_TRY_LATER`, the dial ends
+        //      with `HolepunchFailed` and opens nothing.
 
         /// Maximum wall-clock time spent in the full holepunch flow (probes +
         /// final punch + waiting for Connected).
@@ -2159,7 +2163,7 @@ impl HyperDhtHandle {
         if !puncher.reserve_random_punch() {
             tracing::debug!("randomized punch slot busy, giving up the holepunch");
             puncher.destroy();
-            return Err(HyperDhtError::HolepunchAborted);
+            return Err(HyperDhtError::HolepunchFailed);
         }
 
         // ── Final punch round (single round with punching=true) ─────────────
@@ -2615,27 +2619,47 @@ struct PassivePunch {
     /// A puncher still waiting for the client's punching round is
     /// destroyed after this.
     stage_deadline: tokio::time::Instant,
+    /// The staged puncher timed out unused: the handshake is no longer
+    /// answered, as on main where a message's puncher lived 10 s.
+    expired: bool,
 }
-
-/// How long a staged passive puncher waits for the client's punching
-/// round, before its socket is given back.
-const PASSIVE_PUNCHER_STAGE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How often `run_server` looks for staged punchers past their deadline.
 const PASSIVE_PUNCHER_SWEEP: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Timings of `run_server`'s staged punchers; a field so a test can shorten them.
+#[derive(Clone, Copy)]
+struct PassiveTiming {
+    stage_ttl: std::time::Duration,
+    sweep: std::time::Duration,
+}
+
 /// Run the server-side request loop for peer handshakes and holepunches.
 pub async fn run_server(
+    event_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    config: ServerConfig,
+    runtime: UdxRuntime,
+    dht: DhtHandle,
+) {
+    let timing = PassiveTiming {
+        stage_ttl: PASSIVE_PUNCHER_WAIT,
+        sweep: PASSIVE_PUNCHER_SWEEP,
+    };
+    run_server_with(event_rx, config, runtime, dht, timing).await;
+}
+
+async fn run_server_with(
     mut event_rx: mpsc::UnboundedReceiver<ServerEvent>,
     config: ServerConfig,
     runtime: UdxRuntime,
     dht: DhtHandle,
+    timing: PassiveTiming,
 ) {
     let mut session = ServerSession {
         holepunch_secrets: std::collections::HashMap::new(),
     };
     let pool = SocketPool::new("0.0.0.0".into());
-    let mut sweep = tokio::time::interval(PASSIVE_PUNCHER_SWEEP);
+    let mut sweep = tokio::time::interval(timing.sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
@@ -2650,6 +2674,7 @@ pub async fn run_server(
                     if now >= passive.stage_deadline {
                         if let Some(mut puncher) = passive.puncher.take() {
                             puncher.destroy();
+                            passive.expired = true;
                         }
                     }
                 }
@@ -2692,6 +2717,7 @@ pub async fn run_server(
                             &pool,
                             &runtime,
                             &dht,
+                            timing.stage_ttl,
                             state,
                             &msg,
                             &peer_address,
@@ -2718,6 +2744,7 @@ async fn handle_server_holepunch(
     pool: &SocketPool,
     runtime: &UdxRuntime,
     dht: &DhtHandle,
+    stage_ttl: std::time::Duration,
     state: &mut ServerPeerState,
     msg: &HolepunchMessage,
     peer_address: &Ipv4Peer,
@@ -2728,18 +2755,21 @@ async fn handle_server_holepunch(
     if state.passive.is_none() {
         // No receiver: the puncher's events are only used by clients.
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
-        let (mut puncher, local_addrs) =
+        let (puncher, local_addrs) =
             stage_passive_puncher(pool, runtime, peer_address, &remote_hp, event_tx, Some(dht))
                 .await
                 .ok()?;
-        puncher.limit_random_punches(dht);
         state.passive = Some(PassivePunch {
             puncher: Some(puncher),
             local_addrs,
-            stage_deadline: tokio::time::Instant::now() + PASSIVE_PUNCHER_STAGE_TTL,
+            stage_deadline: tokio::time::Instant::now() + stage_ttl,
+            expired: false,
         });
     }
     let passive = state.passive.as_mut()?;
+    if passive.expired {
+        return None;
+    }
 
     if let (Some(puncher), Some(addrs)) = (passive.puncher.as_mut(), &remote_hp.addresses) {
         puncher.update_remote(true, remote_hp.firewall, addrs, Some(peer_address.host.as_str()));
@@ -2945,6 +2975,8 @@ async fn stage_passive_puncher(
     // Critical: this is what makes the T8 coerce_firewall revert safe on
     // the passive path.
     if let Some(dht_handle) = dht {
+        // Every punch this node's servers start draws on its one slot.
+        puncher.limit_random_punches(dht_handle);
         let added = puncher.auto_sample(dht_handle).await;
         tracing::debug!(added, firewall = puncher.nat.firewall, "passive auto_sample");
     }
@@ -4231,7 +4263,7 @@ mod passive_holepunch_helper_tests {
     }
 }
 
-/// GHSA-hqmm-cjjj-h69x: the real `run_server` reply to holepunch messages
+/// The real `run_server` reply to holepunch messages
 /// that would start a randomized punch.
 #[cfg(test)]
 mod run_server_random_punch_tests {
@@ -4249,6 +4281,14 @@ mod run_server_random_punch_tests {
     }
 
     async fn start_server() -> Server {
+        let timing = PassiveTiming {
+            stage_ttl: PASSIVE_PUNCHER_WAIT,
+            sweep: PASSIVE_PUNCHER_SWEEP,
+        };
+        start_server_with(timing).await
+    }
+
+    async fn start_server_with(timing: PassiveTiming) -> Server {
         let rt = UdxRuntime::new().expect("runtime");
         let cfg = HyperDhtConfig {
             dht: crate::rpc::DhtConfig {
@@ -4262,11 +4302,12 @@ mod run_server_random_punch_tests {
         let key_pair = KeyPair::generate();
         let key = key_pair.public_key;
         let (events, event_rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_server(
+        tokio::spawn(run_server_with(
             event_rx,
             ServerConfig::new(key_pair, FIREWALL_RANDOM),
             UdxRuntime::new().expect("server runtime"),
             handle.dht().clone(),
+            timing,
         ));
         Server { handle, events, key, _rt: rt }
     }
@@ -4375,30 +4416,57 @@ mod run_server_random_punch_tests {
         assert_eq!(direct.mode, MODE_REPLY);
         assert_eq!(direct.payload.error, ERROR_TRY_LATER);
 
-        // The interval runs from the end of the other punch, so the slot is
-        // still refused right after it ends.
+        // That punch never began, so its end starts no wait: the next round
+        // is admitted.
         drop(other_punch);
         let after = holepunch(&server, secret, MODE_FROM_RELAY, true).await;
-        assert_eq!(after.payload.error, ERROR_TRY_LATER);
+        assert_eq!(after.payload.error, ERROR_NONE);
+        assert!(after.payload.punching);
 
         let _ = server.handle.destroy().await;
     }
 
-    /// One punch per node across its servers: once a client's punching round
-    /// is admitted, another client's round is told to try later.
+    /// A staged puncher that no punching round claims is destroyed, and its
+    /// handshake is no longer answered, as a message's puncher on main.
     #[tokio::test]
-    async fn second_handshake_punching_after_an_admitted_punch_is_told_to_try_later() {
-        let server = start_server().await;
-        let first = handshake(&server).await;
-        let second = handshake(&server).await;
+    async fn an_unused_staged_puncher_expires_and_its_handshake_goes_unanswered() {
+        let server = start_server_with(PassiveTiming {
+            stage_ttl: std::time::Duration::from_millis(100),
+            sweep: std::time::Duration::from_millis(20),
+        })
+        .await;
+        let secret = handshake(&server).await;
 
-        let admitted = holepunch(&server, first, MODE_FROM_RELAY, true).await;
-        assert_eq!(admitted.payload.error, ERROR_NONE);
-        assert!(admitted.payload.punching);
+        let first = holepunch(&server, secret, MODE_FROM_RELAY, false).await;
+        assert_eq!(first.payload.error, ERROR_NONE);
 
-        let refused = holepunch(&server, second, MODE_FROM_RELAY, true).await;
-        assert_eq!(refused.payload.error, ERROR_TRY_LATER);
-        assert_eq!(refused.mode, MODE_FROM_SERVER);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let sp = SecurePayload::new(secret);
+        let payload = sp
+            .encrypt(&HolepunchPayload {
+                error: 0,
+                firewall: FIREWALL_RANDOM,
+                round: 1,
+                connected: false,
+                punching: true,
+                addresses: Some(vec![client_addr()]),
+                remote_address: None,
+                token: Some([9u8; 32]),
+                remote_token: None,
+            })
+            .expect("encrypt");
+        server
+            .events
+            .send(ServerEvent::PeerHolepunch {
+                msg: HolepunchMessage { mode: MODE_FROM_RELAY, id: 7, payload, peer_address: None },
+                from: client_addr(),
+                peer_address: client_addr(),
+                target: None,
+                reply_tx,
+            })
+            .expect("send holepunch");
+        assert!(reply_rx.await.expect("reply").is_none(), "expired handshake is not answered");
 
         let _ = server.handle.destroy().await;
     }
