@@ -1885,6 +1885,22 @@ impl HyperDhtHandle {
         establish_stream_limited(&hp_result, runtime, shared, opts.limits()).await
     }
 
+    /// The puncher for one of this node's own dials, drawing on the node's
+    /// randomized-punch slot like its servers' punchers.
+    async fn open_dial_puncher(
+        &self,
+        pool: &SocketPool,
+        runtime: &UdxRuntime,
+        remote_firewall: u64,
+        event_tx: mpsc::UnboundedSender<HolepunchEvent>,
+    ) -> Result<Holepuncher, HyperDhtError> {
+        let mut puncher = Holepuncher::new(pool, runtime, true, true, remote_firewall, event_tx)
+            .await
+            .map_err(|_| HyperDhtError::HolepunchFailed)?;
+        puncher.limit_random_punches(&self.dht);
+        Ok(puncher)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_holepunch_rounds(
         &self,
@@ -1945,17 +1961,9 @@ impl HyperDhtHandle {
             .as_ref()
             .map_or(0, |hp| hp.id);
 
-        let mut puncher = Holepuncher::new(
-            &pool,
-            runtime,
-            true,
-            true,
-            remote_payload.firewall,
-            event_tx,
-        )
-        .await
-        .map_err(|_| HyperDhtError::HolepunchFailed)?;
-        puncher.limit_random_punches(&self.dht);
+        let mut puncher = self
+            .open_dial_puncher(&pool, runtime, remote_payload.firewall, event_tx)
+            .await?;
 
         // Seed the puncher's NAT classifier with reflexive samples from the
         // puncher socket's own UDP binding BEFORE punch() runs. Without this
@@ -2160,11 +2168,7 @@ impl HyperDhtHandle {
         // A randomized punch shares the node's one slot with its servers; a
         // dial that cannot have it gives up rather than open birthday
         // sockets or spray probes beside another punch.
-        if !puncher.reserve_random_punch() {
-            tracing::debug!("randomized punch slot busy, giving up the holepunch");
-            puncher.destroy();
-            return Err(HyperDhtError::HolepunchFailed);
-        }
+        reserve_dial_punch(&mut puncher)?;
 
         // ── Final punch round (single round with punching=true) ─────────────
         let final_round = last_round.saturating_add(1);
@@ -2217,12 +2221,9 @@ impl HyperDhtHandle {
             };
 
             if let Ok(reply_hp) = sp.decrypt(&hp_result.payload) {
-                if reply_hp.error != ERROR_NONE {
-                    // The server declined to punch (`ERROR_TRY_LATER` when its
-                    // node's randomized-punch slot is taken); punching alone
-                    // would only open sockets for nothing.
+                if let Err(e) = check_final_round_reply(&reply_hp) {
                     puncher.destroy();
-                    return Err(HyperDhtError::HolepunchFailed);
+                    return Err(e);
                 }
                 let verified_host = if reply_hp.remote_token == Some(final_outbound_token) {
                     Some(hp_result.peer_address.host.as_str())
@@ -2589,6 +2590,29 @@ async fn establish_stream_limited(
         socket,
         _relay_task: None,
     })
+}
+
+/// The server declined to punch (`ERROR_TRY_LATER` when its node's
+/// randomized-punch slot is taken); punching alone would only open sockets
+/// for nothing.
+fn check_final_round_reply(reply: &HolepunchPayload) -> Result<(), HyperDhtError> {
+    if reply.error == ERROR_NONE {
+        Ok(())
+    } else {
+        Err(HyperDhtError::HolepunchFailed)
+    }
+}
+
+/// A dial that needs a randomized punch takes the node's one slot, shared
+/// with its servers, before the final round; when it is busy the dial gives
+/// up rather than open birthday sockets or spray probes beside another punch.
+fn reserve_dial_punch(puncher: &mut Holepuncher) -> Result<(), HyperDhtError> {
+    if puncher.reserve_random_punch() {
+        return Ok(());
+    }
+    tracing::debug!("randomized punch slot busy, giving up the holepunch");
+    puncher.destroy();
+    Err(HyperDhtError::HolepunchFailed)
 }
 
 // ── Server-side event handler ─────────────────────────────────────────────────
@@ -4487,5 +4511,75 @@ mod run_server_random_punch_tests {
         assert_eq!(ports.len(), 1, "one puncher socket, not one per message: {ports:?}");
 
         let _ = server.handle.destroy().await;
+    }
+}
+
+#[cfg(test)]
+mod dial_random_punch_tests {
+    use super::*;
+    use crate::hyperdht_messages::FIREWALL_RANDOM;
+
+    fn reply_with_error(error: u64) -> HolepunchPayload {
+        HolepunchPayload {
+            error,
+            firewall: FIREWALL_RANDOM,
+            round: 3,
+            connected: false,
+            punching: false,
+            addresses: None,
+            remote_address: None,
+            token: None,
+            remote_token: None,
+        }
+    }
+
+    /// A dial to a peer behind a random-class NAT shares the node's slot:
+    /// while another punch holds it, the dial gives up and opens nothing,
+    /// and with the slot free it goes on.
+    #[tokio::test]
+    async fn dial_gives_up_while_the_nodes_slot_is_taken() {
+        let rt = UdxRuntime::new().expect("runtime");
+        let cfg = HyperDhtConfig {
+            dht: crate::rpc::DhtConfig {
+                bootstrap: vec![],
+                ephemeral: Some(true),
+                ..crate::rpc::DhtConfig::default()
+            },
+            ..HyperDhtConfig::default()
+        };
+        let (_task, handle, _rx) = spawn(&rt, cfg).await.expect("spawn");
+        let pool = SocketPool::new("127.0.0.1".into());
+        let other_punch = handle
+            .dht()
+            .random_punch_gate()
+            .try_acquire()
+            .expect("an idle node admits a punch");
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut dial = handle
+            .open_dial_puncher(&pool, &rt, FIREWALL_RANDOM, event_tx)
+            .await
+            .expect("dial puncher");
+        assert!(matches!(reserve_dial_punch(&mut dial), Err(HyperDhtError::HolepunchFailed)));
+
+        drop(other_punch);
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut dial = handle
+            .open_dial_puncher(&pool, &rt, FIREWALL_RANDOM, event_tx)
+            .await
+            .expect("dial puncher");
+        assert!(reserve_dial_punch(&mut dial).is_ok());
+
+        let _ = handle.destroy().await;
+    }
+
+    /// The dial ends on a final-round reply that declines the punch.
+    #[test]
+    fn final_round_ends_on_try_later_and_goes_on_otherwise() {
+        assert!(check_final_round_reply(&reply_with_error(ERROR_NONE)).is_ok());
+        assert!(matches!(
+            check_final_round_reply(&reply_with_error(ERROR_TRY_LATER)),
+            Err(HyperDhtError::HolepunchFailed)
+        ));
     }
 }
