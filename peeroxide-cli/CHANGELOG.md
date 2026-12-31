@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The `peeroxide` binary is built with fixed releases of `curve25519-dalek` and `serde_json`.** `Cargo.lock`, which the release binaries and `cargo install --locked` use, now pins `curve25519-dalek` 4.1.4 ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)) and `serde_json` 1.0.158 ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html), [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)), where it pinned 4.1.3 and 1.0.149. `Cargo.toml` also requires `curve25519-dalek` 4.1.4 or later, as `peeroxide-dht` does. The released binaries were not exposed. The `curve25519-dalek` bug is in its AVX-512 backend, which 4.1.3 builds only with a nightly Rust compiler for x86_64, and the release binaries are built with stable Rust; a binary built from source with nightly Rust and run on a CPU with AVX-512 IFMA and VL could compute a wrong result in the Noise handshake's key exchange or in a signature check against a key the remote chose. The `serde_json` bugs need its `raw_value` feature, which nothing here enables, or a map with `bool` keys, which nothing here parses.
+
 ## [0.3.6](https://github.com/Rightbracket/peeroxide/compare/peeroxide-cli-v0.3.5...peeroxide-cli-v0.3.6) - 2026-11-23
 
 ### Other
