@@ -27,6 +27,7 @@ use tokio::time::{sleep, Duration};
 use crate::hyperdht_messages::{FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN};
 use crate::messages::Ipv4Peer;
 use crate::nat::Nat;
+use crate::random_punch::{PermitSlot, RandomPunchGate};
 use crate::socket_pool::{
     coerce_firewall, random_port, HolepunchEvent as ProbeEvent, SocketPool, SocketRef,
 };
@@ -45,6 +46,21 @@ pub struct RemoteAddress {
     pub host: String,
     pub port: u16,
     pub verified: bool,
+}
+
+/// Frees a puncher's slot when the `punch` future holding it is dropped
+/// before it finished.
+struct ReleaseOnCancel {
+    slot: PermitSlot,
+    armed: bool,
+}
+
+impl Drop for ReleaseOnCancel {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.release();
+        }
+    }
 }
 
 pub struct Holepuncher {
@@ -72,6 +88,14 @@ pub struct Holepuncher {
     /// socket opened by `open_birthday_sockets`). `destroy()` aborts all
     /// of them so cleanup is bounded and no task outlives the Holepuncher.
     recv_tasks: RecvTasks,
+
+    /// The node's randomized-punch budget this puncher draws on, once
+    /// [`Self::limit_random_punches`] has bound it.
+    random_gate: Option<RandomPunchGate>,
+    /// Held from the moment a randomized punch is admitted until the probe
+    /// loops end, the puncher is destroyed or dropped, or the `punch` future
+    /// holding it is dropped.
+    random_permit: PermitSlot,
 }
 
 impl Holepuncher {
@@ -106,7 +130,47 @@ impl Holepuncher {
             event_tx,
             connected_flag,
             recv_tasks: RecvTasks(recv_task.into_iter().collect()),
+            random_gate: None,
+            random_permit: PermitSlot::default(),
         })
+    }
+
+    /// Bind this puncher to `dht`'s randomized-punch budget (one such punch
+    /// at a time per DHT node, at least 20 s apart, as Node `hyperdht`).
+    /// Once bound, [`Self::punch`] declines a randomized punch the budget
+    /// does not admit. Unbound punchers are unlimited, as before.
+    pub fn limit_random_punches(&mut self, dht: &crate::rpc::DhtHandle) {
+        self.random_gate = Some(dht.random_punch_gate().clone());
+        // A reservation on the node it was bound to before would count
+        // against this one.
+        self.random_permit.release();
+    }
+
+    /// Whether punching this pair means a randomized punch (either side
+    /// behind a random-class NAT), the kind that opens birthday sockets or
+    /// sprays probes.
+    fn is_random_punch(&self) -> bool {
+        self.remote_firewall >= FIREWALL_RANDOM || self.nat.firewall >= FIREWALL_RANDOM
+    }
+
+    /// Reserve the node's randomized-punch slot for this puncher. Returns
+    /// `true` when the punch may go ahead (not randomized, not bound to a
+    /// budget, already holding the slot, or the slot was free) and `false`
+    /// when the caller must answer "try later" instead of punching.
+    pub fn reserve_random_punch(&mut self) -> bool {
+        if !self.is_random_punch() || self.random_permit.is_held() {
+            return true;
+        }
+        let Some(gate) = &self.random_gate else {
+            return true;
+        };
+        match gate.try_acquire() {
+            Some(permit) => {
+                self.random_permit.hold(permit);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn update_remote(&mut self, punching: bool, firewall: u64, addresses: &[Ipv4Peer], verified_host: Option<&str>) {
@@ -251,6 +315,24 @@ impl Holepuncher {
         pool: &SocketPool,
         runtime: &libudx::UdxRuntime,
     ) -> bool {
+        // A future dropped part-way (a timeout, a select arm that lost) leaves
+        // the puncher with the owner, who may keep it; the slot must not stay
+        // held for as long as that lasts.
+        let mut guard = ReleaseOnCancel { slot: self.random_permit.clone(), armed: true };
+        let started = self.punch_inner(pool, runtime).await;
+        guard.armed = false;
+        if !started {
+            // Nothing is probing, so a slot reserved up front frees now.
+            self.random_permit.release();
+        }
+        started
+    }
+
+    async fn punch_inner(
+        &mut self,
+        pool: &SocketPool,
+        runtime: &libudx::UdxRuntime,
+    ) -> bool {
         if self.done() || self.remote_addresses.is_empty() {
             return false;
         }
@@ -270,13 +352,27 @@ impl Holepuncher {
         let Some(verified_addr) = verified else {
             return false;
         };
+        // An address the loops cannot send to must not take the node's slot,
+        // nor start its interval, for a punch that sends nothing.
+        if format!("{}:{}", verified_addr.host, verified_addr.port)
+            .parse::<SocketAddr>()
+            .is_err()
+        {
+            return false;
+        }
 
         if local == FIREWALL_CONSISTENT && remote >= FIREWALL_RANDOM {
+            if !self.start_random_punch() {
+                return false;
+            }
             self.random_probes(&verified_addr).await;
             return true;
         }
 
         if local >= FIREWALL_RANDOM && remote == FIREWALL_CONSISTENT {
+            if !self.start_random_punch() {
+                return false;
+            }
             self.open_birthday_sockets(pool, runtime, &verified_addr).await;
             if self.punching {
                 self.keep_alive_random_nat(&verified_addr).await;
@@ -285,6 +381,17 @@ impl Holepuncher {
         }
 
         false
+    }
+
+    /// Take the node's slot if not yet held, and mark the punch as begun so
+    /// the 20 s interval runs from its end. `false` when the slot is busy.
+    fn start_random_punch(&mut self) -> bool {
+        if !self.reserve_random_punch() {
+            self.punching = false;
+            return false;
+        }
+        self.random_permit.mark_started();
+        true
     }
 
     fn first_verified_address(&self) -> Option<Ipv4Peer> {
@@ -442,6 +549,9 @@ impl Holepuncher {
     }
 
     fn auto_destroy(&mut self) {
+        // The probe loops are over, so the node's slot frees even when a
+        // connected puncher stays up to answer the peer.
+        self.random_permit.release();
         if !self.connected {
             self.destroy();
         }
@@ -455,6 +565,7 @@ impl Holepuncher {
         self.punching = false;
         self.sockets.clear();
         self.nat.destroy();
+        self.random_permit.release();
 
         self.recv_tasks.abort_all();
 
@@ -895,5 +1006,185 @@ mod recv_adapter_tests {
         let result = Holepuncher::select_punch_addresses(None, 5678);
         let expected = Holepuncher::local_addresses(5678);
         assert_eq!(result, expected, "None nat.addresses → local only");
+    }
+}
+
+#[cfg(test)]
+mod random_punch_limit_tests {
+    use super::*;
+    use crate::rpc::{spawn, DhtConfig};
+    use libudx::UdxRuntime;
+
+    /// A puncher behind a random-class NAT opened up to 256 birthday sockets
+    /// per punch with no limit across punches.
+    #[tokio::test]
+    async fn punch_opens_no_birthday_sockets_while_the_nodes_slot_is_taken() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (_task, dht) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: vec![],
+                ephemeral: Some(true),
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .expect("spawn dht");
+        let _other_punch = dht
+            .random_punch_gate()
+            .try_acquire()
+            .expect("an idle node admits a punch");
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.limit_random_punches(&dht);
+        puncher.nat.firewall = FIREWALL_RANDOM;
+        puncher.update_remote(
+            true,
+            FIREWALL_CONSISTENT,
+            &[Ipv4Peer { host: "127.0.0.1".into(), port: 9 }],
+            Some("127.0.0.1"),
+        );
+
+        assert!(!puncher.reserve_random_punch());
+        assert!(!puncher.punch(&pool, &runtime).await);
+        assert_eq!(puncher.sockets.len(), 1, "only the primary socket");
+        let _ = dht.destroy().await;
+    }
+
+    #[tokio::test]
+    async fn a_punch_that_does_not_start_frees_the_slot() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, false, FIREWALL_RANDOM, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(gate.clone());
+        assert!(puncher.reserve_random_punch());
+        assert!(gate.try_acquire().is_none(), "slot held");
+
+        // No remote addresses: there is nothing to punch toward.
+        assert!(!puncher.punch(&pool, &runtime).await);
+        assert!(gate.try_acquire().is_some(), "slot freed, with no wait");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_started_punch_still_starts_the_interval() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(gate.clone());
+        puncher.nat.firewall = FIREWALL_CONSISTENT;
+        puncher.update_remote(
+            true,
+            FIREWALL_RANDOM,
+            &[Ipv4Peer { host: "192.0.2.1".into(), port: 9 }],
+            Some("192.0.2.1"),
+        );
+
+        // The probe loop sprays random ports of a documentation-range
+        // address and opens no sockets; cut it off while the punch is under way.
+        let _ = tokio::time::timeout(Duration::from_millis(300), puncher.punch(&pool, &runtime)).await;
+        assert!(
+            gate.try_acquire().is_none(),
+            "the 20 s interval runs from the end of a punch that started, cancelled or not"
+        );
+    }
+
+    /// A cancelled `punch` whose owner keeps the puncher frees the node's
+    /// slot at once; the owner holding the puncher is not a punch running.
+    #[tokio::test]
+    async fn a_cancelled_punch_frees_the_slot_though_its_owner_is_kept() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let gate = RandomPunchGate::with_interval(Duration::ZERO);
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(gate.clone());
+        puncher.nat.firewall = FIREWALL_CONSISTENT;
+        puncher.update_remote(
+            true,
+            FIREWALL_RANDOM,
+            &[Ipv4Peer { host: "192.0.2.1".into(), port: 9 }],
+            Some("192.0.2.1"),
+        );
+
+        {
+            let punch = puncher.punch(&pool, &runtime);
+            tokio::pin!(punch);
+            tokio::select! {
+                _ = &mut punch => panic!("the probe loop runs for tens of seconds"),
+                _ = sleep(Duration::from_millis(100)) => {
+                    assert!(gate.try_acquire().is_none(), "slot held while punching");
+                }
+            }
+        }
+        assert!(gate.try_acquire().is_some(), "slot freed by the cancellation");
+        drop(puncher);
+    }
+
+    /// An address the probe loops cannot send to neither takes the slot nor
+    /// starts the interval.
+    #[tokio::test]
+    async fn an_unsendable_address_takes_no_slot_and_starts_no_interval() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(gate.clone());
+        puncher.nat.firewall = FIREWALL_CONSISTENT;
+        puncher.update_remote(
+            true,
+            FIREWALL_RANDOM,
+            &[Ipv4Peer { host: "not an address".into(), port: 9 }],
+            Some("not an address"),
+        );
+
+        assert!(!puncher.punch(&pool, &runtime).await);
+        assert!(gate.try_acquire().is_some(), "no slot taken, no wait started");
+    }
+
+    /// Binding a puncher to a node drops a reservation made on another.
+    #[tokio::test]
+    async fn rebinding_drops_a_reservation_on_the_old_node() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let old_gate = RandomPunchGate::with_interval(Duration::ZERO);
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, false, FIREWALL_RANDOM, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(old_gate.clone());
+        assert!(puncher.reserve_random_punch());
+        assert!(old_gate.try_acquire().is_none(), "reserved on the old node");
+
+        let (_task, handle) = spawn(
+            &runtime,
+            DhtConfig { bootstrap: vec![], ephemeral: Some(true), ..DhtConfig::default() },
+        )
+        .await
+        .expect("spawn");
+        puncher.limit_random_punches(&handle);
+        assert!(old_gate.try_acquire().is_some(), "old node's slot freed");
+        assert!(puncher.reserve_random_punch(), "the new node's slot is taken afresh");
     }
 }

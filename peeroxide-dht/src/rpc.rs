@@ -405,9 +405,14 @@ pub struct DhtHandle {
     cmd_tx: mpsc::UnboundedSender<DhtCommand>,
     wire: crate::io::WireCounters,
     table: Arc<Mutex<RoutingTable>>,
+    random_punch: crate::random_punch::RandomPunchGate,
 }
 
 impl DhtHandle {
+    pub(crate) fn random_punch_gate(&self) -> &crate::random_punch::RandomPunchGate {
+        &self.random_punch
+    }
+
     /// Snapshot of cumulative wire bytes (sent, received) since the DHT
     /// started. Counts every UDP datagram exchanged by this node, including
     /// retries, queries, replies, and relays.
@@ -2144,6 +2149,7 @@ pub async fn spawn(
         cmd_tx,
         wire,
         table: Arc::clone(&table_for_handle),
+        random_punch: crate::random_punch::RandomPunchGate::new(),
     };
 
     Ok((handle, dht_handle))
