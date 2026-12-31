@@ -41,7 +41,7 @@ rand = "0.9"
 indexmap = "2"
 blake2 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-curve25519-dalek = "4"
+curve25519-dalek = "4.1.4"
 sha2 = "0.10"
 xsalsa20poly1305 = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
