@@ -2678,6 +2678,8 @@ const PASSIVE_PUNCHER_SWEEP: std::time::Duration = std::time::Duration::from_sec
 /// Timings of `run_server`'s staged punchers; a field so a test can shorten them.
 #[derive(Clone, Copy)]
 struct PassiveTiming {
+    /// How long a staged puncher waits for its punching round, and how long
+    /// a punched one keeps answering the client's probes afterwards.
     stage_ttl: std::time::Duration,
     sweep: std::time::Duration,
 }
@@ -2861,7 +2863,7 @@ async fn handle_server_holepunch(
                         if let Ok(rt) = UdxRuntime::new() {
                             puncher.punch(&pool, &rt).await;
                         }
-                        tokio::time::sleep(PASSIVE_PUNCHER_WAIT).await;
+                        tokio::time::sleep(stage_ttl).await;
                         puncher.destroy();
                     }));
                 }
@@ -4615,6 +4617,30 @@ mod run_server_random_punch_tests {
         drop(passive);
         let ended = tokio::time::timeout(std::time::Duration::from_secs(2), alive_rx).await;
         assert!(matches!(ended, Ok(Err(_))), "the task was aborted and dropped its sender");
+    }
+
+    /// Once the punch a round started has ended and its puncher is gone, the
+    /// handshake's addresses are stale and it is no longer answered.
+    #[tokio::test]
+    async fn a_handshake_whose_punch_ended_is_not_answered() {
+        let server = start_server_with(PassiveTiming {
+            stage_ttl: std::time::Duration::from_millis(100),
+            sweep: std::time::Duration::from_secs(3600),
+        })
+        .await;
+        let secret = handshake(&server).await;
+
+        let punching = try_holepunch(&server, secret, MODE_FROM_RELAY, true)
+            .await
+            .expect("the admitted round is answered");
+        assert_eq!(punching.payload.error, ERROR_NONE);
+        let again = try_holepunch(&server, secret, MODE_FROM_RELAY, false).await;
+        assert!(again.is_some(), "answered while the punch task runs");
+
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(try_holepunch(&server, secret, MODE_FROM_RELAY, false).await.is_none());
+
+        let _ = server.handle.destroy().await;
     }
 
     /// Repeating holepunch messages on one handshake must not open a socket

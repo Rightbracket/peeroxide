@@ -93,7 +93,8 @@ pub struct Holepuncher {
     /// [`Self::limit_random_punches`] has bound it.
     random_gate: Option<RandomPunchGate>,
     /// Held from the moment a randomized punch is admitted until the probe
-    /// loops end or the puncher is destroyed or dropped.
+    /// loops end, the puncher is destroyed or dropped, or the `punch` future
+    /// holding it is dropped.
     random_permit: PermitSlot,
 }
 
@@ -1074,7 +1075,7 @@ mod random_punch_limit_tests {
     }
 
     #[tokio::test]
-    async fn a_started_punch_holds_the_slot_then_the_interval() {
+    async fn a_cancelled_started_punch_still_starts_the_interval() {
         let runtime = UdxRuntime::new().expect("runtime");
         let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
 
@@ -1095,11 +1096,12 @@ mod random_punch_limit_tests {
         // The probe loop sprays random ports of a documentation-range
         // address and opens no sockets; cut it off while the punch is under way.
         let _ = tokio::time::timeout(Duration::from_millis(300), puncher.punch(&pool, &runtime)).await;
-        assert!(gate.try_acquire().is_none(), "slot held while punching");
-
-        puncher.destroy();
-        assert!(gate.try_acquire().is_none(), "interval runs from the end of a started punch");
+        assert!(
+            gate.try_acquire().is_none(),
+            "the 20 s interval runs from the end of a punch that started, cancelled or not"
+        );
     }
+
     /// A cancelled `punch` whose owner keeps the puncher frees the node's
     /// slot at once; the owner holding the puncher is not a punch running.
     #[tokio::test]
