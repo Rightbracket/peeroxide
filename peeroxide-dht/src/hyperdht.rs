@@ -2635,8 +2635,27 @@ pub async fn run_server(
         holepunch_secrets: std::collections::HashMap::new(),
     };
     let pool = SocketPool::new("0.0.0.0".into());
+    let mut sweep = tokio::time::interval(PASSIVE_PUNCHER_SWEEP);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    while let Some(event) = event_rx.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = event_rx.recv() => match event {
+                Some(event) => event,
+                None => break,
+            },
+            _ = sweep.tick() => {
+                let now = tokio::time::Instant::now();
+                for passive in session.holepunch_secrets.values_mut().filter_map(|s| s.passive.as_mut()) {
+                    if now >= passive.stage_deadline {
+                        if let Some(mut puncher) = passive.puncher.take() {
+                            puncher.destroy();
+                        }
+                    }
+                }
+                continue;
+            }
+        };
         match event {
             ServerEvent::PeerHandshake {
                 msg,
@@ -2661,58 +2680,119 @@ pub async fn run_server(
                 target: _,
                 reply_tx,
             } => {
-                let holepunch_secret =
-                    session.holepunch_secrets.values().find_map(|state| {
-                        let sp = SecurePayload::new(state.holepunch_secret);
-                        if sp.decrypt(&msg.payload).is_ok() {
-                            Some(state.holepunch_secret)
-                        } else {
-                            None
-                        }
-                    });
-                let reply: Option<Vec<u8>> = if let Some(secret) = holepunch_secret {
-                    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-                    match build_passive_holepunch_reply(
-                        config.firewall,
-                        &pool,
-                        &runtime,
-                        &peer_address,
-                        secret,
-                        &msg.payload,
-                        msg.id,
-                        event_tx,
-                        Some(&dht),
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            // The puncher answers the client's probes on the
-                            // addresses this reply gives it, punching first if
-                            // asked to, then for as long as Node keeps a
-                            // puncher waiting, and is then destroyed.
-                            let punching = result.remote_hp.punching;
-                            let mut puncher = result.puncher;
-                            tokio::spawn(async move {
-                                if punching {
-                                    let pool = SocketPool::new("0.0.0.0".into());
-                                    if let Ok(rt) = UdxRuntime::new() {
-                                        puncher.punch(&pool, &rt).await;
-                                    }
-                                }
-                                tokio::time::sleep(PASSIVE_PUNCHER_WAIT).await;
-                                puncher.destroy();
-                            });
-                            Some(result.reply_bytes)
-                        }
-                        Err(_) => None,
+                let state = session.holepunch_secrets.values_mut().find(|state| {
+                    SecurePayload::new(state.holepunch_secret)
+                        .decrypt(&msg.payload)
+                        .is_ok()
+                });
+                let reply = match state {
+                    Some(state) => {
+                        handle_server_holepunch(
+                            &config,
+                            &pool,
+                            &runtime,
+                            &dht,
+                            state,
+                            &msg,
+                            &peer_address,
+                        )
+                        .await
                     }
-                } else {
-                    None
+                    None => None,
                 };
                 let _ = reply_tx.send(reply);
             }
         }
     }
+}
+
+/// Answer one holepunch message for a handshake.
+///
+/// The handshake's first message opens its only puncher (one socket, plus
+/// the birthday sockets if it punches); later messages reuse it. A punching
+/// round that would be a randomized punch while the node's single slot is
+/// taken, or too soon after the last one, is answered `ERROR_TRY_LATER` and
+/// opens nothing, as Node `hyperdht` `server.js`.
+async fn handle_server_holepunch(
+    config: &ServerConfig,
+    pool: &SocketPool,
+    runtime: &UdxRuntime,
+    dht: &DhtHandle,
+    state: &mut ServerPeerState,
+    msg: &HolepunchMessage,
+    peer_address: &Ipv4Peer,
+) -> Option<Vec<u8>> {
+    let sp = SecurePayload::new(state.holepunch_secret);
+    let remote_hp = sp.decrypt(&msg.payload).ok()?;
+
+    if state.passive.is_none() {
+        // No receiver: the puncher's events are only used by clients.
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (mut puncher, local_addrs) =
+            stage_passive_puncher(pool, runtime, peer_address, &remote_hp, event_tx, Some(dht))
+                .await
+                .ok()?;
+        puncher.limit_random_punches(dht);
+        state.passive = Some(PassivePunch {
+            puncher: Some(puncher),
+            local_addrs,
+            stage_deadline: tokio::time::Instant::now() + PASSIVE_PUNCHER_STAGE_TTL,
+        });
+    }
+    let passive = state.passive.as_mut()?;
+
+    if let (Some(puncher), Some(addrs)) = (passive.puncher.as_mut(), &remote_hp.addresses) {
+        puncher.update_remote(true, remote_hp.firewall, addrs, Some(peer_address.host.as_str()));
+    }
+
+    let mut try_later = false;
+    if remote_hp.punching {
+        if let Some(puncher) = passive.puncher.as_mut() {
+            if puncher.reserve_random_punch() {
+                // The puncher answers the client's probes on the addresses the
+                // reply gives it, punching first, then for as long as Node
+                // keeps a puncher waiting, and is then destroyed.
+                if let Some(mut puncher) = passive.puncher.take() {
+                    tokio::spawn(async move {
+                        let pool = SocketPool::new("0.0.0.0".into());
+                        if let Ok(rt) = UdxRuntime::new() {
+                            puncher.punch(&pool, &rt).await;
+                        }
+                        tokio::time::sleep(PASSIVE_PUNCHER_WAIT).await;
+                        puncher.destroy();
+                    });
+                }
+            } else {
+                try_later = true;
+            }
+        }
+    }
+
+    let (error, punching, mode) = if try_later {
+        let mode = match msg.mode {
+            crate::hyperdht_messages::MODE_FROM_RELAY
+            | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => {
+                crate::hyperdht_messages::MODE_FROM_SERVER
+            }
+            _ => crate::hyperdht_messages::MODE_REPLY,
+        };
+        (ERROR_TRY_LATER, false, mode)
+    } else {
+        (ERROR_NONE, remote_hp.punching, crate::hyperdht_messages::MODE_REPLY)
+    };
+
+    encode_passive_reply(
+        config.firewall,
+        &sp,
+        peer_address,
+        &remote_hp,
+        passive.local_addrs.clone(),
+        error,
+        punching,
+        mode,
+        msg.id,
+    )
+    .ok()
 }
 
 fn handle_server_handshake(
@@ -2818,6 +2898,39 @@ pub async fn build_passive_holepunch_reply(
     let sp = SecurePayload::new(holepunch_secret);
     let remote_hp = sp.decrypt(incoming_payload)?;
 
+    let (puncher, local_punch_addrs) =
+        stage_passive_puncher(pool, runtime, peer_address, &remote_hp, event_tx, dht).await?;
+
+    let reply_bytes = encode_passive_reply(
+        config_firewall,
+        &sp,
+        peer_address,
+        &remote_hp,
+        local_punch_addrs,
+        ERROR_NONE,
+        remote_hp.punching,
+        crate::hyperdht_messages::MODE_REPLY,
+        msg_id,
+    )?;
+
+    Ok(PassiveHolepunchReply {
+        reply_bytes,
+        remote_hp,
+        payload: sp,
+        puncher,
+    })
+}
+
+/// Open a passive puncher for a client's holepunch payload, with the
+/// addresses to advertise for it.
+async fn stage_passive_puncher(
+    pool: &SocketPool,
+    runtime: &UdxRuntime,
+    peer_address: &Ipv4Peer,
+    remote_hp: &HolepunchPayload,
+    event_tx: mpsc::UnboundedSender<HolepunchEvent>,
+    dht: Option<&crate::rpc::DhtHandle>,
+) -> Result<(Holepuncher, Vec<Ipv4Peer>), HyperDhtError> {
     let mut puncher = Holepuncher::new(pool, runtime, true, false, remote_hp.firewall, event_tx)
         .await
         .map_err(|_| HyperDhtError::HolepunchFailed)?;
@@ -2832,14 +2945,8 @@ pub async fn build_passive_holepunch_reply(
     // Critical: this is what makes the T8 coerce_firewall revert safe on
     // the passive path.
     if let Some(dht_handle) = dht {
-        let added = puncher
-            .auto_sample(dht_handle)
-            .await;
-        tracing::debug!(
-            added,
-            firewall = puncher.nat.firewall,
-            "passive auto_sample"
-        );
+        let added = puncher.auto_sample(dht_handle).await;
+        tracing::debug!(added, firewall = puncher.nat.firewall, "passive auto_sample");
     }
 
     // Advertise the passive puncher's reachable addresses so the initiator
@@ -2856,35 +2963,41 @@ pub async fn build_passive_holepunch_reply(
         None => Vec::new(),
     };
 
+    Ok((puncher, local_punch_addrs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_passive_reply(
+    config_firewall: u64,
+    sp: &SecurePayload,
+    peer_address: &Ipv4Peer,
+    remote_hp: &HolepunchPayload,
+    local_punch_addrs: Vec<Ipv4Peer>,
+    error: u64,
+    punching: bool,
+    mode: u64,
+    msg_id: u64,
+) -> Result<Vec<u8>, HyperDhtError> {
     let reply_hp = HolepunchPayload {
-        error: 0,
+        error,
         firewall: config_firewall,
         round: remote_hp.round,
         connected: false,
-        punching: remote_hp.punching,
+        punching,
         addresses: Some(local_punch_addrs),
         remote_address: Some(peer_address.clone()),
         token: Some(sp.token(&peer_address.host)),
         remote_token: remote_hp.token,
     };
 
-    let encrypted_reply = sp.encrypt(&reply_hp)?;
-
     let reply_msg = HolepunchMessage {
-        mode: crate::hyperdht_messages::MODE_REPLY,
+        mode,
         id: msg_id,
-        payload: encrypted_reply,
+        payload: sp.encrypt(&reply_hp)?,
         peer_address: Some(peer_address.clone()),
     };
 
-    let reply_bytes = crate::hyperdht_messages::encode_holepunch_msg_to_bytes(&reply_msg)?;
-
-    Ok(PassiveHolepunchReply {
-        reply_bytes,
-        remote_hp,
-        payload: sp,
-        puncher,
-    })
+    Ok(crate::hyperdht_messages::encode_holepunch_msg_to_bytes(&reply_msg)?)
 }
 
 // ── Spawn ─────────────────────────────────────────────────────────────────────
@@ -4115,5 +4228,196 @@ mod passive_holepunch_helper_tests {
             result.puncher.primary_socket().is_some(),
             "puncher should have a primary socket"
         );
+    }
+}
+
+/// GHSA-hqmm-cjjj-h69x: the real `run_server` reply to holepunch messages
+/// that would start a randomized punch.
+#[cfg(test)]
+mod run_server_random_punch_tests {
+    use super::*;
+    use crate::hyperdht_messages::{
+        decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, FIREWALL_RANDOM,
+        MODE_FROM_CLIENT, MODE_FROM_RELAY, MODE_FROM_SERVER, MODE_REPLY,
+    };
+
+    struct Server {
+        handle: HyperDhtHandle,
+        events: mpsc::UnboundedSender<ServerEvent>,
+        key: [u8; 32],
+        _rt: UdxRuntime,
+    }
+
+    async fn start_server() -> Server {
+        let rt = UdxRuntime::new().expect("runtime");
+        let cfg = HyperDhtConfig {
+            dht: crate::rpc::DhtConfig {
+                bootstrap: vec![],
+                ephemeral: Some(true),
+                ..crate::rpc::DhtConfig::default()
+            },
+            ..HyperDhtConfig::default()
+        };
+        let (_task, handle, _rx) = spawn(&rt, cfg).await.expect("spawn");
+        let key_pair = KeyPair::generate();
+        let key = key_pair.public_key;
+        let (events, event_rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_server(
+            event_rx,
+            ServerConfig::new(key_pair, FIREWALL_RANDOM),
+            UdxRuntime::new().expect("server runtime"),
+            handle.dht().clone(),
+        ));
+        Server { handle, events, key, _rt: rt }
+    }
+
+    fn client_addr() -> Ipv4Peer {
+        Ipv4Peer { host: "127.0.0.1".into(), port: 40000 }
+    }
+
+    /// A client's real Noise handshake with the server; returns the
+    /// holepunch secret both sides derived.
+    async fn handshake(server: &Server) -> [u8; 32] {
+        let client = KeyPair::generate();
+        let mut nw = NoiseWrap::new_initiator(client.to_noise_keypair(), server.key);
+        let noise = nw
+            .send(&NoisePayload {
+                version: 1,
+                error: 0,
+                firewall: FIREWALL_RANDOM,
+                holepunch: None,
+                addresses4: vec![],
+                addresses6: vec![],
+                udx: Some(UdxInfo { version: 1, reusable_socket: true, id: 1, seq: 0 }),
+                secret_stream: Some(SecretStreamInfo { version: 1 }),
+                relay_through: None,
+                relay_addresses: None,
+            })
+            .expect("noise send");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        server
+            .events
+            .send(ServerEvent::PeerHandshake {
+                msg: HandshakeMessage {
+                    mode: MODE_FROM_CLIENT,
+                    noise,
+                    peer_address: None,
+                    relay_address: None,
+                },
+                from: client_addr(),
+                peer_address: None,
+                target: None,
+                reply_tx,
+            })
+            .expect("send handshake");
+        let reply = reply_rx.await.expect("reply").expect("handshake reply");
+        let reply = decode_handshake_from_bytes(&reply).expect("decode");
+        nw.recv(&reply.noise).expect("noise recv");
+        nw.finalize().expect("finalize").holepunch_secret
+    }
+
+    struct Reply {
+        mode: u64,
+        payload: HolepunchPayload,
+    }
+
+    async fn holepunch(server: &Server, secret: [u8; 32], mode: u64, punching: bool) -> Reply {
+        let sp = SecurePayload::new(secret);
+        let payload = sp
+            .encrypt(&HolepunchPayload {
+                error: 0,
+                firewall: FIREWALL_RANDOM,
+                round: 0,
+                connected: false,
+                punching,
+                addresses: Some(vec![client_addr()]),
+                remote_address: None,
+                token: Some([9u8; 32]),
+                remote_token: None,
+            })
+            .expect("encrypt");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        server
+            .events
+            .send(ServerEvent::PeerHolepunch {
+                msg: HolepunchMessage { mode, id: 7, payload, peer_address: None },
+                from: client_addr(),
+                peer_address: client_addr(),
+                target: None,
+                reply_tx,
+            })
+            .expect("send holepunch");
+        let bytes = reply_rx.await.expect("reply").expect("holepunch reply");
+        let msg = decode_holepunch_msg_from_bytes(&bytes).expect("decode");
+        Reply { mode: msg.mode, payload: sp.decrypt(&msg.payload).expect("decrypt") }
+    }
+
+    /// Node 6.37 allows one randomized punch per DHT node: while another
+    /// punch holds the slot, the server answers ERROR_TRY_LATER, in
+    /// MODE_FROM_SERVER for a relayed request so the relay passes it on.
+    #[tokio::test]
+    async fn busy_node_answers_try_later_in_a_mode_relays_pass() {
+        let server = start_server().await;
+        let secret = handshake(&server).await;
+        let other_punch = server
+            .handle
+            .dht()
+            .random_punch_gate()
+            .try_acquire()
+            .expect("idle node admits a punch");
+
+        let relayed = holepunch(&server, secret, MODE_FROM_RELAY, true).await;
+        assert_eq!(relayed.mode, MODE_FROM_SERVER);
+        assert_eq!(relayed.payload.error, ERROR_TRY_LATER);
+        assert!(!relayed.payload.punching);
+
+        let direct = holepunch(&server, secret, MODE_FROM_CLIENT, true).await;
+        assert_eq!(direct.mode, MODE_REPLY);
+        assert_eq!(direct.payload.error, ERROR_TRY_LATER);
+
+        // The interval runs from the end of the other punch, so the slot is
+        // still refused right after it ends.
+        drop(other_punch);
+        let after = holepunch(&server, secret, MODE_FROM_RELAY, true).await;
+        assert_eq!(after.payload.error, ERROR_TRY_LATER);
+
+        let _ = server.handle.destroy().await;
+    }
+
+    /// One punch per node across its servers: once a client's punching round
+    /// is admitted, another client's round is told to try later.
+    #[tokio::test]
+    async fn second_handshake_punching_after_an_admitted_punch_is_told_to_try_later() {
+        let server = start_server().await;
+        let first = handshake(&server).await;
+        let second = handshake(&server).await;
+
+        let admitted = holepunch(&server, first, MODE_FROM_RELAY, true).await;
+        assert_eq!(admitted.payload.error, ERROR_NONE);
+        assert!(admitted.payload.punching);
+
+        let refused = holepunch(&server, second, MODE_FROM_RELAY, true).await;
+        assert_eq!(refused.payload.error, ERROR_TRY_LATER);
+        assert_eq!(refused.mode, MODE_FROM_SERVER);
+
+        let _ = server.handle.destroy().await;
+    }
+
+    /// Repeating holepunch messages on one handshake must not open a socket
+    /// each: every reply advertises the one puncher's port.
+    #[tokio::test]
+    async fn repeated_holepunch_messages_share_one_puncher() {
+        let server = start_server().await;
+        let secret = handshake(&server).await;
+
+        let mut ports = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let reply = holepunch(&server, secret, MODE_FROM_RELAY, false).await;
+            assert_eq!(reply.payload.error, ERROR_NONE);
+            ports.extend(reply.payload.addresses.unwrap_or_default().iter().map(|a| a.port));
+        }
+        assert_eq!(ports.len(), 1, "one puncher socket, not one per message: {ports:?}");
+
+        let _ = server.handle.destroy().await;
     }
 }

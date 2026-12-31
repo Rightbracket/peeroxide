@@ -19,7 +19,7 @@ use peeroxide_dht::hyperdht::{
 use peeroxide_dht::hyperdht_messages::{
     encode_handshake_to_bytes, encode_holepunch_msg_to_bytes, HandshakeMessage, HolepunchInfo,
     HolepunchMessage, HolepunchPayload, NoisePayload, RelayThroughInfo, SecretStreamInfo, UdxInfo,
-    ERROR_NONE, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
+    ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
     MODE_FROM_RELAY, MODE_FROM_SECOND_RELAY, MODE_FROM_SERVER, MODE_REPLY,
 };
 use peeroxide_dht::messages::Ipv4Peer;
@@ -2030,6 +2030,7 @@ impl SwarmActor {
                     "passive holepunch: socket pool acquire failed: {e}"
                 )))
             })?;
+        puncher.limit_random_punches(self.dht.dht());
 
         // Seed the passive puncher's NAT BEFORE punch() can run. auto_sample
         // takes ownership of the puncher socket's dht_reply_rx and must be
@@ -2197,8 +2198,14 @@ impl SwarmActor {
         // initiator asks us to punch. `puncher.punch()` takes &mut self and
         // runs a long-lived probe loop, so the puncher is moved out and
         // owned by the task — subsequent rounds just keep building replies.
+        // A randomized punch shares the node's single slot with its other
+        // servers and its own dials; when the slot is taken, nothing is
+        // opened and the client is told to try later.
+        let mut try_later = false;
         if remote_hp.punching && entry.puncher.is_some() {
-            if let Some(mut puncher) = entry.puncher.take() {
+            if !entry.puncher.as_mut().is_some_and(Holepuncher::reserve_random_punch) {
+                try_later = true;
+            } else if let Some(mut puncher) = entry.puncher.take() {
                 let (done_tx, done_rx) = oneshot::channel::<()>();
                 entry.puncher_done = Some(done_tx);
                 tokio::spawn(async move {
@@ -2223,11 +2230,11 @@ impl SwarmActor {
 
         let server_firewall = self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
         let reply_hp = HolepunchPayload {
-            error: ERROR_NONE,
+            error: if try_later { ERROR_TRY_LATER } else { ERROR_NONE },
             firewall: server_firewall,
             round: remote_hp.round,
             connected: false,
-            punching: remote_hp.punching,
+            punching: remote_hp.punching && !try_later,
             addresses: Some(entry.local_punch_addrs.clone()),
             remote_address: Some(peer_address.clone()),
             token: Some(entry.payload.token(&peer_address.host)),
