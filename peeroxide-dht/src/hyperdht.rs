@@ -1951,6 +1951,7 @@ impl HyperDhtHandle {
         )
         .await
         .map_err(|_| HyperDhtError::HolepunchFailed)?;
+        puncher.limit_random_punches(&self.dht);
 
         // Seed the puncher's NAT classifier with reflexive samples from the
         // puncher socket's own UDP binding BEFORE punch() runs. Without this
@@ -2152,6 +2153,15 @@ impl HyperDhtHandle {
             return Err(HyperDhtError::HolepunchFailed);
         };
 
+        // A randomized punch shares the node's one slot with its servers; a
+        // dial that cannot have it gives up rather than open birthday
+        // sockets or spray probes beside another punch.
+        if !puncher.reserve_random_punch() {
+            tracing::debug!("randomized punch slot busy, giving up the holepunch");
+            puncher.destroy();
+            return Err(HyperDhtError::HolepunchAborted);
+        }
+
         // ── Final punch round (single round with punching=true) ─────────────
         let final_round = last_round.saturating_add(1);
         let final_outbound_token: [u8; 32] = rand::random();
@@ -2203,6 +2213,13 @@ impl HyperDhtHandle {
             };
 
             if let Ok(reply_hp) = sp.decrypt(&hp_result.payload) {
+                if reply_hp.error != ERROR_NONE {
+                    // The server declined to punch (`ERROR_TRY_LATER` when its
+                    // node's randomized-punch slot is taken); punching alone
+                    // would only open sockets for nothing.
+                    puncher.destroy();
+                    return Err(HyperDhtError::HolepunchFailed);
+                }
                 let verified_host = if reply_hp.remote_token == Some(final_outbound_token) {
                     Some(hp_result.peer_address.host.as_str())
                 } else {
@@ -2585,7 +2602,27 @@ struct ServerPeerState {
     client_address: Ipv4Peer,
     local_stream_id: u32,
     remote_udx: Option<UdxInfo>,
+    /// The handshake's one holepunch puncher, opened by its first
+    /// holepunch message. Every later message reuses it, so a client
+    /// cannot make the server open sockets by repeating messages.
+    passive: Option<PassivePunch>,
 }
+
+struct PassivePunch {
+    /// `None` once the punch has started or the puncher has expired.
+    puncher: Option<Holepuncher>,
+    local_addrs: Vec<Ipv4Peer>,
+    /// A puncher still waiting for the client's punching round is
+    /// destroyed after this.
+    stage_deadline: tokio::time::Instant,
+}
+
+/// How long a staged passive puncher waits for the client's punching
+/// round, before its socket is given back.
+const PASSIVE_PUNCHER_STAGE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often `run_server` looks for staged punchers past their deadline.
+const PASSIVE_PUNCHER_SWEEP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Run the server-side request loop for peer handshakes and holepunches.
 pub async fn run_server(
@@ -2734,6 +2771,7 @@ fn handle_server_handshake(
             client_address: from.clone(),
             local_stream_id,
             remote_udx: remote_payload.udx.clone(),
+            passive: None,
         },
     );
 
