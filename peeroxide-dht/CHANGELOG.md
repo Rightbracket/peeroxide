@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Randomized holepunches are limited to one at a time per DHT node.** A node behind a random-class NAT opened up to 256 birthday sockets for every punch it was asked to start, with no limit across punches. As Node's `hyperdht` 6.37, one randomized punch runs at a time per node, shared by its servers and its own dials; the next starts at least 20 s after the last one that ran ends; other requests get `ERROR_TRY_LATER` (in `MODE_FROM_SERVER` for a relayed request, so the relay passes it on). A dial that cannot take the slot ends with `HolepunchFailed`. `run_server` now keeps one puncher per handshake instead of one per holepunch message, and gives up a puncher no punching round claims after 10 s. Thanks to @ianfollett, whose pull request #82 first addressed the problem.
+- **Randomized holepunches are limited to one at a time per DHT node.** A node behind a random-class NAT opened up to 256 birthday sockets for every punch it was asked to start, with no limit across punches. As Node's `hyperdht` 6.37, one randomized punch runs at a time per node, shared by its servers and its own dials; the next starts at least 20 s after the last one that ran ends; other requests get `ERROR_TRY_LATER` (in `MODE_FROM_SERVER` for a relayed request, so the relay passes it on). A dial that cannot take the slot ends with `HolepunchFailed`. `run_server` now keeps one puncher per handshake instead of one per holepunch message, and gives up a puncher no punching round claims after 10 s. `build_passive_holepunch_reply` with a `DhtHandle` now returns a puncher bound to this limit. Thanks to @ianfollett, whose pull request #82 first addressed the problem.
 
 ### Added
 

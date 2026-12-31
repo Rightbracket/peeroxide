@@ -203,7 +203,7 @@ Passing result: Protomux framing and blind-relay control messages are byte-ident
 |-------|---------|------|-------|
 | Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 36 |
 | Live interop | `cargo test -p peeroxide --test hyperswarm_interop` | Live | 4 |
-| Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 5 |
+| Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 6 |
 | Connection dedup | `cargo test -p peeroxide --test dedup` | Integration | 1 |
 | Peer cap | `cargo test -p peeroxide --test max_peers` | Integration | 6 |
 | Join by key | `cargo test -p peeroxide --test join_peer` | Integration | 1 |
@@ -222,6 +222,7 @@ Passing result:
 - `server_handshake_dedup::duplicate_through_two_relays_keeps_the_staged_holepunch`: the same PEER_HANDSHAKE reaches a firewalled swarm server through two of its relays. Both copies get the same reply, and a PEER_HOLEPUNCH for the first reply's id is still answered, so the second copy did not replace the staged holepunch session.
 - `server_handshake_dedup::handshake_at_max_peers_is_not_cached_or_staged`: a firewalled server with `max_peers = 0` answers each relayed copy with a fresh reply (nothing cached) and stages no holepunch.
 - `server_handshake_dedup::handshake_from_connected_peer_releases_its_staged_holepunch`: a new relayed handshake from an already-connected peer is staged (the server only learns the peer's key from Noise), then released: its reply is not cached and a PEER_HOLEPUNCH for its id gets no answer.
+- `server_handshake_dedup::swarm_server_answers_try_later_while_the_nodes_slot_is_taken`: through two real relays, a firewalled swarm server answers a punching round from a random-class client with `ERROR_TRY_LATER` while another punch holds its node's one randomized-punch slot, and admits the round once that punch is dropped.
 - `dedup`: two swarms that dial each other at once end up with one live connection; the duplicate is destroyed on both sides, as Node's hyperswarm does (`ERR_DUPLICATE`).
 - `max_peers`: a swarm never holds more connections than `max_peers`, however many peers it dials at once, so a `memory_budget` shared out over `max_peers` holds.
 - `join_peer`: a peer joined by its key is connected to without a topic, and reconnected when the connection closes.

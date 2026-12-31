@@ -2643,8 +2643,8 @@ struct PassivePunch {
     /// A puncher still waiting for the client's punching round is
     /// destroyed after this.
     stage_deadline: tokio::time::Instant,
-    /// The staged puncher timed out unused: the handshake is no longer
-    /// answered, as on main where a message's puncher lived 10 s.
+    /// The staged puncher timed out unused and its socket was given back:
+    /// the handshake is no longer answered.
     expired: bool,
 }
 
@@ -2937,7 +2937,10 @@ pub struct PassiveHolepunchReply {
 ///
 /// Pass `dht = Some(&dht_handle)` to run the puncher's autoSample
 /// before returning (required for the `coerce_firewall` revert to be
-/// safe on the passive path). Tests may pass `None` to skip sampling.
+/// safe on the passive path); it also binds the returned puncher to the
+/// node's randomized-punch limit, so its `punch()` can decline a randomized
+/// punch another one holds the slot for. Tests may pass `None` to skip
+/// sampling and the limit.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_passive_holepunch_reply(
     config_firewall: u64,
@@ -4452,7 +4455,7 @@ mod run_server_random_punch_tests {
     }
 
     /// A staged puncher that no punching round claims is destroyed, and its
-    /// handshake is no longer answered, as a message's puncher on main.
+    /// handshake is no longer answered.
     #[tokio::test]
     async fn an_unused_staged_puncher_expires_and_its_handshake_goes_unanswered() {
         let server = start_server_with(PassiveTiming {

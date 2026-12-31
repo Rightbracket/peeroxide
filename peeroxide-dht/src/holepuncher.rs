@@ -1055,18 +1055,17 @@ mod random_punch_limit_tests {
             .await
             .expect("puncher");
         puncher.random_gate = Some(gate.clone());
-        puncher.nat.firewall = FIREWALL_RANDOM;
+        puncher.nat.firewall = FIREWALL_CONSISTENT;
         puncher.update_remote(
             true,
-            FIREWALL_CONSISTENT,
-            &[Ipv4Peer { host: "127.0.0.1".into(), port: 9 }],
-            Some("127.0.0.1"),
+            FIREWALL_RANDOM,
+            &[Ipv4Peer { host: "192.0.2.1".into(), port: 9 }],
+            Some("192.0.2.1"),
         );
 
-        // Birthday sockets open, then the keep-alive loop runs for tens of
-        // seconds; cut it off while the punch is under way.
-        let _ = tokio::time::timeout(Duration::from_millis(500), puncher.punch(&pool, &runtime)).await;
-        assert!(puncher.sockets.len() > 1, "the punch opened birthday sockets");
+        // The probe loop sprays random ports of a documentation-range
+        // address and opens no sockets; cut it off while the punch is under way.
+        let _ = tokio::time::timeout(Duration::from_millis(300), puncher.punch(&pool, &runtime)).await;
         assert!(gate.try_acquire().is_none(), "slot held while punching");
 
         puncher.destroy();
