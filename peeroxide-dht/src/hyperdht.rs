@@ -66,9 +66,11 @@ const PASSIVE_PUNCHER_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// handshake's puncher to start punching. Node's lifetime is not fixed,
 /// though: it cancels that timer once punching starts, keeps the handshake's
 /// slot until `HANDSHAKE_CLEAR_WAIT` (10 s) after its puncher or stream
-/// closes, answers a round for a slot without a usable puncher with an
-/// encrypted abort, and reuses freed slots. run_server keeps no puncher in a
-/// handshake's state and sends no abort, so a fixed deadline bounds it.
+/// closes, and reuses freed slots. Like run_server past this window, Node
+/// answers a round nothing once the handshake's puncher is gone; it sends an
+/// encrypted abort only when the round carries an error or a live puncher
+/// declines to punch. run_server keeps no puncher in a handshake's state, so
+/// a fixed deadline from the handshake bounds it.
 const SERVER_HANDSHAKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The most handshakes [`run_server`] holds state for at once. Node's server
