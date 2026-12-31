@@ -1,0 +1,105 @@
+//! Per-DHT-node limit on randomized holepunches.
+//!
+//! A punch against a random-class NAT is expensive: the side behind the NAT
+//! opens up to 256 birthday sockets, the other side sprays 1750 probes. Node's
+//! `hyperdht` allows one such punch at a time per DHT node, and no sooner than
+//! 20 s after the previous one ended (`_randomPunchLimit`,
+//! `_randomPunchInterval`). One [`RandomPunchGate`] is shared by every clone of
+//! a node's `DhtHandle`, so its servers and its own dials draw on one budget.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Minimum time between the end of one randomized punch and the start of the
+/// next, as in Node `hyperdht` 6.37.
+pub(crate) const RANDOM_PUNCH_INTERVAL: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct State {
+    active: bool,
+    last_ended: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RandomPunchGate {
+    state: Arc<Mutex<State>>,
+    interval: Duration,
+}
+
+impl RandomPunchGate {
+    pub(crate) fn new() -> Self {
+        Self::with_interval(RANDOM_PUNCH_INTERVAL)
+    }
+
+    pub(crate) fn with_interval(interval: Duration) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+            interval,
+        }
+    }
+
+    /// Reserve the node's single randomized-punch slot, or `None` when a punch
+    /// is running or one ended less than the interval ago.
+    pub(crate) fn try_acquire(&self) -> Option<RandomPunchPermit> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active {
+            return None;
+        }
+        if state.last_ended.is_some_and(|t| t.elapsed() < self.interval) {
+            return None;
+        }
+        state.active = true;
+        Some(RandomPunchPermit {
+            state: Arc::clone(&self.state),
+        })
+    }
+}
+
+/// Holds the slot until dropped; dropping starts the interval.
+pub(crate) struct RandomPunchPermit {
+    state: Arc<Mutex<State>>,
+}
+
+impl Drop for RandomPunchPermit {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = false;
+        state.last_ended = Some(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_punch_is_refused_while_one_runs() {
+        let gate = RandomPunchGate::with_interval(Duration::ZERO);
+        let first = gate.try_acquire().expect("idle node admits a punch");
+        assert!(gate.try_acquire().is_none());
+        drop(first);
+        assert!(gate.try_acquire().is_some());
+    }
+
+    #[test]
+    fn next_punch_waits_the_interval_after_the_last_ends() {
+        let gate = RandomPunchGate::with_interval(Duration::from_millis(150));
+        drop(gate.try_acquire().expect("idle node admits a punch"));
+        assert!(gate.try_acquire().is_none(), "inside the interval");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(gate.try_acquire().is_some(), "after the interval");
+    }
+
+    #[test]
+    fn clones_share_one_budget() {
+        let gate = RandomPunchGate::with_interval(Duration::ZERO);
+        let other = gate.clone();
+        let _held = gate.try_acquire().expect("idle node admits a punch");
+        assert!(other.try_acquire().is_none());
+    }
+
+    #[test]
+    fn default_interval_is_twenty_seconds() {
+        assert_eq!(RANDOM_PUNCH_INTERVAL, Duration::from_secs(20));
+    }
+}
