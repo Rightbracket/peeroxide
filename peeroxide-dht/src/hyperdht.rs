@@ -4613,7 +4613,8 @@ mod run_server_random_punch_tests {
         };
         assert!(passive.holds_sockets());
         drop(passive);
-        assert!(alive_rx.await.is_err(), "the task was aborted and dropped its sender");
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), alive_rx).await;
+        assert!(matches!(ended, Ok(Err(_))), "the task was aborted and dropped its sender");
     }
 
     /// Repeating holepunch messages on one handshake must not open a socket
