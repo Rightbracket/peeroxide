@@ -2939,6 +2939,10 @@ impl Drop for PunchTask {
 
 /// Run the server-side request loop for peer handshakes and holepunches.
 ///
+/// A request that came through a relay is answered in `MODE_FROM_SERVER`,
+/// the mode in which the relay passes the answer on to the client, and a
+/// direct one in `MODE_REPLY`.
+///
 /// A handshake's state is held for 10 s from the handshake, and at most 1024
 /// handshakes are held at once, the oldest dropped first. A PEER_HOLEPUNCH
 /// round names its handshake by the id the handshake's reply gave it; a round
@@ -3146,19 +3150,8 @@ async fn handle_server_holepunch(
         }
     }
 
-    let (error, punching, mode) = if try_later {
-        // A relay passes on only a server's reply in MODE_FROM_SERVER.
-        let mode = match msg.mode {
-            crate::hyperdht_messages::MODE_FROM_RELAY
-            | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => {
-                crate::hyperdht_messages::MODE_FROM_SERVER
-            }
-            _ => crate::hyperdht_messages::MODE_REPLY,
-        };
-        (ERROR_TRY_LATER, false, mode)
-    } else {
-        (ERROR_NONE, remote_hp.punching, crate::hyperdht_messages::MODE_REPLY)
-    };
+    let (error, punching) =
+        if try_later { (ERROR_TRY_LATER, false) } else { (ERROR_NONE, remote_hp.punching) };
     encode_passive_reply(
         config.firewall,
         &sp,
@@ -3167,7 +3160,7 @@ async fn handle_server_holepunch(
         passive.local_addrs.clone(),
         error,
         punching,
-        mode,
+        server_reply_mode(msg.mode),
         msg.id,
     )
     .ok()
@@ -3197,6 +3190,24 @@ async fn run_passive_punch(staged: StagedPuncher) {
         puncher.punch(&pool, &rt).await;
     }
     puncher.destroy();
+}
+
+fn is_relayed(mode: u64) -> bool {
+    matches!(
+        mode,
+        crate::hyperdht_messages::MODE_FROM_RELAY
+            | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY
+    )
+}
+
+/// A relay passes on only a server's reply in `MODE_FROM_SERVER`, and drops
+/// one in `MODE_REPLY`, as Node's router does.
+fn server_reply_mode(mode: u64) -> u64 {
+    if is_relayed(mode) {
+        crate::hyperdht_messages::MODE_FROM_SERVER
+    } else {
+        crate::hyperdht_messages::MODE_REPLY
+    }
 }
 
 fn handle_server_handshake(
@@ -3254,10 +3265,13 @@ fn handle_server_handshake(
         Err(_) => return None,
     };
 
+    // The relay sends a relayed handshake's reply on to the client it names
+    // here, as Node's router answers one.
+    let peer_address = if is_relayed(msg.mode) { msg.peer_address } else { Some(from.clone()) };
     let reply_msg = HandshakeMessage {
-        mode: crate::hyperdht_messages::MODE_REPLY,
+        mode: server_reply_mode(msg.mode),
         noise: noise_reply,
-        peer_address: Some(from.clone()),
+        peer_address,
         relay_address: None,
     };
     let reply = crate::hyperdht_messages::encode_handshake_to_bytes(&reply_msg).ok()?;
@@ -3295,6 +3309,12 @@ pub struct PassiveHolepunchReply {
 /// node's randomized-punch limit, so its `punch()` can decline a randomized
 /// punch another one holds the slot for. Tests may pass `None` to skip
 /// sampling and the limit.
+///
+/// The reply is in `MODE_REPLY`, the mode for a request that came straight
+/// from the client. A router hands a server a round only when it came
+/// through a relay, and a relay drops a server's reply in `MODE_REPLY`, so a
+/// caller answering such a round sends it in `MODE_FROM_SERVER`, as
+/// [`run_server`] does.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_passive_holepunch_reply(
     config_firewall: u64,

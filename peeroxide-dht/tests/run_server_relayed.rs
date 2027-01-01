@@ -1,7 +1,6 @@
-//! A `run_server` refusing a randomized punch that reached it through a
-//! relay: its `ERROR_TRY_LATER` answer has to cross the relay back to the
-//! client, which a relay does only for a server's reply in
-//! `MODE_FROM_SERVER`.
+//! A `run_server` answering requests that reached it through a relay: each
+//! answer has to cross the relay back to the client, which a relay does only
+//! for a server's reply in `MODE_FROM_SERVER`.
 
 use std::time::Duration;
 
@@ -12,8 +11,8 @@ use peeroxide_dht::hyperdht::{
     run_server, spawn, HyperDhtConfig, HyperDhtHandle, KeyPair, ServerConfig, ServerEvent,
 };
 use peeroxide_dht::hyperdht_messages::{
-    HolepunchPayload, NoisePayload, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_RANDOM,
-    FIREWALL_UNKNOWN, PEER_HANDSHAKE, PEER_HOLEPUNCH,
+    HolepunchPayload, NoisePayload, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT,
+    FIREWALL_RANDOM, FIREWALL_UNKNOWN, PEER_HANDSHAKE, PEER_HOLEPUNCH,
 };
 use peeroxide_dht::messages::Ipv4Peer;
 use peeroxide_dht::noise::Keypair as NoiseKeypair;
@@ -50,6 +49,108 @@ fn request(command: u64, target: [u8; 32], value: Vec<u8>) -> UserRequestParams 
     params.target = Some(target);
     params.value = Some(value);
     params
+}
+
+/// A client reaches a server through a relay as Node's `hyperdht` client
+/// does: its handshake and its holepunch rounds go to the relay, and the
+/// server's answers come back through it.
+#[tokio::test]
+async fn a_relayed_handshake_and_round_reach_the_client() {
+    match tokio::time::timeout(Duration::from_secs(30), relayed_handshake_and_round()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("{e}"),
+        Err(_) => panic!("timed out after 30 s"),
+    }
+}
+
+async fn relayed_handshake_and_round() -> TestResult {
+    let rt = UdxRuntime::new()?;
+    let (relay, relay_address, _relay_events) = node(&rt, true).await?;
+    let (server, server_address, server_events) = node(&rt, false).await?;
+    let (client, client_address, _client_events) = node(&rt, false).await?;
+
+    let server_key_pair = KeyPair::generate();
+    let target = hash(&server_key_pair.public_key);
+    server.register_server(&target);
+    let server_task = tokio::spawn(run_server(
+        server_events,
+        ServerConfig::new(server_key_pair.clone(), FIREWALL_UNKNOWN),
+        UdxRuntime::new()?,
+        server.dht().clone(),
+    ));
+
+    // The relay holds no announcement of the server, so the handshake names
+    // the node to pass it to, as a client names a server's relay address.
+    let client_key_pair = KeyPair::generate();
+    let mut noise = NoiseWrap::new_initiator(
+        NoiseKeypair { public_key: client_key_pair.public_key, secret_key: client_key_pair.secret_key },
+        server_key_pair.public_key,
+    );
+    let hello = noise.send(&NoisePayload {
+        version: 1,
+        error: ERROR_NONE,
+        firewall: FIREWALL_CONSISTENT,
+        holepunch: None,
+        addresses4: vec![],
+        addresses6: vec![],
+        udx: None,
+        secret_stream: None,
+        relay_through: None,
+        relay_addresses: None,
+    })?;
+    let value = Router::encode_client_handshake(hello, None, Some(server_address.clone()))?;
+    let response = client
+        .dht()
+        .request(request(PEER_HANDSHAKE, target, value), &relay_address.host, relay_address.port)
+        .await
+        .map_err(|e| format!("handshake through the relay: {e}"))?;
+    let reply = response.value.ok_or("the relay passes the server's handshake answer on")?;
+    let handshake = client
+        .router()
+        .lock()
+        .map_err(|_| "router lock poisoned")?
+        .validate_handshake_reply(&reply, &relay_address, &response.from)?;
+    let id = noise.recv(&handshake.noise)?.holepunch.ok_or("the reply names a holepunch id")?.id;
+    let finished = noise.finalize()?;
+    assert_eq!(finished.remote_public_key, server_key_pair.public_key, "the answer is the server's");
+
+    let payload = SecurePayload::new(finished.holepunch_secret);
+    let token = [6u8; 32];
+    let round = payload.encrypt(&HolepunchPayload {
+        error: ERROR_NONE,
+        firewall: FIREWALL_CONSISTENT,
+        round: 0,
+        connected: false,
+        punching: false,
+        addresses: Some(vec![client_address]),
+        remote_address: None,
+        token: Some(token),
+        remote_token: None,
+    })?;
+    // The round goes to the server address the relay named in its answer,
+    // as a client sends it.
+    let value = Router::encode_client_holepunch(id, round, Some(handshake.server_address))?;
+    let response = client
+        .dht()
+        .request(request(PEER_HOLEPUNCH, target, value), &relay_address.host, relay_address.port)
+        .await
+        .map_err(|e| format!("holepunch round through the relay: {e}"))?;
+    let reply = response.value.ok_or("the relay passes the server's holepunch answer on")?;
+    let reply = client
+        .router()
+        .lock()
+        .map_err(|_| "router lock poisoned")?
+        .validate_holepunch_reply(&reply, &relay_address, &response.from, &relay_address)?;
+    let reply = payload.decrypt(&reply.payload)?;
+    assert_eq!(reply.remote_token, Some(token), "the answer is to this round");
+    assert_eq!(reply.error, ERROR_NONE);
+
+    server_task.abort();
+    let _ = server_task.await;
+    client.destroy().await?;
+    server.destroy().await?;
+    relay.destroy().await?;
+    Ok(())
 }
 
 #[tokio::test]
