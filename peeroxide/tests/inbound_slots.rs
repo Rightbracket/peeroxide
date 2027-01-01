@@ -487,7 +487,8 @@ async fn a_handshake_refused_for_room_starts_no_connection() {
 
         // The same client again, with a stream of its own to the server.
         let socket = net.client.server_socket().await?.ok_or("client has no socket")?;
-        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], net.server.dht().local_port().await?));
+        let server_addr = net.server.dht().server_socket().await?.ok_or("server has no socket")?.local_addr().await?;
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], server_addr.port()));
         let stream_id = peeroxide_dht::hyperdht::alloc_stream_id();
         let mut stream = net.rt.create_stream(stream_id).await?;
         let mut payload = client_noise_payload();
