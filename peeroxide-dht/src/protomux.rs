@@ -549,9 +549,14 @@ pub enum ChannelEvent {
 pub struct MuxOptions {
     /// How many bytes of messages, each counted with a fixed overhead, a
     /// channel may have queued for the app before the mux closes that
-    /// channel, and only that channel. `None` sets no limit. A channel whose
-    /// app reads keeps far below it. Defaults to
+    /// channel, and only that channel. `None` sets no limit. Defaults to
     /// [`DEFAULT_CHANNEL_BUDGET`].
+    ///
+    /// A channel has no backpressure on the remote, and a batch frame is
+    /// queued whole, so an app that reads steadily can still pass it: by
+    /// reading more slowly than the remote sends, or when one batch holds
+    /// enough tiny messages (about 340,000 one-byte ones, about 1 MiB on the
+    /// wire, for the default).
     pub channel_budget: Option<usize>,
 }
 
@@ -2840,28 +2845,49 @@ mod tests {
         let _ch = create(&mut state, &mut queue, "p");
         queue.clear();
 
-        // 1000 bytes of payload would be 500 two-byte items; at their
-        // real cost of queued_size(2) each, the eleventh is over.
-        let items: Vec<(u64, Vec<u8>)> = (0..11).map(|_| (1, vec![0u8, b'h'])).collect();
-        let batch: Vec<(u64, Vec<u8>)> = items;
+        // Each item is a message type byte and a one-byte payload. Counted
+        // at the payload alone 1000 of them would fit; at queued_size(1)
+        // each, the eleventh is over.
+        let batch: Vec<(u64, Vec<u8>)> = (0..11).map(|_| (1, vec![0u8, b'h'])).collect();
         handle(&mut state, &mut queue, &encode_batch(&batch)).unwrap();
         assert_eq!(last_frame(&mut queue), Some(encode_close(1)));
     }
 
-    #[test]
-    fn with_no_budget_a_channel_queues_without_limit() {
-        let mut state = MuxState::new();
-        state.channel_budget = None;
-        let mut queue = WriteQueue::new();
-        open(&mut state, &mut queue, 1, "p");
-        let ch = create(&mut state, &mut queue, "p");
-        queue.clear();
-        let payload = vec![0u8; 64 * 1024];
-        for _ in 0..(DEFAULT_CHANNEL_BUDGET / payload.len() + 2) {
-            handle(&mut state, &mut queue, &encode_message(1, 0, &payload)).unwrap();
+    #[tokio::test]
+    async fn a_mux_made_with_no_budget_keeps_a_channel_left_unread_past_32_mib() {
+        let (stream_a, stream_b) = mem_pair();
+        let (mux_a, run_a) = Mux::new(stream_a);
+        let (mux_b, run_b) = Mux::with_options(stream_b, MuxOptions::new().channel_budget(None));
+        tokio::spawn(run_a);
+        tokio::spawn(run_b);
+        let mut a = mux_a.create_channel("p", None, None).await.unwrap();
+        let mut b = mux_b.create_channel("p", None, None).await.unwrap();
+        a.wait_opened().await.unwrap();
+        b.wait_opened().await.unwrap();
+
+        let past = DEFAULT_CHANNEL_BUDGET / queued_size(2) + 1000;
+        for _ in 0..past {
+            a.send(0, b"hi").unwrap();
         }
-        assert!(queue.is_empty());
-        assert!(ch.queued.load(Ordering::Relaxed) > DEFAULT_CHANNEL_BUDGET);
+        // Read only once the mux has queued them all, so that reading does
+        // not keep the queue under the budget.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while b.queued.load(Ordering::Relaxed) < past * queued_size(2) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the mux queued every message");
+        a.send(1, b"end").unwrap();
+        let mut read = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(60), b.recv()).await {
+                Ok(Some(ChannelEvent::Message { message_type: 0, .. })) => read += 1,
+                Ok(Some(ChannelEvent::Message { .. })) => break,
+                other => panic!("channel ended after {read} messages: {other:?}"),
+            }
+        }
+        assert_eq!(read, past);
     }
 
     #[test]
@@ -2872,9 +2898,8 @@ mod tests {
         assert_eq!(MuxState::new().channel_budget, Some(32 * 1024 * 1024));
     }
 
-    #[tokio::test]
-    async fn a_remote_flooding_an_unread_channel_loses_it_while_another_channel_works() {
-        let (stream_a, stream_b) = mem_pair();
+    /// `stream_b`'s mux has a small budget; `stream_a`'s remote floods it.
+    async fn flooding_an_unread_channel_closes_it_and_no_other<S: FramedStream + Send + 'static>(stream_a: S, stream_b: S) {
         let (mux_a, run_a) = Mux::with_options(stream_a, MuxOptions::new());
         let (mux_b, run_b) =
             Mux::with_options(stream_b, MuxOptions::new().channel_budget(Some(50 * queued_size(2))));
@@ -2916,8 +2941,57 @@ mod tests {
         while let Some(ChannelEvent::Message { .. }) = flood_b.recv().await {
             read += 1;
         }
-        assert!((40..=50).contains(&read), "read {read}");
+        assert_eq!(read, 50);
         assert!(flood_b.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_remote_flooding_an_unread_channel_loses_it_while_another_channel_works() {
+        let (stream_a, stream_b) = mem_pair();
+        flooding_an_unread_channel_closes_it_and_no_other(stream_a, stream_b).await;
+    }
+
+    // Over a SecretStream the mux reads on its own task (run_split_mux), the
+    // path every real connection takes.
+    #[tokio::test]
+    async fn a_remote_flooding_an_unread_channel_loses_it_over_a_split_stream_too() {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (a, b) = secret_pair(a, b).await;
+        flooding_an_unread_channel_closes_it_and_no_other(a, b).await;
+    }
+
+    #[tokio::test]
+    async fn a_mux_made_with_new_closes_a_channel_left_unread_past_32_mib() {
+        let (stream_a, stream_b) = mem_pair();
+        let (mux_a, run_a) = Mux::new(stream_a);
+        let (mux_b, run_b) = Mux::new(stream_b);
+        tokio::spawn(run_a);
+        tokio::spawn(run_b);
+        let mut a = mux_a.create_channel("p", None, None).await.unwrap();
+        let mut b = mux_b.create_channel("p", None, None).await.unwrap();
+        a.wait_opened().await.unwrap();
+        b.wait_opened().await.unwrap();
+
+        // The message after the last that fits is the one that trips it.
+        let fits = DEFAULT_CHANNEL_BUDGET / queued_size(2);
+        for _ in 0..fits + 1 {
+            a.send(0, b"hi").unwrap();
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                match a.recv().await {
+                    Some(ChannelEvent::Closed { .. }) | None => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "Mux::new did not close a channel 32 MiB behind");
+        let mut read = 0;
+        while let Some(ChannelEvent::Message { .. }) = b.recv().await {
+            read += 1;
+        }
+        assert_eq!(read, fits);
     }
 
     #[tokio::test]
