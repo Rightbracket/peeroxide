@@ -116,10 +116,13 @@ impl SocketRef {
         self.dht_reply_rx.take()
     }
 
+    /// Send one holepunch probe to `addr`. A `low_ttl` probe expires on the
+    /// way, after it has opened this socket's NAT mapping; either way the
+    /// TTL is the probe's own, as Node `holepuncher.js` sends it, and the
+    /// socket's later replies and stream packets keep the socket's TTL.
     pub fn send_holepunch(&self, addr: SocketAddr, low_ttl: bool) -> Result<()> {
         let ttl = if low_ttl { HOLEPUNCH_TTL } else { DEFAULT_TTL };
-        self.socket.set_ttl(ttl)?;
-        self.socket.send_to(HOLEPUNCH_MSG, addr)?;
+        self.socket.send_to_with_ttl(HOLEPUNCH_MSG, addr, ttl)?;
         Ok(())
     }
 
@@ -181,6 +184,31 @@ mod tests {
     use crate::hyperdht_messages::{
         FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
     };
+
+    /// A birthday socket's low-TTL probe must not leave the socket at that
+    /// TTL: the replies and the stream that follow on the socket would
+    /// expire on the way too (issue #80).
+    #[tokio::test]
+    async fn a_low_ttl_probe_keeps_the_sockets_ttl() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let socket = pool.acquire(&runtime).await.expect("acquire");
+        let mut peer = pool.acquire(&runtime).await.expect("acquire peer");
+        let mut probes = peer.take_holepunch_rx().expect("probe receiver");
+        let peer_addr = peer.socket.local_addr().await.expect("peer local_addr");
+
+        let socket_ttl = socket.socket.ttl().expect("ttl");
+        assert_ne!(socket_ttl, HOLEPUNCH_TTL, "the system default is not the probe's TTL");
+
+        socket.send_holepunch(peer_addr, true).expect("send_holepunch");
+        assert_eq!(socket.socket.ttl().expect("ttl"), socket_ttl);
+
+        let probe = tokio::time::timeout(std::time::Duration::from_secs(5), probes.recv())
+            .await
+            .expect("probe within 5s")
+            .expect("probe receiver open");
+        assert_eq!(probe.addr, socket.socket.local_addr().await.expect("local_addr"));
+    }
 
     #[test]
     fn random_port_in_range() {
