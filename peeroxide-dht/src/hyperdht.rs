@@ -683,8 +683,10 @@ pub struct ConnectOpts {
     ///
     /// The limit covers the stream's read buffer only, not all the memory a
     /// remote can make a connection use. Above the stream, the connection's
-    /// [`SecretStream`] allocates each message whole as soon as its 3-byte
-    /// length arrives, which the remote chooses, up to 16 MiB. Below it,
+    /// [`SecretStream`] holds the message being received, whose length the
+    /// remote chooses, up to 16 MiB. Its buffer starts at 64 KiB and doubles
+    /// as bytes arrive, so the memory follows what has arrived, not the
+    /// length the remote declared. Below it,
     /// packets that carry no data wait unbounded for the stream's own task.
     ///
     /// The window it leaves, the limit less what the stream holds and one
