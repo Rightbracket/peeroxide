@@ -6,7 +6,8 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 fn bin_path() -> std::path::PathBuf {
     assert_cmd::cargo::cargo_bin("peeroxide")
@@ -23,6 +24,18 @@ fn unique_topic() -> String {
         .unwrap()
         .as_nanos();
     format!("peeroxide-live-test-{ts}")
+}
+
+/// Reads `pipe` to its end in the background, so the child never blocks on a
+/// full pipe and a failure can show what the child printed.
+fn collect(
+    mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+) -> tokio::task::JoinHandle<Vec<u8>> {
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf).await;
+        buf
+    })
 }
 
 #[tokio::test]
@@ -105,76 +118,115 @@ async fn test_live_announce_then_lookup() {
     assert!(result.is_ok(), "test_live_announce_then_lookup timed out after 60s");
 }
 
+/// Limits for the two halves of the dd round trip, each what the command
+/// allows itself plus 30 s for its DHT bootstrap, so a slow network passes
+/// and only a hang fails. The put gives each of its two puts, the data chunk
+/// and then the root, 30 s. The get runs with `--timeout 30`, which gives its
+/// root lookup and its data lookup 30 s each; its closing put, the empty need
+/// list that tells the sender it is done, shares the bootstrap's 30 s.
+const DD_PUT_LIMIT: Duration = Duration::from_secs(90);
+const DD_GET_LIMIT: Duration = Duration::from_secs(90);
+
 #[tokio::test]
 #[ignore = "requires internet — dd roundtrip on public HyperDHT"]
 async fn test_live_dd_roundtrip() {
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
-        let dir = tempfile::tempdir().unwrap();
-        let msg_path = dir.path().join("live-msg.txt");
-        std::fs::write(&msg_path, b"live dd test message").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let msg_path = dir.path().join("live-msg.txt");
+    std::fs::write(&msg_path, b"live dd test message").unwrap();
 
-        let msg_path_str = msg_path.to_str().unwrap().to_string();
-        let mut leave_child = Command::new(bin_path())
-            .args([
-                "--no-default-config", "--public",
-                "dd", "put", &msg_path_str, "--ttl", "45",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn dd put");
+    // The put stays up for as long as the get may run, so a get that asks for
+    // a chunk again still has a sender to answer it.
+    let put_ttl = DD_GET_LIMIT.as_secs().to_string();
+    let put_started = Instant::now();
+    let mut put = tokio::process::Command::new(bin_path())
+        .args(["--no-default-config", "--public", "dd", "put"])
+        .arg(&msg_path)
+        .args(["--ttl", &put_ttl])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("failed to spawn dd put");
+    let put_stderr = collect(put.stderr.take().unwrap());
+    let mut put_stdout = tokio::io::BufReader::new(put.stdout.take().unwrap()).lines();
 
-        let stdout = leave_child.stdout.take().unwrap();
-        let pickup_key = tokio::task::spawn_blocking(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let line = line.unwrap_or_default();
-                let trimmed = line.trim();
-                if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Some(trimmed.to_string());
-                }
+    let pickup_key = tokio::time::timeout(DD_PUT_LIMIT, async {
+        while let Ok(Some(line)) = put_stdout.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(trimmed.to_string());
             }
-            None
-        })
-        .await
-        .unwrap();
-
-        let pickup_key = pickup_key.expect("dd put did not output pickup key");
-
-        tokio::time::sleep(Duration::from_secs(3)).await;
-
-        let pickup_output = tokio::task::spawn_blocking(move || {
-            Command::new(bin_path())
-                .args([
-                    "--no-default-config", "--public",
-                    "dd", "get", &pickup_key,
-                    "--timeout", "30",
-                    "--no-ack",
-                ])
-                .output()
-                .expect("failed to run dd get")
-        })
-        .await
-        .unwrap();
-
-        kill_child(&mut leave_child);
-
-        let pickup_stdout = String::from_utf8_lossy(&pickup_output.stdout);
-        let pickup_stderr = String::from_utf8_lossy(&pickup_output.stderr);
-
-        assert!(
-            pickup_output.status.success(),
-            "live dd get failed: {pickup_stderr}"
-        );
-
-        assert_eq!(
-            pickup_stdout.as_ref(), "live dd test message",
-            "get content mismatch.\nstdout: {pickup_stdout}\nstderr: {pickup_stderr}"
-        );
+        }
+        None
     })
     .await;
+    let put_time = put_started.elapsed();
+    let pickup_key = match pickup_key {
+        Ok(Some(key)) => key,
+        outcome => {
+            let _ = put.kill().await;
+            let stderr = put_stderr.await.unwrap_or_default();
+            let what = match outcome {
+                Err(_) => format!(
+                    "did not print its pickup key within {}s",
+                    DD_PUT_LIMIT.as_secs()
+                ),
+                Ok(_) => "exited without printing its pickup key".to_string(),
+            };
+            panic!(
+                "dd put {what}\n--- dd put stderr ---\n{}",
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+    };
 
-    assert!(result.is_ok(), "test_live_dd_roundtrip timed out after 60s");
+    // The pickup key is printed only after the root put has returned, and the
+    // get retries the root for 30 s, so the get starts at once.
+    let get_started = Instant::now();
+    let mut get = tokio::process::Command::new(bin_path())
+        .args([
+            "--no-default-config", "--public",
+            "dd", "get", &pickup_key,
+            "--timeout", "30",
+            "--no-ack",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("failed to spawn dd get");
+    let get_stdout = collect(get.stdout.take().unwrap());
+    let get_stderr = collect(get.stderr.take().unwrap());
+    let get_status = tokio::time::timeout(DD_GET_LIMIT, get.wait()).await;
+    let get_time = get_started.elapsed();
+    if get_status.is_err() {
+        let _ = get.kill().await;
+    }
+    let _ = put.kill().await;
+
+    let pickup_stdout = String::from_utf8_lossy(&get_stdout.await.unwrap_or_default()).into_owned();
+    let pickup_stderr = String::from_utf8_lossy(&get_stderr.await.unwrap_or_default()).into_owned();
+    eprintln!(
+        "dd put printed its pickup key after {:.1}s; dd get ran for {:.1}s",
+        put_time.as_secs_f64(),
+        get_time.as_secs_f64()
+    );
+
+    let Ok(get_status) = get_status else {
+        panic!(
+            "dd get did not exit within {}s\n--- dd get stderr ---\n{pickup_stderr}",
+            DD_GET_LIMIT.as_secs()
+        );
+    };
+    assert!(
+        get_status.expect("failed to wait for dd get").success(),
+        "live dd get failed: {pickup_stderr}"
+    );
+
+    assert_eq!(
+        pickup_stdout, "live dd test message",
+        "get content mismatch.\nstdout: {pickup_stdout}\nstderr: {pickup_stderr}"
+    );
 }
 
 #[tokio::test]
