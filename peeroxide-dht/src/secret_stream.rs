@@ -1429,13 +1429,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_zero_interval_turns_the_keep_alive_off() {
-        let (mut a, written, _b) = tapped_pair().await;
-        let setup = written.load(Ordering::SeqCst);
+        let (mut a, _written, _b) = tapped_pair().await;
         a.set_keep_alive(Some(Duration::ZERO));
         assert_eq!(a.keep_alive(), None);
         assert_eq!(a.with_keep_alive(Some(Duration::ZERO)).keep_alive(), None);
 
-        let (a2, _, _b2) = tapped_pair().await;
+        // A zero interval that was taken for a due keep-alive would send at once, in a loop.
+        let (a2, written, _b2) = tapped_pair().await;
+        let setup = written.load(Ordering::SeqCst);
         let (_r, mut w) = a2.with_keep_alive(Some(Duration::from_secs(1))).into_split();
         w.set_keep_alive(Some(Duration::ZERO));
         assert_eq!(w.keep_alive(), None);
