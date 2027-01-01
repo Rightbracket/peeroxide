@@ -2005,10 +2005,11 @@ impl HyperDhtHandle {
 
     /// The final round's reply and the server's address as the relay gives
     /// it, when the reply lets the punch go ahead. A reply that is missing,
-    /// does not decode or decrypt, carries an error or says the server is not
-    /// punching ends the dial, as in Node's `connect.js`: punching on what
-    /// the earlier rounds said would probe, and hold the node's
-    /// randomized-punch slot, for a punch the server never agreed to.
+    /// does not decode or decrypt, carries an error, says the server is not
+    /// punching or gives no address to punch at ends the dial, as in Node's
+    /// `connect.js`: punching on what the earlier rounds said would probe,
+    /// and hold the node's randomized-punch slot, for a punch the server
+    /// never agreed to.
     fn read_final_round_reply(
         &self,
         sp: &SecurePayload,
@@ -2063,9 +2064,10 @@ impl HyperDhtHandle {
         //      against incoming `HolepunchEvent::Connected`/`Aborted` events,
         //      bounded by `HOLEPUNCH_TOTAL_DEADLINE`. The punch goes ahead
         //      only on a final reply that arrives, decodes, decrypts, carries
-        //      `ERROR_NONE` and says the server is punching; any other ends
-        //      the dial and destroys the puncher (Node's `HOLEPUNCH_INVALID`,
-        //      `REMOTE_ABORTED`, `REMOTE_NOT_HOLEPUNCHING`).
+        //      `ERROR_NONE`, says the server is punching and gives an address
+        //      to punch at; any other ends the dial and destroys the puncher
+        //      (Node's `HOLEPUNCH_INVALID`, `REMOTE_ABORTED`,
+        //      `REMOTE_NOT_HOLEPUNCHING`, `REMOTE_NOT_HOLEPUNCHABLE`).
         //   4. `reply.error` is decoded each round: `ERROR_NONE` continues,
         //      `ERROR_TRY_LATER` is retried in the next probe round,
         //      `ERROR_ABORTED` returns `HolepunchAborted`, anything else
@@ -2355,9 +2357,15 @@ impl HyperDhtHandle {
         };
         let verified_host = (reply_hp.remote_token == Some(final_outbound_token))
             .then_some(reply_peer.host.as_str());
-        if let Some(addrs) = &reply_hp.addresses {
-            puncher.update_remote(reply_hp.punching, reply_hp.firewall, addrs, verified_host);
-        }
+        // The final reply replaces what the probe rounds said, as in Node's
+        // `connect.js`: the punch's strategy, and whether it takes the node's
+        // randomized-punch slot, follow the firewall the server gives now.
+        puncher.update_remote(
+            reply_hp.punching,
+            reply_hp.firewall,
+            reply_hp.addresses.as_deref().unwrap_or_default(),
+            verified_host,
+        );
 
         // Spawn the local punch loop and race it against Connected / Aborted
         // events and the global deadline. The pinned `punch_fut` mutably
@@ -2713,10 +2721,13 @@ async fn establish_stream_limited(
 }
 
 /// The server declined to punch (`ERROR_TRY_LATER` when its node's
-/// randomized-punch slot is taken) or said it is not punching; punching
-/// alone would only open sockets for nothing.
+/// randomized-punch slot is taken), said it is not punching, or gave no
+/// address to punch at, where Node's `punch()` has nothing to probe and its
+/// dial ends (`REMOTE_NOT_HOLEPUNCHABLE`); punching alone would only open
+/// sockets for nothing.
 fn check_final_round_reply(reply: &HolepunchPayload) -> Result<(), HyperDhtError> {
-    if reply.error == ERROR_NONE && reply.punching {
+    let has_addresses = reply.addresses.as_ref().is_some_and(|addrs| !addrs.is_empty());
+    if reply.error == ERROR_NONE && reply.punching && has_addresses {
         Ok(())
     } else {
         Err(HyperDhtError::HolepunchFailed)
@@ -4657,7 +4668,7 @@ mod dial_random_punch_tests {
             round: 3,
             connected: false,
             punching,
-            addresses: None,
+            addresses: Some(vec![Ipv4Peer { host: "203.0.113.7".into(), port: 49737 }]),
             remote_address: None,
             token: None,
             remote_token: None,
@@ -4711,6 +4722,11 @@ mod dial_random_punch_tests {
         // As the swarm server answers a round it refuses.
         assert!(matches!(
             check_final_round_reply(&final_reply(ERROR_TRY_LATER, false)),
+            Err(HyperDhtError::HolepunchFailed)
+        ));
+        // An error ends the dial even from a server that says it is punching.
+        assert!(matches!(
+            check_final_round_reply(&final_reply(ERROR_TRY_LATER, true)),
             Err(HyperDhtError::HolepunchFailed)
         ));
     }
@@ -4777,8 +4793,8 @@ mod dial_random_punch_tests {
 /// A dial's final holepunch round. The server here answers the dial's
 /// handshake and probe rounds as a holepunchable server does, then answers
 /// the final, punching round as each test needs. The dial may punch only on a
-/// final reply that decodes, decrypts, carries no error and says the server is
-/// punching, as in Node's `connect.js`.
+/// final reply that decodes, decrypts, carries no error, says the server is
+/// punching and gives an address to punch at, as in Node's `connect.js`.
 #[cfg(test)]
 mod dial_final_reply_tests {
     use super::*;
@@ -4832,6 +4848,12 @@ mod dial_final_reply_tests {
         /// A reply that says the server is not punching.
         NotPunching,
         Punching { firewall: u64 },
+        /// A punching reply from behind a consistent NAT, with no address
+        /// list.
+        AddressesOmitted,
+        /// A punching reply from behind a consistent NAT, with an empty
+        /// address list.
+        AddressesEmpty,
     }
 
     struct Server {
@@ -4926,26 +4948,29 @@ mod dial_final_reply_tests {
         let msg = decode_holepunch_msg_from_bytes(value).expect("a holepunch round");
         let sp = SecurePayload::new(secret);
         let round = sp.decrypt(&msg.payload).expect("the dial's round decrypts");
-        let answer = |punching: bool, firewall: u64| {
+        let answer = |punching: bool, firewall: u64, addresses: Option<Vec<Ipv4Peer>>| {
             sp.encrypt(&HolepunchPayload {
                 error: ERROR_NONE,
                 firewall,
                 round: round.round,
                 connected: false,
                 punching,
-                addresses: Some(vec![punch_at.clone()]),
+                addresses,
                 remote_address: None,
                 token: Some([7u8; 32]),
                 remote_token: round.token,
             })
             .expect("encrypt")
         };
+        let at = || Some(vec![punch_at.clone()]);
         let payload = match (round.punching, last) {
-            (false, _) => answer(false, probe_firewall),
+            (false, _) => answer(false, probe_firewall, at()),
             (true, FinalReply::Withheld) => return None,
             (true, FinalReply::Garbled) => vec![0x5a; 64],
-            (true, FinalReply::NotPunching) => answer(false, probe_firewall),
-            (true, FinalReply::Punching { firewall }) => answer(true, firewall),
+            (true, FinalReply::NotPunching) => answer(false, probe_firewall, at()),
+            (true, FinalReply::Punching { firewall }) => answer(true, firewall, at()),
+            (true, FinalReply::AddressesOmitted) => answer(true, FIREWALL_CONSISTENT, None),
+            (true, FinalReply::AddressesEmpty) => answer(true, FIREWALL_CONSISTENT, Some(vec![])),
         };
         let reply = HolepunchMessage {
             mode: MODE_REPLY,
@@ -5058,6 +5083,37 @@ mod dial_final_reply_tests {
         let dialed = timeout(QUICK, net.dial(&server)).await.expect("the dial ends without punching");
         assert!(matches!(dialed, Err(HyperDhtError::HolepunchFailed)));
         assert!(!probed(&probes, Duration::from_secs(1)).await, "no probe sent");
+        net.destroy(server).await;
+    }
+
+    /// A punching final reply with no address list ends the dial at once, and
+    /// the slot the dial reserved while the server looked randomized is free,
+    /// with no interval. Kept, the probe rounds' random firewall and address
+    /// would have the dial spray probes until its deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_ends_when_the_final_reply_omits_its_addresses() {
+        let net = Net::new().await;
+        let server =
+            server(&net.rt, FIREWALL_RANDOM, unroutable(), FinalReply::AddressesOmitted).await;
+
+        let dialed = timeout(QUICK, net.dial(&server)).await.expect("the dial ends without punching");
+        assert!(matches!(dialed, Err(HyperDhtError::HolepunchFailed)));
+        assert!(net.slot_is_free(), "the dial's slot is free, with no interval");
+        net.destroy(server).await;
+    }
+
+    /// A punching final reply with an empty address list ends the dial at
+    /// once, with its slot free, rather than leaving a punch with nothing to
+    /// probe to wait out the deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_ends_when_the_final_reply_gives_no_address() {
+        let net = Net::new().await;
+        let server =
+            server(&net.rt, FIREWALL_RANDOM, unroutable(), FinalReply::AddressesEmpty).await;
+
+        let dialed = timeout(QUICK, net.dial(&server)).await.expect("the dial ends without punching");
+        assert!(matches!(dialed, Err(HyperDhtError::HolepunchFailed)));
+        assert!(net.slot_is_free(), "the dial's slot is free, with no interval");
         net.destroy(server).await;
     }
 
