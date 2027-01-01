@@ -7,7 +7,9 @@
 # nat-b, relay-cp-recv.js). Mirrors run-peer.sh's NAT-gateway routing and
 # mesh-settle timing; forces every connection through the relay via
 # FORCE_RELAY_PUBKEY (required here, not optional — this scenario only
-# exists to test the relay path).
+# exists to test the relay path). The receiver also vetoes holepunching
+# and fails unless the file arrived over the relay's host, taken from
+# FORCE_RELAY_ADDR (required for the receiver).
 #
 # Usage: run-node-peer.sh <sender|receiver>
 set -euo pipefail
@@ -38,6 +40,11 @@ case "$ROLE" in
       --relay-through "${FORCE_RELAY_PUBKEY}"
     ;;
   receiver)
+    if [ -z "${FORCE_RELAY_ADDR:-}" ]; then
+      echo "FAIL: FORCE_RELAY_ADDR is required for the receiver (it checks the file came over the relay)"
+      exit 1
+    fi
+
     echo "node-peer/receiver: letting DHT mesh + sender settle..."
     sleep "${RECEIVER_SETTLE_SECONDS:-10}"
 
@@ -45,6 +52,7 @@ case "$ROLE" in
     node /app/relay-cp-recv.js "$TOPIC" /tmp/nat-received.txt \
       --bootstrap "${BOOTSTRAP_HOST}:${BOOTSTRAP_PORT}" \
       --relay-through "${FORCE_RELAY_PUBKEY}" \
+      --relay-host "${FORCE_RELAY_ADDR%:*}" \
       --timeout-ms 90000
 
     echo "node-peer/receiver: verifying received file..."
