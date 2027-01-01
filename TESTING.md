@@ -164,7 +164,7 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (nat) | `cargo test -p peeroxide-dht --lib nat` | Unit | 23 |
+| Unit tests (nat) | `cargo test -p peeroxide-dht --lib nat` | Unit | 24 |
 | Unit tests (socket_pool) | `cargo test -p peeroxide-dht --lib socket_pool` | Unit | 9 |
 | Unit tests (router) | `cargo test -p peeroxide-dht --lib router` | Unit | 27 |
 | Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 26 |
