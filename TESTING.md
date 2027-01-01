@@ -287,7 +287,7 @@ Pure Rust UDX protocol implementation replacing C FFI bindings. All tests now ru
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
 | Wire format | `cargo test -p libudx --test wire_format` | Unit | 8 |
-| Socket | `cargo test -p libudx --test socket` | Unit | 6 |
+| Socket | `cargo test -p libudx --test socket` | Unit | 8 (7 on Windows) |
 | Stream lifecycle | `cargo test -p libudx --test stream_lifecycle` | Integration | 23 |
 | Stream interop | `cargo test -p libudx --test stream_interop` | Live | 3 |
 | Async stream | `cargo test -p libudx --test async_stream` | Integration | 7 |
@@ -302,7 +302,7 @@ Pure Rust UDX protocol implementation replacing C FFI bindings. All tests now ru
 | MTU probing | `cargo test -p libudx --test mtu_probing` | Integration | 5 |
 | Network simulation | `cargo test -p libudx --test network_sim` | Integration | 15 |
 
-**Total**: 344 tests (234 unit + 110 integration)
+**Total**: 346 tests (234 unit + 112 integration)
 
 **Shared utilities**: `libudx/tests/common/mod.rs` — `create_runtime()`, `create_bound_socket()`, `create_connected_pair()`, `random_payload()`, `verify_payload()`, `with_timeout()`
 
