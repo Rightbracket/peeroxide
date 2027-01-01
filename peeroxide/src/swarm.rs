@@ -364,8 +364,14 @@ impl Default for JoinOpts {
 /// up on after its remote stopped answering, or dropped and done delivering
 /// what was written to it; and once what it had received has been read, or
 /// the stream is dropped, so that what [`memory_budget`](SwarmConfig::memory_budget)
-/// counts stays counted. A peer that keeps sending (Node peers and this
-/// swarm send a keepalive every 5 s of silence) leaves something to read. The slot is then free for another connection, the
+/// counts stays counted. A peer that keeps sending (Node peers send a
+/// keepalive every 5 s of silence) leaves something to read. This swarm's
+/// connections send one too, 5 s after their last write, but only while the
+/// application waits in `peer.stream.read()` or runs a
+/// [`Mux`](peeroxide_dht::protomux::Mux) over the stream; after `into_split`,
+/// only when it calls `write_keep_alive_when_idle`. A connection held without
+/// either is not told apart from a live one, and keeps its slot.
+/// `peer.stream.set_keep_alive(..)` changes the interval or turns it off. The slot is then free for another connection, the
 /// same peer's included. Which part of the connection is kept, or where,
 /// does not matter: `peer.stream` moved out holds the slot, and goes on
 /// receiving, as long as it lives.

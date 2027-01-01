@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A swarm connection sends a keep-alive after 5 s without a write, as Node's Hyperswarm does, so one whose remote vanished while idle ends and frees its `max_peers` slot (see the `peeroxide-dht` changelog). `peer.stream.set_keep_alive(..)` changes the interval or turns it off. Item 2 of issue #62.
+- A swarm connection sends a keep-alive 5 s after its last write, as Node's Hyperswarm does, so one whose remote vanished while idle ends and frees its `max_peers` slot. It is sent while the application waits in `peer.stream.read()` or runs a `Mux` over the stream, and after `into_split` only when the application calls `write_keep_alive_when_idle`; a connection held without either keeps its slot (see the `peeroxide-dht` changelog). `peer.stream.set_keep_alive(..)` changes the interval or turns it off. Item 2 of issue #62.
 
 ### Fixed
 
