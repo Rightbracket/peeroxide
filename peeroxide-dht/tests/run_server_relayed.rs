@@ -2,6 +2,8 @@
 //! answer has to cross the relay back to the client, which a relay does only
 //! for a server's reply in `MODE_FROM_SERVER`.
 
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use libudx::UdxRuntime;
@@ -51,23 +53,82 @@ fn request(command: u64, target: [u8; 32], value: Vec<u8>) -> UserRequestParams 
     params
 }
 
-/// A client reaches a server through a relay as Node's `hyperdht` client
-/// does: its handshake and its holepunch rounds go to the relay, and the
-/// server's answers come back through it.
-#[tokio::test]
-async fn a_relayed_handshake_and_round_reach_the_client() {
-    match tokio::time::timeout(Duration::from_secs(30), relayed_handshake_and_round()).await {
+/// A Node.js `hyperdht` node on loopback, the implementation most relays on
+/// the network run, stopped when dropped.
+struct NodeRelay(std::process::Child);
+
+impl NodeRelay {
+    async fn start() -> Result<(Self, Ipv4Peer), Box<dyn std::error::Error>> {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/node/dht-node.js");
+        let mut child = Command::new("node")
+            .arg(script)
+            .arg("0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or("the relay's output")?;
+        let relay = NodeRelay(child);
+        // The script names its port on its first line once it is ready.
+        let ready = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).map(|_| line)
+        })
+        .await??;
+        let ready: serde_json::Value = serde_json::from_str(&ready)?;
+        let port = ready["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .ok_or("the relay names its port")?;
+        Ok((relay, Ipv4Peer { host: "127.0.0.1".to_string(), port }))
+    }
+}
+
+impl Drop for NodeRelay {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn within_30_s(test: impl std::future::Future<Output = TestResult>) {
+    match tokio::time::timeout(Duration::from_secs(30), test).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => panic!("{e}"),
         Err(_) => panic!("timed out after 30 s"),
     }
 }
 
-async fn relayed_handshake_and_round() -> TestResult {
-    let rt = UdxRuntime::new()?;
-    let (relay, relay_address, _relay_events) = node(&rt, true).await?;
-    let (server, server_address, server_events) = node(&rt, false).await?;
-    let (client, client_address, _client_events) = node(&rt, false).await?;
+/// A client reaches a server through a relay as Node's `hyperdht` client
+/// does: its handshake and its holepunch rounds go to the relay, and the
+/// server's answers come back through it.
+#[tokio::test]
+async fn a_relayed_handshake_and_round_reach_the_client() {
+    within_30_s(async {
+        let rt = UdxRuntime::new()?;
+        let (relay, relay_address, _relay_events) = node(&rt, true).await?;
+        relayed_handshake_and_round(&rt, &relay_address).await?;
+        relay.destroy().await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// Node's router passes a server's answers on only in `MODE_FROM_SERVER`, as
+/// peeroxide's does.
+#[tokio::test]
+async fn a_node_relay_passes_the_answers_on() {
+    within_30_s(async {
+        let (_relay, relay_address) = NodeRelay::start().await?;
+        relayed_handshake_and_round(&UdxRuntime::new()?, &relay_address).await
+    })
+    .await;
+}
+
+/// A handshake and a probe round with a `run_server`, each sent to the relay
+/// at `relay_address`.
+async fn relayed_handshake_and_round(rt: &UdxRuntime, relay_address: &Ipv4Peer) -> TestResult {
+    let (server, server_address, server_events) = node(rt, false).await?;
+    let (client, client_address, _client_events) = node(rt, false).await?;
 
     let server_key_pair = KeyPair::generate();
     let target = hash(&server_key_pair.public_key);
@@ -109,7 +170,7 @@ async fn relayed_handshake_and_round() -> TestResult {
         .router()
         .lock()
         .map_err(|_| "router lock poisoned")?
-        .validate_handshake_reply(&reply, &relay_address, &response.from)?;
+        .validate_handshake_reply(&reply, relay_address, &response.from)?;
     let id = noise.recv(&handshake.noise)?.holepunch.ok_or("the reply names a holepunch id")?.id;
     let finished = noise.finalize()?;
     assert_eq!(finished.remote_public_key, server_key_pair.public_key, "the answer is the server's");
@@ -140,7 +201,7 @@ async fn relayed_handshake_and_round() -> TestResult {
         .router()
         .lock()
         .map_err(|_| "router lock poisoned")?
-        .validate_holepunch_reply(&reply, &relay_address, &response.from, &relay_address)?;
+        .validate_holepunch_reply(&reply, relay_address, &response.from, relay_address)?;
     let reply = payload.decrypt(&reply.payload)?;
     assert_eq!(reply.remote_token, Some(token), "the answer is to this round");
     assert_eq!(reply.error, ERROR_NONE);
@@ -149,17 +210,12 @@ async fn relayed_handshake_and_round() -> TestResult {
     let _ = server_task.await;
     client.destroy().await?;
     server.destroy().await?;
-    relay.destroy().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn a_refused_relayed_round_reaches_the_client_as_try_later() {
-    match tokio::time::timeout(Duration::from_secs(30), refused_relayed_round()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => panic!("{e}"),
-        Err(_) => panic!("timed out after 30 s"),
-    }
+    within_30_s(refused_relayed_round()).await;
 }
 
 async fn refused_relayed_round() -> TestResult {
