@@ -55,7 +55,7 @@ use crate::hyperdht_messages::{
 use crate::noise::Keypair as NoiseKeypair;
 use crate::noise_wrap::NoiseWrap;
 use crate::protomux::Mux;
-use crate::secret_stream::SecretStream;
+use crate::secret_stream::{SecretStream, DEFAULT_KEEP_ALIVE};
 
 /// A stream id from the counter the rest of the crate takes its own from:
 /// the relay's streams share the DHT server socket, where two streams may
@@ -409,7 +409,8 @@ async fn finalize_relay_connection(
             noise_result.remote_public_key,
         ),
     )
-    .await?;
+    .await?
+    .with_keep_alive(Some(DEFAULT_KEEP_ALIVE));
     guard.0 = None;
 
     let (mux, run) = Mux::new(ss);

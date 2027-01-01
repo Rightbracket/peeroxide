@@ -18,11 +18,13 @@
 //! ```
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use blake2::digest::{KeyInit, Mac};
 use blake2::Blake2bMac;
 use blake2::digest::consts::U32;
 use thiserror::Error;
+use tokio::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::debug;
 
@@ -49,6 +51,16 @@ const MAX_HANDSHAKE_FRAME_LEN: usize = 4096;
 /// longer body grows its buffer as it arrives, so the memory a peer holds is
 /// in proportion to what it has sent, not to the length it declared.
 const INITIAL_FRAME_ALLOC: usize = 64 * 1024;
+
+/// How long a DHT or swarm connection may go without a write before it sends a
+/// keep-alive: the 5 s that Node's HyperDHT sets as `connectionKeepAlive`.
+///
+/// A [`SecretStream`] made by [`SecretStream::new`] or
+/// [`SecretStream::from_session`] sends none until
+/// [`set_keep_alive`](SecretStream::set_keep_alive) asks for it, as Node's
+/// secret stream does; the connections that peeroxide's DHT and swarm hand
+/// out have this interval set.
+pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(5);
 
 /// Namespace constants for `hyperswarm/secret-stream`.
 /// Index 0 = initiator, 1 = responder, 2 = send (unordered, unused for now).
@@ -132,6 +144,11 @@ pub struct SecretStream<T> {
     remote_public_key: [u8; 32],
     handshake_hash: [u8; 64],
     is_initiator: bool,
+    keep_alive: Option<Duration>,
+    last_write: Instant,
+    /// What of the next frame has been read, kept so that a read cancelled
+    /// by the keep-alive timer loses nothing.
+    frame: FrameReader,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
@@ -238,6 +255,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             remote_public_key: hr.remote_public_key,
             handshake_hash: hr.handshake_hash,
             is_initiator,
+            keep_alive: None,
+            last_write: Instant::now(),
+            frame: FrameReader::default(),
         })
     }
 
@@ -293,6 +313,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             remote_public_key,
             handshake_hash,
             is_initiator,
+            keep_alive: None,
+            last_write: Instant::now(),
+            frame: FrameReader::default(),
         })
     }
 
@@ -301,7 +324,43 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         let encrypted = self.encrypt.next(data);
         // encrypted = [enc_tag(1)][ciphertext][mac(16)] = data.len() + ABYTES bytes
         debug_assert_eq!(encrypted.len(), data.len() + ABYTES);
+        self.last_write = Instant::now();
         write_frame(&mut self.raw, &encrypted).await
+    }
+
+    /// Set how long the stream may go without a write before it sends a
+    /// keep-alive, or `None` to send none.
+    ///
+    /// A keep-alive is an empty encrypted message, as Node's
+    /// `@hyperswarm/secret-stream` sends. The remote's reads drop it, but the
+    /// transport must deliver and acknowledge it, so a remote that has
+    /// vanished ends the stream through the transport's retransmission limit
+    /// instead of leaving it idle for good. [`DEFAULT_KEEP_ALIVE`] is Node's
+    /// choice for connections.
+    ///
+    /// A Node peer whose own keep-alive is off hands the message to its
+    /// application as empty data; HyperDHT turns it on for every connection.
+    ///
+    /// The stream sends it while a [`read`](Self::read) is waiting, the only
+    /// time it runs (a `read` dropped while it sends one leaves a partial
+    /// frame): a stream that is neither read nor written sends none.
+    /// After [`into_split`](Self::into_split) the write half sends it, by
+    /// [`SecretStreamWriteHalf::write_keep_alive_when_idle`], which a
+    /// [`Mux`](crate::protomux::Mux) calls.
+    pub fn set_keep_alive(&mut self, interval: Option<Duration>) {
+        self.keep_alive = interval;
+    }
+
+    /// [`set_keep_alive`](Self::set_keep_alive) as a builder.
+    #[must_use]
+    pub fn with_keep_alive(mut self, interval: Option<Duration>) -> Self {
+        self.keep_alive = interval;
+        self
+    }
+
+    /// The keep-alive interval set, `None` if the stream sends none.
+    pub fn keep_alive(&self) -> Option<Duration> {
+        self.keep_alive
     }
 
     /// Gracefully close the write half, sending a FIN to the remote peer.
@@ -317,7 +376,21 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
     /// is read.
     pub async fn read(&mut self) -> Result<Option<Vec<u8>>, SecretStreamError> {
         loop {
-            let msg = match read_frame(&mut self.raw).await? {
+            let msg = loop {
+                let due = self.keep_alive.map(|every| self.last_write + every);
+                let next = self.frame.read(&mut self.raw);
+                let Some(due) = due else {
+                    break next.await?;
+                };
+                tokio::select! {
+                    biased;
+                    frame = next => break frame?,
+                    () = tokio::time::sleep_until(due) => {}
+                }
+                // The frame read so far is kept by `self.frame`.
+                self.write(&[]).await?;
+            };
+            let msg = match msg {
                 Some(m) => m,
                 None => return Ok(None),
             };
@@ -389,6 +462,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             SecretStreamWriteHalf {
                 raw: write_raw,
                 encrypt: self.encrypt,
+                keep_alive: self.keep_alive,
+                last_write: self.last_write,
             },
         )
     }
@@ -445,6 +520,8 @@ impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
 pub struct SecretStreamWriteHalf<W> {
     raw: W,
     encrypt: secretstream::Push,
+    keep_alive: Option<Duration>,
+    last_write: Instant,
 }
 
 impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
@@ -455,7 +532,37 @@ impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
         let encrypted = self.encrypt.next(data);
         // encrypted = [enc_tag(1)][ciphertext][mac(16)] = data.len() + ABYTES bytes
         debug_assert_eq!(encrypted.len(), data.len() + ABYTES);
+        self.last_write = Instant::now();
         write_frame(&mut self.raw, &encrypted).await
+    }
+
+    /// Set how long the half may go without a write before
+    /// [`write_keep_alive_when_idle`](Self::write_keep_alive_when_idle) sends
+    /// a keep-alive, or `None` for never. See
+    /// [`SecretStream::set_keep_alive`].
+    pub fn set_keep_alive(&mut self, interval: Option<Duration>) {
+        self.keep_alive = interval;
+    }
+
+    /// The keep-alive interval set, `None` if the half sends none.
+    pub fn keep_alive(&self) -> Option<Duration> {
+        self.keep_alive
+    }
+
+    /// Waits until the keep-alive interval has passed since the last write,
+    /// then sends a keep-alive and returns. Never returns while no interval is
+    /// set.
+    ///
+    /// Cancel-safe while it waits; call it in a loop beside the writes, as a
+    /// [`Mux`](crate::protomux::Mux) does. Dropped part way through sending,
+    /// it leaves a partial frame on the transport, as a dropped
+    /// [`write`](Self::write) does.
+    pub async fn write_keep_alive_when_idle(&mut self) -> Result<(), SecretStreamError> {
+        let Some(every) = self.keep_alive else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(self.last_write + every).await;
+        self.write(&[]).await
     }
 
     /// Gracefully close the write half, sending a FIN to the remote peer.
@@ -505,6 +612,10 @@ impl<R: AsyncRead + Unpin + Send + 'static> crate::protomux::FramedRead for Secr
 impl<W: AsyncWrite + Unpin + Send + 'static> crate::protomux::FramedWrite for SecretStreamWriteHalf<W> {
     async fn write_frame(&mut self, data: &[u8]) -> std::io::Result<()> {
         self.write(data).await.map_err(into_io_error)
+    }
+
+    async fn write_keep_alive_when_idle(&mut self) -> std::io::Result<()> {
+        SecretStreamWriteHalf::write_keep_alive_when_idle(self).await.map_err(into_io_error)
     }
 }
 
@@ -577,6 +688,60 @@ async fn read_frame_up_to<R: AsyncRead + Unpin>(
             return Ok(Some(buf));
         }
         buf.resize(filled.saturating_mul(2).min(len), 0);
+    }
+}
+
+/// A frame read a piece at a time, whose progress survives a dropped read.
+#[derive(Default)]
+struct FrameReader {
+    header: [u8; 3],
+    header_filled: usize,
+    /// The frame's length once its header is in.
+    len: usize,
+    body: Vec<u8>,
+    filled: usize,
+}
+
+impl FrameReader {
+    /// As [`read_frame`], except that dropping the future between two reads
+    /// of the transport loses nothing: the next call goes on.
+    async fn read<R: AsyncRead + Unpin>(
+        &mut self,
+        r: &mut R,
+    ) -> Result<Option<Vec<u8>>, SecretStreamError> {
+        while self.header_filled < 3 {
+            match r.read(&mut self.header[self.header_filled..]).await {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.header_filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(SecretStreamError::Io(e)),
+            }
+            if self.header_filled == 3 {
+                self.len = self.header[0] as usize
+                    | (self.header[1] as usize) << 8
+                    | (self.header[2] as usize) << 16;
+                // A length is at most MAX_MESSAGE_LEN: three bytes hold no more.
+                self.body = vec![0u8; self.len.min(INITIAL_FRAME_ALLOC)];
+                self.filled = 0;
+            }
+        }
+        loop {
+            if self.filled == self.body.len() {
+                if self.filled == self.len {
+                    self.header_filled = 0;
+                    self.filled = 0;
+                    return Ok(Some(std::mem::take(&mut self.body)));
+                }
+                // Double the buffer as each part of the body arrives.
+                let grown = self.filled.saturating_mul(2).min(self.len);
+                self.body.resize(grown, 0);
+            }
+            match r.read(&mut self.body[self.filled..]).await {
+                Ok(0) => return Err(SecretStreamError::UnexpectedEof),
+                Ok(n) => self.filled += n,
+                Err(_) => return Err(SecretStreamError::UnexpectedEof),
+            }
+        }
     }
 }
 
@@ -961,5 +1126,165 @@ mod tests {
         client_wr.write(b"after empty").await.unwrap();
         let msg = server_rd.read().await.unwrap().expect("expected message");
         assert_eq!(msg, b"after empty");
+    }
+
+    // ── Keep-alive (issue #62, item 2) ───────────────────────────────────
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A transport that counts the bytes written to it.
+    struct Tap<T> {
+        inner: T,
+        written: Arc<AtomicUsize>,
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for Tap<T> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for Tap<T> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let std::task::Poll::Ready(Ok(n)) = &polled {
+                self.written.fetch_add(*n, Ordering::SeqCst);
+            }
+            polled
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// The bytes of an empty message on the wire: a 3-byte length and the
+    /// 17 bytes a secretstream message adds to its plaintext.
+    const KEEP_ALIVE_WIRE_LEN: usize = 3 + ABYTES;
+
+    /// A stream that counts what it writes, and the remote it talks to.
+    async fn tapped_pair() -> (
+        SecretStream<Tap<tokio::io::DuplexStream>>,
+        Arc<AtomicUsize>,
+        SecretStream<tokio::io::DuplexStream>,
+    ) {
+        let (a_io, b_io) = tokio::io::duplex(1 << 20);
+        let written = Arc::new(AtomicUsize::new(0));
+        let tap = Tap { inner: a_io, written: Arc::clone(&written) };
+        let (a, b) = tokio::try_join!(
+            SecretStream::from_session(true, tap, [1; 32], [2; 32], [3; 64], [4; 32]),
+            SecretStream::from_session(false, b_io, [2; 32], [1; 32], [3; 64], [5; 32]),
+        )
+        .unwrap();
+        (a, written, b)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waiting_past_the_interval_sends_one_keep_alive_the_remote_drops() {
+        let (mut a, written, mut b) = tapped_pair().await;
+        a.set_keep_alive(Some(DEFAULT_KEEP_ALIVE));
+        let setup = written.load(Ordering::SeqCst);
+
+        let waited = tokio::time::timeout(Duration::from_millis(4_900), a.read()).await;
+        assert!(waited.is_err());
+        assert_eq!(written.load(Ordering::SeqCst), setup, "sent before the interval");
+
+        let waited = tokio::time::timeout(Duration::from_millis(200), a.read()).await;
+        assert!(waited.is_err());
+        assert_eq!(written.load(Ordering::SeqCst), setup + KEEP_ALIVE_WIRE_LEN);
+
+        // The remote reads past it to the next message, in order.
+        a.write(b"after").await.unwrap();
+        assert_eq!(b.read().await.unwrap().as_deref(), Some(&b"after"[..]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_puts_the_keep_alive_off_by_an_interval() {
+        let (mut a, written, _b) = tapped_pair().await;
+        a.set_keep_alive(Some(DEFAULT_KEEP_ALIVE));
+
+        let _ = tokio::time::timeout(Duration::from_secs(3), a.read()).await;
+        a.write(b"x").await.unwrap();
+        let after_write = written.load(Ordering::SeqCst);
+
+        // 7 s in, 4 s after the write.
+        let _ = tokio::time::timeout(Duration::from_secs(4), a.read()).await;
+        assert_eq!(written.load(Ordering::SeqCst), after_write);
+
+        // 9 s in, 6 s after the write.
+        let _ = tokio::time::timeout(Duration::from_secs(2), a.read()).await;
+        assert_eq!(written.load(Ordering::SeqCst), after_write + KEEP_ALIVE_WIRE_LEN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_with_keep_alive_off_sends_none() {
+        let (mut a, written, _b) = tapped_pair().await;
+        let setup = written.load(Ordering::SeqCst);
+        assert_eq!(a.keep_alive(), None);
+
+        let _ = tokio::time::timeout(Duration::from_secs(600), a.read()).await;
+        assert_eq!(written.load(Ordering::SeqCst), setup);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_half_sends_its_keep_alive_after_the_interval_when_asked() {
+        let (a, written, mut b) = tapped_pair().await;
+        let setup = written.load(Ordering::SeqCst);
+        let (_read, mut write) = a.with_keep_alive(Some(DEFAULT_KEEP_ALIVE)).into_split();
+
+        let early = tokio::time::timeout(Duration::from_secs(4), write.write_keep_alive_when_idle()).await;
+        assert!(early.is_err());
+        assert_eq!(written.load(Ordering::SeqCst), setup);
+
+        write.write_keep_alive_when_idle().await.unwrap();
+        assert_eq!(written.load(Ordering::SeqCst), setup + KEEP_ALIVE_WIRE_LEN);
+
+        write.write(b"after").await.unwrap();
+        assert_eq!(b.read().await.unwrap().as_deref(), Some(&b"after"[..]));
+
+        write.set_keep_alive(None);
+        let never = tokio::time::timeout(Duration::from_secs(600), write.write_keep_alive_when_idle()).await;
+        assert!(never.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_read_dropped_part_way_through_a_frame_loses_none_of_it() {
+        let len = 3 * INITIAL_FRAME_ALLOC + 5;
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &data).await.unwrap();
+
+        let (mut tx, mut rx) = tokio::io::duplex(1 << 20);
+        let mut frame = FrameReader::default();
+        // Cut in the header, in the first allocation and past it.
+        let mut sent = 0;
+        for cut in [2, 3 + 100, 3 + INITIAL_FRAME_ALLOC + 10] {
+            tx.write_all(&wire[sent..cut]).await.unwrap();
+            sent = cut;
+            let waited =
+                tokio::time::timeout(Duration::from_millis(50), frame.read(&mut rx)).await;
+            assert!(waited.is_err());
+        }
+        tx.write_all(&wire[sent..]).await.unwrap();
+        assert_eq!(frame.read(&mut rx).await.unwrap(), Some(data));
     }
 }

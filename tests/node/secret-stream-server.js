@@ -3,15 +3,18 @@
 // Protocol: after encrypted stream is established, expects "ping" → replies "pong",
 // then expects "hello from rust" → replies "hello from node",
 // then expects "multi 0" through "multi 4" → replies "ack 0" through "ack 4",
-// then closes.
+// then closes. With KEEP_ALIVE_MS set, the server sends a keep-alive after that long without
+// a write, and the client may idle before its first message.
 
 const net = require('net')
 const SecretStream = require('@hyperswarm/secret-stream')
 
 const PORT = parseInt(process.env.PORT || '0', 10)
+// As HyperDHT sets connectionKeepAlive on its connections; 0 sends none.
+const KEEP_ALIVE = parseInt(process.env.KEEP_ALIVE_MS || '0', 10)
 
 const server = net.createServer((socket) => {
-  const ss = new SecretStream(false, socket)
+  const ss = new SecretStream(false, socket, { keepAlive: KEEP_ALIVE })
   let msgIndex = 0
   const expected = [
     { recv: 'ping', send: 'pong' },

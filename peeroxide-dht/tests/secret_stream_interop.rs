@@ -3,7 +3,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use peeroxide_dht::noise;
-use peeroxide_dht::secret_stream::SecretStream;
+use peeroxide_dht::secret_stream::{SecretStream, DEFAULT_KEEP_ALIVE};
 
 struct NodeServer {
     child: Child,
@@ -12,12 +12,17 @@ struct NodeServer {
 
 impl NodeServer {
     fn spawn() -> Self {
+        Self::spawn_with_keep_alive_ms(0)
+    }
+
+    fn spawn_with_keep_alive_ms(keep_alive_ms: u64) -> Self {
         let manifest = env!("CARGO_MANIFEST_DIR");
         let script = format!("{manifest}/../tests/node/secret-stream-server.js");
 
         let mut child = Command::new("node")
             .arg(&script)
             .env("PORT", "0")
+            .env("KEEP_ALIVE_MS", keep_alive_ms.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -79,4 +84,28 @@ async fn rust_initiator_node_responder() {
 
     let eof = ss.read().await.unwrap();
     assert!(eof.is_none(), "expected EOF after all messages");
+}
+
+/// Issue #62, item 2: each side sends a keep-alive of its own while the
+/// connection idles for more than two intervals, and neither takes the
+/// other's for data or for a reason to close.
+#[tokio::test]
+async fn a_node_peer_keeps_an_idle_connection_with_a_rust_peer_open() {
+    let server = NodeServer::spawn_with_keep_alive_ms(DEFAULT_KEEP_ALIVE.as_millis() as u64);
+
+    let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", server.port))
+        .await
+        .expect("TCP connect failed");
+    let mut ss = SecretStream::new(true, tcp, noise::generate_keypair())
+        .await
+        .expect("SecretStream handshake failed")
+        .with_keep_alive(Some(DEFAULT_KEEP_ALIVE));
+
+    // Idle through two intervals, reading as a connection does.
+    let idle = tokio::time::timeout(DEFAULT_KEEP_ALIVE * 2 + Duration::from_secs(2), ss.read()).await;
+    assert!(idle.is_err(), "the idle connection delivered data or ended: {idle:?}");
+
+    ss.write(b"ping").await.unwrap();
+    let reply = ss.read().await.unwrap().expect("expected pong");
+    assert_eq!(reply, b"pong");
 }
