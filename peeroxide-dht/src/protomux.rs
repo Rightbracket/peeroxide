@@ -482,6 +482,14 @@ pub(crate) trait FramedWrite: Send + 'static {
         &mut self,
         data: &[u8],
     ) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
+
+    /// Wait until the half has been idle long enough to need a keep-alive,
+    /// send it and return; never returns for a half that sends none.
+    fn write_keep_alive_when_idle(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send {
+        std::future::pending()
+    }
 }
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -500,11 +508,16 @@ impl<R: FramedRead> DynFramedRead for R {
 /// [`FramedWrite`] as a trait object.
 trait DynFramedWrite: Send {
     fn write_frame_boxed<'a>(&'a mut self, data: &'a [u8]) -> BoxFuture<'a, std::io::Result<()>>;
+    fn write_keep_alive_boxed(&mut self) -> BoxFuture<'_, std::io::Result<()>>;
 }
 
 impl<W: FramedWrite> DynFramedWrite for W {
     fn write_frame_boxed<'a>(&'a mut self, data: &'a [u8]) -> BoxFuture<'a, std::io::Result<()>> {
         Box::pin(self.write_frame(data))
+    }
+
+    fn write_keep_alive_boxed(&mut self) -> BoxFuture<'_, std::io::Result<()>> {
+        Box::pin(self.write_keep_alive_when_idle())
     }
 }
 
@@ -1371,7 +1384,23 @@ async fn run_split_mux(
     // Ends once the mux has nothing more for it, or a write fails.
     let written_replies = Arc::clone(&unsent_replies);
     let writer = async move {
-        while let Some(out) = outgoing_rx.recv().await {
+        loop {
+            // The keep-alive wait is dropped when a frame comes first, and
+            // starts over from that frame's write.
+            let out = tokio::select! {
+                biased;
+                out = outgoing_rx.recv() => match out {
+                    Some(out) => out,
+                    None => break,
+                },
+                idle = write.write_keep_alive_boxed() => {
+                    if let Err(e) = idle {
+                        let _ = write_failed_tx.send(e);
+                        return;
+                    }
+                    continue;
+                }
+            };
             if let Err(e) = write.write_frame_boxed(&out.frame).await {
                 let _ = write_failed_tx.send(e);
                 return;

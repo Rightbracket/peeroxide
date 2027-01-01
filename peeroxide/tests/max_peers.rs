@@ -383,6 +383,38 @@ async fn closed_by_remote() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
+async fn an_idle_connection_whose_remote_vanished_frees_its_slot() {
+    let _ = tracing_subscriber::fmt::try_init();
+    tokio::time::timeout(Duration::from_secs(120), vanished_remote())
+        .await
+        .expect("timed out")
+        .expect("failed");
+}
+
+/// Issue #62, item 2. The dialled side goes without a word (its stream and
+/// socket dropped, nothing sent), while the server's application waits in
+/// `read`, as an idle connection does. The server's keep-alive is
+/// unanswered, its stream gives up (about 13 s after the 5 s interval), and
+/// the slot is free for another dial.
+async fn vanished_remote() -> Result<(), Box<dyn std::error::Error>> {
+    use peeroxide_dht::hyperdht::KeyPair;
+    let mut net = OneSlotServer::start([0x77; 32]).await?;
+    let first = net.dial(&KeyPair::generate(), Duration::from_secs(10)).await.ok_or("first dial failed")?;
+    let mut held = net.accept().await?;
+    let reading = tokio::spawn(async move {
+        let _ = held.peer.stream.read().await;
+        held
+    });
+
+    drop(first);
+    net.dial(&KeyPair::generate(), Duration::from_secs(60))
+        .await
+        .ok_or("the slot of a connection whose remote vanished was not freed")?;
+    drop(reading);
+    net.destroy().await
+}
+
+#[tokio::test]
 async fn a_closed_connection_keeps_its_slot_until_what_it_sent_is_read() {
     let _ = tracing_subscriber::fmt::try_init();
     tokio::time::timeout(Duration::from_secs(90), closed_with_data())

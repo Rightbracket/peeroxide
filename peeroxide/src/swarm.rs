@@ -25,7 +25,7 @@ use peeroxide_dht::hyperdht_messages::{
 use peeroxide_dht::messages::Ipv4Peer;
 use peeroxide_dht::noise::Keypair as NoiseKeypair;
 use peeroxide_dht::noise_wrap::{NoiseWrap, NoiseWrapResult};
-use peeroxide_dht::secret_stream::SecretStream;
+use peeroxide_dht::secret_stream::{SecretStream, DEFAULT_KEEP_ALIVE};
 use peeroxide_dht::secure_payload::SecurePayload;
 use peeroxide_dht::socket_pool::SocketPool;
 
@@ -365,10 +365,18 @@ impl Default for JoinOpts {
 /// what was written to it; and once what it had received has been read, or
 /// the stream is dropped, so that what [`memory_budget`](SwarmConfig::memory_budget)
 /// counts stays counted. A peer that keeps sending (Node peers send a
-/// keepalive every 5 s) leaves something to read. The slot is then free for another connection, the
-/// same peer's included. Which part of the connection is kept, or where,
-/// does not matter: `peer.stream` moved out holds the slot, and goes on
-/// receiving, as long as it lives.
+/// keepalive every 5 s of silence) leaves something to read. The slot is then
+/// free for another connection, the same peer's included. Which part of the
+/// connection is kept, or where, does not matter: `peer.stream` moved out
+/// holds the slot, and goes on receiving, as long as it lives.
+///
+/// This swarm's connections send a keepalive too, 5 s after their last write,
+/// so that one whose remote vanished ends and frees its slot. It is sent only
+/// while the application waits in `peer.stream.read()` or runs a
+/// [`Mux`](peeroxide_dht::protomux::Mux) over the stream; after `into_split`,
+/// only when it calls `write_keep_alive_when_idle`. A connection held without
+/// either is not told apart from a live one, and keeps its slot.
+/// `peer.stream.set_keep_alive(..)` changes the interval or turns it off.
 ///
 /// A stream dropped with data its remote has not acknowledged yet goes on
 /// delivering it, for up to 30 s past the last acknowledgement, and holds the
@@ -2319,6 +2327,7 @@ impl SwarmActor {
                             entry.noise_result.remote_public_key,
                         )
                         .await
+                        .map(|ss| ss.with_keep_alive(Some(DEFAULT_KEEP_ALIVE)))
                         .map_err(|e| SwarmError::Dht(HyperDhtError::SecretStream(e)))
                     };
                     let ss = match within(SERVER_SETUP_TIMEOUT, session).await {
@@ -2542,6 +2551,7 @@ async fn create_server_connection(
         noise_result.remote_public_key,
     )
     .await
+    .map(|ss| ss.with_keep_alive(Some(DEFAULT_KEEP_ALIVE)))
     .map_err(|e| SwarmError::Dht(peeroxide_dht::hyperdht::HyperDhtError::SecretStream(e)))?;
 
     let conn = PeerConnection::new(ss, noise_result.remote_public_key, socket, None);
@@ -2672,6 +2682,7 @@ async fn create_server_relay_connection(
                 noise_result.remote_public_key,
             )
             .await
+            .map(|ss| ss.with_keep_alive(Some(DEFAULT_KEEP_ALIVE)))
             .map_err(|e| SwarmError::Dht(peeroxide_dht::hyperdht::HyperDhtError::SecretStream(e)))
         },
     )

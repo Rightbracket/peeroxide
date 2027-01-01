@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A swarm connection sends a keep-alive 5 s after its last write, as Node's Hyperswarm does, so one whose remote vanished while idle ends and frees its `max_peers` slot. It is sent while the application waits in `peer.stream.read()` or runs a `Mux` over the stream, and after `into_split` only when the application calls `write_keep_alive_when_idle`; a connection held without either keeps its slot (see the `peeroxide-dht` changelog). `peer.stream.set_keep_alive(..)` changes the interval or turns it off. Item 2 of issue #62.
+
 ### Fixed
 
 - The swarm's holepunch server answers `ERROR_TRY_LATER` when the node's one randomized-punch slot is taken, instead of opening more sockets (see the `peeroxide-dht` changelog). Thanks to @ianfollett, whose pull request #82 first addressed the problem.

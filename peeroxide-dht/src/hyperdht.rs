@@ -41,7 +41,7 @@ use crate::protomux::Mux;
 use crate::router::{ForwardEntry, HandshakeAction, HolepunchAction, Router};
 use crate::query::QueryReply;
 use crate::rpc::{DhtConfig, DhtError, DhtHandle, UserQueryParams, UserRequestParams};
-use crate::secret_stream::{SecretStream, SecretStreamError};
+use crate::secret_stream::{SecretStream, SecretStreamError, DEFAULT_KEEP_ALIVE};
 use crate::secure_payload::SecurePayload;
 use crate::socket_pool::SocketPool;
 
@@ -2572,7 +2572,8 @@ impl HyperDhtHandle {
                 noise_result.remote_public_key,
             ),
         )
-        .await?;
+        .await?
+        .with_keep_alive(Some(DEFAULT_KEEP_ALIVE));
 
         control.0 = None;
         drop((mux, relay_client));
@@ -2681,7 +2682,8 @@ async fn establish_stream_limited(
             result.noise.remote_public_key,
         ),
     )
-    .await?;
+    .await?
+    .with_keep_alive(Some(DEFAULT_KEEP_ALIVE));
     guard.0 = None;
     tracing::debug!("SecretStream established");
 
