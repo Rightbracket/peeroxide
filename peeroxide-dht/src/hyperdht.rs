@@ -232,6 +232,10 @@ pub enum HyperDhtError {
     /// Error from the relay subsystem.
     #[error("relay error: {0}")]
     Relay(#[from] RelayError),
+    /// A put reached no node that stored the value: the closest-node query
+    /// found no node to write to, or every write failed or was refused.
+    #[error("no node stored the value: {0}")]
+    NotStored(String),
 }
 
 // ── Server events (forwarded to listen() subscribers) ────────────────────────
@@ -376,6 +380,9 @@ pub struct ImmutablePutResult {
     pub hash: [u8; 32],
     /// Closest nodes contacted during the write.
     pub closest_nodes: Vec<Ipv4Peer>,
+    /// Number of nodes that acknowledged storing the value. At least 1: a
+    /// put that no node stored returns an error.
+    pub stored: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -392,6 +399,9 @@ pub struct MutablePutResult {
     pub signature: [u8; 64],
     /// Number of commit-phase requests that timed out.
     pub commit_timeouts: u32,
+    /// Number of nodes that acknowledged storing the value. At least 1: a
+    /// put that no node stored returns an error.
+    pub stored: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -848,6 +858,99 @@ impl HyperDhtHandle {
         })
     }
 
+    // ── Commit phase ─────────────────────────────────────────────────────────
+
+    /// Sends every write at once and returns each outcome in the order given.
+    ///
+    /// Node's dht-rpc `_flush` starts the commit for every closest reply
+    /// before waiting on any, and ends when all have settled.
+    async fn write_all(
+        &self,
+        writes: Vec<(Ipv4Peer, UserRequestParams)>,
+    ) -> Vec<Result<crate::rpc::ResponseData, DhtError>> {
+        let mut set = tokio::task::JoinSet::new();
+        let count = writes.len();
+        for (index, (to, params)) in writes.into_iter().enumerate() {
+            let dht = self.dht.clone();
+            set.spawn(async move { (index, dht.request(params, &to.host, to.port).await) });
+        }
+        let mut outcomes: Vec<Option<Result<crate::rpc::ResponseData, DhtError>>> =
+            (0..count).map(|_| None).collect();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((index, outcome)) = joined {
+                outcomes[index] = Some(outcome);
+            }
+        }
+        outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or(Err(DhtError::ChannelClosed)))
+            .collect()
+    }
+
+    /// One `command` write of `value` for each closest reply that carries a
+    /// token.
+    fn put_writes(
+        replies: &[QueryReply],
+        command: u64,
+        target: [u8; 32],
+        value: Vec<u8>,
+    ) -> Vec<(Ipv4Peer, UserRequestParams)> {
+        replies
+            .iter()
+            .filter_map(|reply| {
+                let token = reply.token?;
+                Some((
+                    reply.from.clone(),
+                    UserRequestParams {
+                        token: Some(token),
+                        command,
+                        target: Some(target),
+                        value: Some(value.clone()),
+                        timeout_ms: None,
+                        retries: None,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Sends a put's writes at once and counts the nodes that stored it
+    /// (replied without error) and the writes that failed in transit.
+    ///
+    /// Fails when no closest node replied to the query, as Node's
+    /// `_endAfterCommit` does, and when no write was stored. Node fails only
+    /// when every write fails in transit and counts a node's error reply as
+    /// a success; a value every node refused is not stored (#78).
+    async fn write_all_stored(
+        &self,
+        replies: &[QueryReply],
+        writes: Vec<(Ipv4Peer, UserRequestParams)>,
+    ) -> Result<(u32, u32), HyperDhtError> {
+        if replies.is_empty() {
+            return Err(HyperDhtError::NotStored(
+                "too few nodes responded".to_string(),
+            ));
+        }
+        let outcomes = self.write_all(writes).await;
+        let mut stored = 0;
+        let mut failed = 0;
+        let mut last_error = "no closest node gave a token".to_string();
+        for outcome in outcomes {
+            match outcome {
+                Ok(r) if r.error == 0 => stored += 1,
+                Ok(r) => last_error = format!("a node refused it with error {}", r.error),
+                Err(e) => {
+                    failed += 1;
+                    last_error = e.to_string();
+                }
+            }
+        }
+        if stored == 0 {
+            return Err(HyperDhtError::NotStored(last_error));
+        }
+        Ok((stored, failed))
+    }
+
     // ── ANNOUNCE ─────────────────────────────────────────────────────────────
 
     /// Announce this peer under the given target.
@@ -863,7 +966,7 @@ impl HyperDhtHandle {
                 target,
                 command: LOOKUP,
                 value: None,
-                commit: true,
+                commit: false,
                 concurrency: None,
             })
             .await?;
@@ -872,6 +975,9 @@ impl HyperDhtHandle {
         let mut acknowledged = 0;
         let mut accepted_relays: Vec<RelayInfo> = Vec::new();
 
+        // Every write is sent at once, as Node's `_flush` does, so a node
+        // that does not answer holds up only its own write.
+        let mut writes: Vec<(&QueryReply, UserRequestParams)> = Vec::new();
         for reply in &replies {
             closest_nodes.push(reply.from.clone());
 
@@ -912,21 +1018,27 @@ impl HyperDhtHandle {
             };
             let ann_bytes = encode_announce_to_bytes(&ann)?;
 
-            let ack = self
-                .dht
-                .request(
-                    UserRequestParams {
-                        token: Some(token),
-                        command: ANNOUNCE,
-                        target: Some(target),
-                        value: Some(ann_bytes),
-                        timeout_ms: None,
-                        retries: None,
-                    },
-                    &reply.from.host,
-                    reply.from.port,
-                )
-                .await;
+            writes.push((
+                reply,
+                UserRequestParams {
+                    token: Some(token),
+                    command: ANNOUNCE,
+                    target: Some(target),
+                    value: Some(ann_bytes),
+                    timeout_ms: None,
+                    retries: None,
+                },
+            ));
+        }
+
+        let acks = self
+            .write_all(writes.iter().map(|(r, p)| (r.from.clone(), p.clone())).collect())
+            .await;
+
+        // Acks are taken in the order of the query's replies. Node's
+        // `Announcer` takes them in the order they arrive, which varies from
+        // run to run; the reply order is what this code did before.
+        for ((reply, _), ack) in writes.iter().zip(acks) {
             // A node that did not take the announce is no relay for it, as
             // Node's `Announcer._commit` returns on `res.error !== 0`.
             if !matches!(ack, Ok(ref r) if r.error == 0) {
@@ -1103,41 +1215,19 @@ impl HyperDhtHandle {
                 target,
                 command: IMMUTABLE_GET,
                 value: None,
-                commit: true,
+                commit: false,
                 concurrency: None,
             })
             .await?;
 
-        let mut closest_nodes = Vec::new();
-
-        for reply in &replies {
-            closest_nodes.push(reply.from.clone());
-
-            let token = match &reply.token {
-                Some(t) => *t,
-                None => continue,
-            };
-
-            let _ = self
-                .dht
-                .request(
-                    UserRequestParams {
-                        token: Some(token),
-                        command: IMMUTABLE_PUT,
-                        target: Some(target),
-                        value: Some(value.to_vec()),
-                        timeout_ms: None,
-                        retries: None,
-                    },
-                    &reply.from.host,
-                    reply.from.port,
-                )
-                .await;
-        }
+        let closest_nodes: Vec<Ipv4Peer> = replies.iter().map(|r| r.from.clone()).collect();
+        let writes = Self::put_writes(&replies, IMMUTABLE_PUT, target, value.to_vec());
+        let stored = self.write_all_stored(&replies, writes).await?;
 
         Ok(ImmutablePutResult {
             hash: target,
             closest_nodes,
+            stored: stored.0,
         })
     }
 
@@ -1198,41 +1288,14 @@ impl HyperDhtHandle {
                 target,
                 command: MUTABLE_GET,
                 value: Some(seq_bytes),
-                commit: true,
+                commit: false,
                 concurrency: None,
             })
             .await?;
 
-        let mut closest_nodes = Vec::new();
-        let mut commit_timeouts: u32 = 0;
-
-        for reply in &replies {
-            closest_nodes.push(reply.from.clone());
-
-            let token = match &reply.token {
-                Some(t) => *t,
-                None => continue,
-            };
-
-            if let Err(DhtError::RequestFailed(_)) = self
-                .dht
-                .request(
-                    UserRequestParams {
-                        token: Some(token),
-                        command: MUTABLE_PUT,
-                        target: Some(target),
-                        value: Some(put_bytes.clone()),
-                        timeout_ms: None,
-                        retries: None,
-                    },
-                    &reply.from.host,
-                    reply.from.port,
-                )
-                .await
-            {
-                commit_timeouts += 1;
-            }
-        }
+        let closest_nodes: Vec<Ipv4Peer> = replies.iter().map(|r| r.from.clone()).collect();
+        let writes = Self::put_writes(&replies, MUTABLE_PUT, target, put_bytes);
+        let (stored, commit_timeouts) = self.write_all_stored(&replies, writes).await?;
 
         Ok(MutablePutResult {
             public_key: key_pair.public_key,
@@ -1240,6 +1303,7 @@ impl HyperDhtHandle {
             seq,
             signature,
             commit_timeouts,
+            stored,
         })
     }
 
