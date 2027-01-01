@@ -218,16 +218,27 @@ async fn nothing_else_goes_out_with_a_datagrams_own_ttl() {
         let socket_ttl = socket.ttl().expect("ttl failed");
         assert_ne!(socket_ttl, probe_ttl, "the system default is not the probe's TTL");
 
+        // The reader, the probe thread and the three other senders all start
+        // together, so that the probes go out while the others are sending
+        // rather than before any of them has been scheduled.
+        let ready = Arc::new(tokio::sync::Barrier::new(5));
+        let runtime_handle = tokio::runtime::Handle::current();
+
         // Read as the datagrams come, so that few are dropped for want of
         // room, until none has come for a while.
-        let reading = std::thread::spawn(move || {
-            std::iter::from_fn(|| receiver.recv()).collect::<Vec<_>>()
+        let reading = std::thread::spawn({
+            let (ready, runtime_handle) = (Arc::clone(&ready), runtime_handle.clone());
+            move || {
+                runtime_handle.block_on(ready.wait());
+                std::iter::from_fn(|| receiver.recv()).collect::<Vec<_>>()
+            }
         });
 
         let probing = Arc::new(AtomicBool::new(true));
         let probes = std::thread::spawn({
-            let (socket, probing) = (socket.clone(), Arc::clone(&probing));
+            let (socket, probing, ready) = (socket.clone(), Arc::clone(&probing), Arc::clone(&ready));
             move || {
+                runtime_handle.block_on(ready.wait());
                 for _ in 0..2000 {
                     // A full send buffer refuses a probe; the rest still test.
                     let _ = socket.send_to_with_ttl(b"probe", to, probe_ttl);
@@ -237,15 +248,19 @@ async fn nothing_else_goes_out_with_a_datagrams_own_ttl() {
         });
         let mut others = Vec::new();
         for _ in 0..3 {
-            let (socket, probing) = (socket.clone(), Arc::clone(&probing));
+            let (socket, probing, ready) = (socket.clone(), Arc::clone(&probing), Arc::clone(&ready));
             others.push(tokio::spawn(async move {
+                ready.wait().await;
                 while probing.load(Ordering::SeqCst) {
                     socket.send_to(b"other", to).expect("send_to failed");
                     tokio::task::yield_now().await;
                 }
             }));
         }
-        probes.join().expect("probe thread");
+        // Joined off the runtime's threads, which the other senders need.
+        tokio::task::spawn_blocking(move || probes.join().expect("probe thread"))
+            .await
+            .expect("join probes");
         for other in others {
             other.await.expect("sending task");
         }
