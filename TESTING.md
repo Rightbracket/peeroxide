@@ -205,7 +205,7 @@ Passing result: Protomux framing and blind-relay control messages are byte-ident
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 37 |
+| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 38 |
 | Live interop | `cargo test -p peeroxide --test hyperswarm_interop` | Live | 4 |
 | Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 8 |
 | Connection dedup | `cargo test -p peeroxide --test dedup` | Integration | 1 |
@@ -234,8 +234,8 @@ Passing result:
 - `discovery_retry`: a swarm that joins a topic while no DHT node is reachable is announced and found within seconds of one becoming reachable, not at the next 10-minute refresh (#56).
 - `impostor_announce`: only the holder of a key may take or drop the DHT's handshake routing and peer record for that key's target; another key announcing or unannouncing under it must not make the server unreachable (#69).
 - `server_handshake_dedup::rust_client_connects_directly_to_firewalled_server`: a Rust client sends its handshake straight to a firewalled swarm server; the server dials it and data flows both ways (guards Rust to Rust direct connections against the server-side dial).
-- `server_handshake_dedup::a_begun_punch_keeps_its_session_past_the_handshake_timeout`: once a firewalled swarm server has begun punching back, its holepunch session is still answered after the handshake's 10 s deadline, as Node's server keeps it, and ends a few seconds after the punch's probes do (#80).
-- `server_handshake_dedup::a_punch_that_never_begins_ends_at_the_handshake_timeout`: a punching round that gives the server nothing to punch to begins no punch, and the session still ends at the 10 s deadline.
+- `server_handshake_dedup::a_begun_punch_keeps_its_session_past_the_handshake_timeout`: once a firewalled swarm server has begun punching back, its holepunch session is still answered after the handshake's 10 s deadline, as Node's server keeps it, and ends a few seconds after the punch's probes do (#80). The client's punch socket sees one of the server's probes arrive after that deadline, and once the session has ended the server's puncher no longer sends back a probe sent to the address it advertised.
+- `server_handshake_dedup::a_punch_that_never_begins_ends_at_the_handshake_timeout`: a punching round that gives the server nothing to punch to begins no punch, and the session still ends at the 10 s deadline. Until then the server's puncher sends back a probe datagram sent to the punch address the round's reply advertised; after it, it does not.
 
 ### Live Network Validation
 

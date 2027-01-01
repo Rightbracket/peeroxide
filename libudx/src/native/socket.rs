@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -173,24 +173,112 @@ impl AckWait {
 }
 
 /// Send the acknowledgements that streams owe for what they took in.
-fn acknowledge(
-    udp: &tokio::net::UdpSocket,
-    owed: &mut Vec<Arc<Mutex<super::stream::StreamInner>>>,
-) {
+fn acknowledge(udp: &SharedUdp, owed: &mut Vec<Arc<Mutex<super::stream::StreamInner>>>) {
     for stream in owed.drain(..) {
         super::stream::send_ack(&stream, udp);
     }
 }
 
+/// The system socket of a bound [`UdxSocket`], shared by the socket, its
+/// receive task and its streams.
+///
+/// A TTL is the socket's, not a datagram's, so
+/// [`UdxSocket::send_to_with_ttl`] gives one datagram its TTL by changing
+/// the socket's and putting it back. Every other send goes through
+/// [`send_to`](Self::send_to) or [`try_send_to`](Self::try_send_to), which
+/// hold `ttl` for reading while the system takes the datagram in, and that
+/// change holds it for writing, so nothing else leaves with that TTL.
+pub(crate) struct SharedUdp {
+    udp: tokio::net::UdpSocket,
+    ttl: RwLock<()>,
+}
+
+impl SharedUdp {
+    pub(crate) fn new(udp: tokio::net::UdpSocket) -> Self {
+        Self { udp, ttl: RwLock::new(()) }
+    }
+
+    fn ttl_shared(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.ttl.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ttl_exclusive(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.ttl.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Send `buf` to `target` if the socket has room for it now.
+    pub(crate) fn try_send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        let _ttl = self.ttl_shared();
+        self.udp.try_send_to(buf, target)
+    }
+
+    /// Send `buf` to `target`, waiting for room.
+    pub(crate) async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        // `writable` rather than `poll_send_to`: tokio wakes only the last
+        // task to poll a socket's send side, so of several sends waiting on
+        // a just-bound socket, as a puncher's pings do, the rest would never
+        // go out.
+        loop {
+            self.udp.writable().await?;
+            // Held for one try, never while waiting for room, so a TTL
+            // change waits for no more than the sends under way.
+            let _ttl = self.ttl_shared();
+            match self.udp.try_send_to(buf, target) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                sent => return sent,
+            }
+        }
+    }
+
+    pub(crate) fn try_recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        self.udp.try_recv_from(buf)
+    }
+
+    pub(crate) async fn readable(&self) -> std::io::Result<()> {
+        self.udp.readable().await
+    }
+
+    pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.udp.local_addr()
+    }
+
+    fn ttl(&self) -> std::io::Result<u32> {
+        let _ttl = self.ttl_shared();
+        self.udp.ttl()
+    }
+
+    fn set_ttl(&self, ttl: u32) -> std::io::Result<()> {
+        let _ttl = self.ttl_exclusive();
+        self.udp.set_ttl(ttl)
+    }
+
+    fn send_to_with_ttl(&self, data: &[u8], addr: SocketAddr, ttl: u32) -> std::io::Result<()> {
+        // The send goes through `socket2` rather than tokio's `try_send_to`,
+        // which reports `WouldBlock` without trying until the reactor has
+        // seen the socket writable: the first send from a just-bound socket,
+        // as each birthday socket's probe is, would often fail.
+        let raw = socket2::SockRef::from(&self.udp);
+        let addr = socket2::SockAddr::from(addr);
+        let _ttl = self.ttl_exclusive();
+        let before = self.udp.ttl()?;
+        if before == ttl {
+            raw.send_to(data, &addr)?;
+            return Ok(());
+        }
+        self.udp.set_ttl(ttl)?;
+        let sent = raw.send_to(data, &addr);
+        // Put back whether or not the datagram went out.
+        let restored = self.udp.set_ttl(before);
+        sent?;
+        restored
+    }
+}
+
 struct UdxSocketInner {
-    udp: OnceLock<Arc<tokio::net::UdpSocket>>,
+    udp: OnceLock<Arc<SharedUdp>>,
     recv_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     streams: StreamMap,
     fallback_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Datagram>>>>,
-    /// Held while the socket's TTL is read or changed, so that a TTL set
-    /// while [`UdxSocket::send_to_with_ttl`] has its own in place is not
-    /// undone when that send puts the old one back.
-    ttl_lock: Mutex<()>,
 }
 
 impl UdxSocketInner {
@@ -200,11 +288,10 @@ impl UdxSocketInner {
             recv_task: Mutex::new(None),
             streams: Arc::new(Mutex::new(HashMap::new())),
             fallback_tx: Arc::new(Mutex::new(None)),
-            ttl_lock: Mutex::new(()),
         }
     }
 
-    fn udp_arc(&self) -> Result<Arc<tokio::net::UdpSocket>> {
+    fn udp_arc(&self) -> Result<Arc<SharedUdp>> {
         Ok(Arc::clone(
             self.udp
                 .get()
@@ -376,7 +463,7 @@ impl UdxSocket {
         }
         self.inner
             .udp
-            .set(Arc::new(socket))
+            .set(Arc::new(SharedUdp::new(socket)))
             .map_err(|_| UdxError::Io(std::io::Error::other("socket already bound")))?;
         Ok(())
     }
@@ -403,16 +490,12 @@ impl UdxSocket {
     /// stream packets included. To give a single datagram its own TTL, use
     /// [`send_to_with_ttl`](Self::send_to_with_ttl).
     pub fn set_ttl(&self, ttl: u32) -> Result<()> {
-        let udp = self.inner.udp_arc()?;
-        let _ttl = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(udp.set_ttl(ttl)?)
+        Ok(self.inner.udp_arc()?.set_ttl(ttl)?)
     }
 
     /// Return the currently configured IP time-to-live for this socket.
     pub fn ttl(&self) -> Result<u32> {
-        let udp = self.inner.udp_arc()?;
-        let _ttl = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(udp.ttl()?)
+        Ok(self.inner.udp_arc()?.ttl()?)
     }
 
     /// Send one unreliable datagram to `addr` with the IPv4 time-to-live
@@ -429,34 +512,15 @@ impl UdxSocket {
     /// Unlike [`send_to`](Self::send_to), the datagram is handed to the
     /// system before this returns. If the socket's send buffer is full it
     /// is not sent, and the error is of kind
-    /// [`std::io::ErrorKind::WouldBlock`]. A stream packet that another task
-    /// sends on this socket while the TTL is changed also goes out with
-    /// `ttl`.
+    /// [`std::io::ErrorKind::WouldBlock`]. What else the socket sends, its
+    /// streams' packets included, waits while the TTL is changed, so no
+    /// other datagram goes out with `ttl`.
     pub fn send_to_with_ttl(&self, data: &[u8], addr: SocketAddr, ttl: u32) -> Result<()> {
-        let udp = self.inner.udp_arc()?;
-        // The send goes through `socket2` rather than tokio's `try_send_to`,
-        // which reports `WouldBlock` without trying until the reactor has
-        // seen the socket writable: the first send from a just-bound socket,
-        // as each birthday socket's probe is, would often fail.
-        let raw = socket2::SockRef::from(&*udp);
-        let addr = socket2::SockAddr::from(addr);
-        let _ttl = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let before = udp.ttl()?;
-        if before == ttl {
-            raw.send_to(data, &addr)?;
-            return Ok(());
-        }
-        udp.set_ttl(ttl)?;
-        let sent = raw.send_to(data, &addr);
-        // Put back whether or not the datagram went out.
-        let restored = udp.set_ttl(before);
-        sent?;
-        restored?;
-        Ok(())
+        Ok(self.inner.udp_arc()?.send_to_with_ttl(data, addr, ttl)?)
     }
 
     /// Get a shared reference to the underlying UDP socket.
-    pub(crate) fn udp_arc(&self) -> Result<Arc<tokio::net::UdpSocket>> {
+    pub(crate) fn udp_arc(&self) -> Result<Arc<SharedUdp>> {
         self.inner.udp_arc()
     }
 
@@ -684,6 +748,6 @@ mod tests {
         socket.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 
         let udp = socket.udp_arc().unwrap();
-        assert_eq!(ip_mtu_discover(&*udp).unwrap(), Ipv4PathMtuDiscovery::PROBE);
+        assert_eq!(ip_mtu_discover(&udp.udp).unwrap(), Ipv4PathMtuDiscovery::PROBE);
     }
 }

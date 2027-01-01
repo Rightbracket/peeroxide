@@ -2312,6 +2312,14 @@ impl HyperDhtHandle {
             return Err(HyperDhtError::HolepunchFailed);
         };
 
+        // No punch begins past the deadline, the peer's included: the final
+        // round is what starts it.
+        if tokio::time::Instant::now() >= deadline {
+            tracing::debug!("holepunch deadline passed before the final punch round");
+            puncher.destroy();
+            return Err(HyperDhtError::HolepunchFailed);
+        }
+
         // A randomized punch shares the node's one slot with its servers; a
         // dial that cannot have it gives up rather than open birthday
         // sockets or spray probes beside another punch.
@@ -2384,7 +2392,9 @@ impl HyperDhtHandle {
         // Run the local punch loop against Connected / Aborted events and the
         // global deadline. The punch future mutably borrows `puncher` only
         // for the wait, so the landed socket can be read after it.
-        let outcome = await_punch(puncher.punch(&pool, runtime), &mut event_rx, deadline).await;
+        let end = puncher.end_slot();
+        let outcome =
+            await_punch(puncher.punch(&pool, runtime), &mut event_rx, &end, deadline).await;
         match outcome {
             PunchOutcome::Connected(addr) => {
                 tracing::info!(
@@ -2751,13 +2761,21 @@ enum PunchOutcome {
 /// `deadline` only ends the wait while no punch is running. A punch that has
 /// begun runs its probe loop to the end, as Node `hyperdht`'s does: a
 /// randomized punch probes for about 35 s, longer than the whole holepunch
-/// is given, and a probe may land on its last rounds. `punch` resolves at
+/// is given, and a probe may land on its last rounds. But none begins once
+/// `deadline` has passed: `punch` is then never polled. `punch` resolves at
 /// once when no punch begins, and otherwise when its loop ends.
+///
+/// `end` is the puncher's own ([`Holepuncher::end_slot`]), where its
+/// receive tasks record a probe before they send `Connected`.
 async fn await_punch(
     punch: impl std::future::Future<Output = bool>,
     events: &mut mpsc::UnboundedReceiver<HolepunchEvent>,
+    end: &crate::holepuncher::PunchEndSlot,
     deadline: tokio::time::Instant,
 ) -> PunchOutcome {
+    if tokio::time::Instant::now() >= deadline {
+        return give_up_punch(end);
+    }
     tokio::pin!(punch);
     let mut punch_done = false;
     let deadline_sleep = tokio::time::sleep_until(deadline);
@@ -2778,9 +2796,20 @@ async fn await_punch(
                 tracing::debug!("local punch loop completed, awaiting Connected event");
             }
             _ = deadline_sleep.as_mut(), if punch_done => {
-                return PunchOutcome::TimedOut;
+                return give_up_punch(end);
             }
         }
+    }
+}
+
+/// End a dial's wait at its deadline. A probe in by then counts, even one
+/// whose receive task has recorded it in `end` and not yet sent
+/// `Connected`; once this records giving up, a probe that comes later is
+/// ignored.
+fn give_up_punch(end: &crate::holepuncher::PunchEndSlot) -> PunchOutcome {
+    match end.get_or_init(|| crate::holepuncher::PunchEnd::GaveUp) {
+        crate::holepuncher::PunchEnd::Landed { addr, .. } => PunchOutcome::Connected(*addr),
+        crate::holepuncher::PunchEnd::GaveUp => PunchOutcome::TimedOut,
     }
 }
 
@@ -4501,28 +4530,78 @@ mod tests {
             tokio::time::sleep(probe_loop).await;
             true
         };
+        let end = crate::holepuncher::PunchEndSlot::default();
 
-        let outcome = await_punch(punch, &mut events, start + HOLEPUNCH_TOTAL_DEADLINE).await;
+        let outcome =
+            await_punch(punch, &mut events, &end, start + HOLEPUNCH_TOTAL_DEADLINE).await;
 
         assert_eq!(outcome, PunchOutcome::Connected(peer));
         assert_eq!(start.elapsed(), landed_at);
     }
 
-    /// With no punch running, the deadline still ends the wait.
+    /// With no punch running, the deadline still ends the wait, and a probe
+    /// that comes after it is ignored.
     #[tokio::test(start_paused = true)]
     async fn a_punch_that_never_began_ends_at_the_holepunch_deadline() {
         let start = tokio::time::Instant::now();
         let (_events_tx, mut events) = mpsc::unbounded_channel();
+        let end = crate::holepuncher::PunchEndSlot::default();
 
         let outcome = tokio::time::timeout(
             HOLEPUNCH_TOTAL_DEADLINE * 2,
-            await_punch(async { false }, &mut events, start + HOLEPUNCH_TOTAL_DEADLINE),
+            await_punch(async { false }, &mut events, &end, start + HOLEPUNCH_TOTAL_DEADLINE),
         )
         .await
         .expect("the deadline ends the wait");
 
         assert_eq!(outcome, PunchOutcome::TimedOut);
         assert_eq!(start.elapsed(), HOLEPUNCH_TOTAL_DEADLINE);
+        assert!(
+            matches!(end.get(), Some(crate::holepuncher::PunchEnd::GaveUp)),
+            "giving up is recorded, so a later probe connects nothing"
+        );
+    }
+
+    /// The final round's reply can come back after the deadline; no punch
+    /// begins then (issue #80).
+    #[tokio::test(start_paused = true)]
+    async fn no_punch_begins_once_the_holepunch_deadline_has_passed() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + HOLEPUNCH_TOTAL_DEADLINE;
+        tokio::time::sleep_until(deadline).await;
+        let (_events_tx, mut events) = mpsc::unbounded_channel();
+        let end = crate::holepuncher::PunchEndSlot::default();
+        let began = std::sync::atomic::AtomicBool::new(false);
+        let punch = async {
+            began.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20) * 1750).await;
+            true
+        };
+
+        let outcome = await_punch(punch, &mut events, &end, deadline).await;
+
+        assert_eq!(outcome, PunchOutcome::TimedOut);
+        assert!(!began.load(std::sync::atomic::Ordering::SeqCst), "a punch began past the deadline");
+        assert_eq!(start.elapsed(), HOLEPUNCH_TOTAL_DEADLINE);
+    }
+
+    /// A probe that a receive task recorded by the deadline connects, though
+    /// the deadline came before its `Connected` was sent (issue #80).
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_recorded_by_the_deadline_still_connects() {
+        let start = tokio::time::Instant::now();
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let socket = pool.acquire(&runtime).await.expect("acquire").socket.clone();
+        let peer: SocketAddr = "203.0.113.7:49737".parse().unwrap();
+        let end = crate::holepuncher::PunchEndSlot::default();
+        let _ = end.set(crate::holepuncher::PunchEnd::Landed { socket, addr: peer });
+        let (_events_tx, mut events) = mpsc::unbounded_channel();
+
+        let outcome =
+            await_punch(async { true }, &mut events, &end, start + HOLEPUNCH_TOTAL_DEADLINE).await;
+
+        assert_eq!(outcome, PunchOutcome::Connected(peer));
     }
 
     // ── Scenario-matrix topology tests ───────────────────────────────────

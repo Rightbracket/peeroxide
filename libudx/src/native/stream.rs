@@ -481,7 +481,7 @@ pub(crate) struct StreamInner {
     pub(crate) mtu_max: usize,
 
     // ── IO ──
-    pub(crate) udp: Option<Arc<tokio::net::UdpSocket>>,
+    pub(crate) udp: Option<Arc<super::socket::SharedUdp>>,
     close_tx: Option<oneshot::Sender<()>>,
     /// Set once the stream is over, for its `UdxStreamHandle`s.
     over_tx: watch::Sender<bool>,
@@ -666,7 +666,7 @@ impl StreamInner {
 
     /// The DESTROY packet that tells the remote the stream is over, and
     /// where it goes, if the stream is connected.
-    fn destroy_packet(&self) -> Option<(Arc<tokio::net::UdpSocket>, SocketAddr, Header)> {
+    fn destroy_packet(&self) -> Option<(Arc<super::socket::SharedUdp>, SocketAddr, Header)> {
         if !self.connected {
             return None;
         }
@@ -3424,7 +3424,7 @@ fn sender_part(header: &Header, data: &[u8]) -> Vec<u8> {
 ///
 /// A socket that has no room for it leaves the acknowledgement to the
 /// stream's own task, which waits for room.
-pub(crate) fn send_ack(inner: &Mutex<StreamInner>, udp: &tokio::net::UdpSocket) {
+pub(crate) fn send_ack(inner: &Mutex<StreamInner>, udp: &super::socket::SharedUdp) {
     let ack = inner.lock().unwrap_or_else(|e| e.into_inner()).take_ack_at(Instant::now());
     let Some((packet, addr)) = ack else {
         return;
@@ -4375,7 +4375,7 @@ mod engine_tests {
     async fn writable() -> StreamInner {
         let mut inner = connected();
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        inner.udp = Some(Arc::new(socket));
+        inner.udp = Some(Arc::new(super::super::socket::SharedUdp::new(socket)));
         inner
     }
 
@@ -5489,8 +5489,9 @@ mod engine_tests {
     #[tokio::test]
     async fn the_acknowledgement_goes_out_from_the_task_that_took_the_data_in() {
         let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket.writable().await.unwrap();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.writable().await.unwrap();
+        let socket = super::super::socket::SharedUdp::new(udp);
 
         let (mut inner, _reader) = with_reader();
         inner.set_remote_addr(remote.local_addr().unwrap());

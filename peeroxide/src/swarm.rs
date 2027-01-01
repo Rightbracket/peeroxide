@@ -76,12 +76,14 @@ const SERVER_SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 const SERVER_RELAY_SETUP_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// How long a dial has, all of it, before it counts as failed and is tried
-/// again later. Each step of one has its own limit (a handshake 10 s, the
-/// holepunch 30 s, a relay 15 s from its connection to its pairing, the
-/// stream's setup 20 s), but a dial goes through as many candidates as it
-/// finds, one after another, so this is a policy rather than a bound on a
-/// dial that would succeed: it keeps a dial from holding one of the
-/// `max_parallel` dials, and a `max_peers` slot, for longer.
+/// again later. Each step of one has its own limit (a handshake 10 s; the
+/// holepunch 30 s, though a punch begun by then runs to its end, up to about
+/// 65 s in all; a relay 15 s from its connection to its pairing; the
+/// stream's setup 20 s). One candidate's steps can take longer than this,
+/// and a dial goes through as many candidates as it finds, one after
+/// another, so this is a policy rather than a bound on a dial that would
+/// succeed: it keeps a dial from holding one of the `max_parallel` dials,
+/// and a `max_peers` slot, for longer.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(90);
 
 // ── Retry backoff tiers (matching Node.js lib/retry-timer.js) ────────────────
@@ -665,7 +667,8 @@ struct SwarmActor {
     // creating a UDX connection. The entry persists across PEER_HOLEPUNCH
     // rounds (preserving SecurePayload tokens + the Holepuncher's NAT
     // analysis) and is resolved into a real SwarmConnection only when the
-    // firewall hook on the puncher's primary socket commits the 4-tuple.
+    // firewall hook of the listener on one of the puncher's sockets commits
+    // the 4-tuple.
     connects: HashMap<u64, InFlightHolepunch>,
     pending_handshakes: HashMap<[u8; 32], u64>,
     /// The retry each waiting peer waits for: a `RetryDue` of any other is
@@ -782,9 +785,10 @@ fn encode_server_handshake_reply(
     .ok()
 }
 
-/// State carried between the initial server handshake and the moment the
-/// passive Holepuncher's primary socket sees its first probe. Owned
-/// directly by `SwarmActor` (single-threaded mutation, no `Arc<Mutex>`).
+/// State carried from the server's handshake until the session ends: the
+/// client's stream reaches a listener on one of the puncher's sockets, or
+/// the session is given up. Owned directly by `SwarmActor`
+/// (single-threaded mutation, no `Arc<Mutex>`).
 struct InFlightHolepunch {
     remote_pk: [u8; 32],
     /// Persists across rounds so `token()` derivation is stable per Node
@@ -811,11 +815,12 @@ struct InFlightHolepunch {
     round: u64,
     /// When the handshake's [`HANDSHAKE_INITIAL_TIMEOUT`] runs out.
     deadline: tokio::time::Instant,
-    /// Fires `Abort` at `deadline`. Cancelled when the firewall hook fires,
-    /// when a new handshake from the same remote_pk preempts this entry, or
-    /// when the punch is spawned: from then on the session ends with the
-    /// punch, as Node's server clears its `prepunching` timer once both
-    /// sides punch.
+    /// Sends `Expired` at `deadline`. Taken and cancelled when the punch is
+    /// spawned: from then on the session ends with the punch, as Node's
+    /// server clears its `prepunching` timer once both sides punch, and
+    /// an `Expired` already sent is ignored. Cancelled too when the firewall
+    /// hook fires or a new handshake from the same remote_pk preempts this
+    /// entry.
     abort_task: Option<JoinHandle<()>>,
     /// Pre-computed addresses advertised in PEER_HOLEPUNCH reply
     /// `addresses`. MUST point at OUR puncher socket, not echo back the
@@ -840,8 +845,12 @@ enum PassiveHolepunchEvent {
     /// Firewall hook fired — the puncher socket of listener `listener` has
     /// bound a remote 4-tuple at `addr`. Time to finalize the SecretStream.
     Punched { id: u64, listener: usize, addr: SocketAddr },
-    /// The session ended without the hook firing: no punch had begun by
-    /// the handshake's deadline, or the punch ended.
+    /// The handshake's deadline passed. It ends the session only while no
+    /// punch has begun: cancelling the timer cannot take back an `Expired`
+    /// it has already queued behind the round that begins one.
+    Expired { id: u64 },
+    /// The session's punch task ended, however it did. The session ends
+    /// with it, unless it has landed or been replaced.
     Abort { id: u64 },
 }
 
@@ -2109,9 +2118,9 @@ impl SwarmActor {
 
     /// Stage a passive Holepuncher, create its primary socket's listening
     /// UdxStream and have one made for each birthday socket it opens, and
-    /// arm the 10s abort timer — all the work that must happen *before*
-    /// the handshake reply goes out (the reply has to advertise the
-    /// puncher's bound port and the session id).
+    /// arm the 10 s timer that ends it if no punch begins — all the work
+    /// that must happen *before* the handshake reply goes out (the reply
+    /// has to advertise the puncher's bound port and the session id).
     async fn try_setup_passive_holepunch(
         &mut self,
         remote_firewall: u64,
@@ -2214,7 +2223,7 @@ impl SwarmActor {
         let abort_tx = self.passive_hp_event_tx.clone();
         let abort_task = tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
-            let _ = abort_tx.send(PassiveHolepunchEvent::Abort { id: holepunch_id });
+            let _ = abort_tx.send(PassiveHolepunchEvent::Expired { id: holepunch_id });
         });
 
         Ok(HolepunchSetup {
@@ -2505,25 +2514,35 @@ impl SwarmActor {
                     }
                 });
             }
-            PassiveHolepunchEvent::Abort { id } => {
-                let Some(mut entry) = self.connects.remove(&id) else {
-                    return;
-                };
-                if let Some(task) = entry.abort_task.take() {
-                    task.abort();
+            PassiveHolepunchEvent::Expired { id } => {
+                // The timer is taken when a punch begins.
+                if self.connects.get(&id).is_some_and(|entry| entry.abort_task.is_some()) {
+                    self.end_passive_holepunch(id);
                 }
-                self.pending_handshakes.remove(&entry.remote_pk);
-                entry.listeners.close();
-                if let Some(mut puncher) = entry.puncher.take() {
-                    puncher.destroy();
-                }
-                tracing::warn!(
-                    id,
-                    pk = %short_hex(&entry.remote_pk),
-                    "passive holepunch ended without a connection"
-                );
             }
+            PassiveHolepunchEvent::Abort { id } => self.end_passive_holepunch(id),
         }
+    }
+
+    /// End staged passive holepunch `id`, if it is still staged, without a
+    /// connection.
+    fn end_passive_holepunch(&mut self, id: u64) {
+        let Some(mut entry) = self.connects.remove(&id) else {
+            return;
+        };
+        if let Some(task) = entry.abort_task.take() {
+            task.abort();
+        }
+        self.pending_handshakes.remove(&entry.remote_pk);
+        entry.listeners.close();
+        if let Some(mut puncher) = entry.puncher.take() {
+            puncher.destroy();
+        }
+        tracing::warn!(
+            id,
+            pk = %short_hex(&entry.remote_pk),
+            "passive holepunch ended without a connection"
+        );
     }
 }
 
@@ -3135,6 +3154,154 @@ mod tests {
         let _client = write.await.expect("join write");
 
         assert!(listeners.take(0).is_none(), "taking one listener closes the rest");
+    }
+
+    /// A swarm actor as [`crate::spawn`] builds it, on a DHT node of its
+    /// own, with the receiver of its passive-holepunch events.
+    async fn lone_actor(
+        runtime: &UdxRuntime,
+    ) -> (SwarmActor, mpsc::UnboundedReceiver<PassiveHolepunchEvent>) {
+        let config = SwarmConfig::default();
+        let mut dht_config = HyperDhtConfig::default();
+        dht_config.dht.bootstrap = vec![];
+        dht_config.dht.port = 0;
+        dht_config.dht.host = "127.0.0.1".to_string();
+        let (_dht_join, dht, _server_rx) = hyperdht::spawn(runtime, dht_config).await.expect("dht");
+        let (conn_tx, _conn_rx) = mpsc::channel(64);
+        let (discovery_event_tx, _discovery_event_rx) = mpsc::unbounded_channel();
+        let (passive_hp_event_tx, passive_hp_event_rx) = mpsc::unbounded_channel();
+        let (slot_release_tx, _slot_release_rx) = mpsc::unbounded_channel();
+        let actor = SwarmActor {
+            key_pair: KeyPair::generate(),
+            dht,
+            config: ActorConfig {
+                max_peers: config.max_peers,
+                max_parallel: config.max_parallel,
+                firewall: config.firewall,
+                relay_through: None,
+                relay_address: None,
+                local_connection: config.local_connection,
+                limits: config.connection_limits(),
+                relay_control_limits: config.relay_control_limits(),
+            },
+            runtime_handle: runtime.handle(),
+            local_port: 0,
+            topics: HashMap::new(),
+            discovery_event_tx,
+            peers: HashMap::new(),
+            connections: ConnectionSet::new(slot_release_tx),
+            queue: Vec::new(),
+            conn_tx,
+            server_registered: false,
+            relay_address: None,
+            active_connects: 0,
+            flush_waiters: Vec::new(),
+            connects: HashMap::new(),
+            pending_handshakes: HashMap::new(),
+            retry_tokens: HashMap::new(),
+            next_retry_token: 0,
+            next_join: 0,
+            next_holepunch_id: 0,
+            passive_hp_event_tx,
+            handshake_replies: HandshakeReplyCache::new(
+                HANDSHAKE_REPLY_TTL,
+                HANDSHAKE_REPLY_CACHE_CAPACITY,
+            ),
+        };
+        (actor, passive_hp_event_rx)
+    }
+
+    /// Stage a passive holepunch for a client's completed Noise handshake,
+    /// as the server's handshake handler does, and return its id and the
+    /// payload its rounds are sealed with.
+    async fn stage_passive_holepunch(actor: &mut SwarmActor) -> (u64, SecurePayload) {
+        let noise_keys = |kp: &KeyPair| NoiseKeypair {
+            public_key: kp.public_key,
+            secret_key: kp.secret_key,
+        };
+        let (server, client) = (KeyPair::generate(), KeyPair::generate());
+        let udx = UdxInfo { version: 1, reusable_socket: false, id: 1, seq: 0 };
+        let payload = NoisePayload {
+            version: 1,
+            error: ERROR_NONE,
+            firewall: FIREWALL_CONSISTENT,
+            holepunch: None,
+            addresses4: vec![],
+            addresses6: vec![],
+            udx: Some(udx.clone()),
+            secret_stream: None,
+            relay_through: None,
+            relay_addresses: None,
+        };
+        let mut initiator = NoiseWrap::new_initiator(noise_keys(&client), server.public_key);
+        let mut responder = NoiseWrap::new_responder(noise_keys(&server));
+        responder.recv(&initiator.send(&payload).expect("hello")).expect("read hello");
+        initiator.recv(&responder.send(&payload).expect("reply")).expect("read reply");
+        let noise = responder.finalize().expect("finalize");
+        let sealed = SecurePayload::new(noise.holepunch_secret);
+
+        let setup = actor
+            .try_setup_passive_holepunch(FIREWALL_CONSISTENT, next_stream_id(), Some(&udx))
+            .await
+            .expect("stage");
+        let id = setup.id;
+        actor.commit_passive_holepunch(setup, client.public_key, noise);
+        (id, sealed)
+    }
+
+    /// The handshake's timer can fire while the actor reads the round that
+    /// begins the punch, and cancelling it then cannot take back the
+    /// `Expired` it has queued: that must not end the session the punch now
+    /// carries past the deadline (issue #80). A session whose punch has not
+    /// begun still ends with it.
+    #[tokio::test]
+    async fn an_expiry_queued_behind_the_punching_round_keeps_the_session() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (mut actor, _events) = lone_actor(&runtime).await;
+        let client = Ipv4Peer { host: "127.0.0.1".to_string(), port: 9 };
+
+        let (punching, sealed) = stage_passive_holepunch(&mut actor).await;
+        let round = HolepunchPayload {
+            error: ERROR_NONE,
+            firewall: FIREWALL_CONSISTENT,
+            round: 1,
+            connected: false,
+            punching: true,
+            addresses: Some(vec![client.clone()]),
+            remote_address: None,
+            token: None,
+            remote_token: None,
+        };
+        let msg = HolepunchMessage {
+            mode: MODE_FROM_RELAY,
+            id: punching,
+            payload: sealed.encrypt(&round).expect("seal round"),
+            peer_address: None,
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        actor.handle_peer_holepunch(msg, client, reply_tx).await;
+        assert!(reply_rx.await.expect("reply").is_some(), "the round is answered");
+        assert!(
+            actor.connects.get(&punching).is_some_and(|entry| entry.puncher.is_none()),
+            "the round began the punch"
+        );
+
+        actor
+            .handle_passive_holepunch_event(PassiveHolepunchEvent::Expired { id: punching })
+            .await;
+        assert!(
+            actor.connects.contains_key(&punching),
+            "an expiry queued behind the punching round ended the session"
+        );
+
+        let (staged, _) = stage_passive_holepunch(&mut actor).await;
+        actor
+            .handle_passive_holepunch_event(PassiveHolepunchEvent::Expired { id: staged })
+            .await;
+        assert!(
+            !actor.connects.contains_key(&staged),
+            "the deadline ends a session whose punch has not begun"
+        );
     }
 
     #[test]

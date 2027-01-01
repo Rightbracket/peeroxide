@@ -49,6 +49,22 @@ pub struct RemoteAddress {
     pub verified: bool,
 }
 
+/// How an initiator's punch ended, decided once for all of its sockets and
+/// whoever waits on it: by the first probe from the peer, or by giving up
+/// before one came.
+#[derive(Clone)]
+pub(crate) enum PunchEnd {
+    /// The peer's probe from `addr` reached `socket`. The connection must
+    /// run on this socket: the peer's NAT only lets in what comes from the
+    /// mapping its probe reached.
+    Landed { socket: UdxSocket, addr: SocketAddr },
+    /// Given up first; a probe that comes later is ignored.
+    GaveUp,
+}
+
+/// Where a puncher's [`PunchEnd`] is decided.
+pub(crate) type PunchEndSlot = Arc<OnceLock<PunchEnd>>;
+
 /// Set by [`Holepuncher::on_birthday_socket`].
 type BirthdaySocketHook =
     Box<dyn FnMut(UdxSocket) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -82,13 +98,11 @@ pub struct Holepuncher {
     sockets: Vec<SocketRef>,
     event_tx: mpsc::UnboundedSender<HolepunchEvent>,
 
-    /// The socket the first probe reached, set once by the initiator's
-    /// recv-adapter tasks before it fires `Connected`; later probes are
-    /// no-ops. The connection must run on this socket: the peer's NAT
-    /// only lets in what comes from the mapping its probe reached. Also
-    /// consulted by `destroy()` so an Aborted event isn't emitted on top
-    /// of a Connected one.
-    landed: Arc<OnceLock<UdxSocket>>,
+    /// How the punch ended: set by the initiator's recv-adapter task whose
+    /// socket the first probe reached, before it fires `Connected`, or by
+    /// `destroy()`, before it fires `Aborted`, or by a caller that stops
+    /// waiting, whichever comes first, so only one of them is acted on.
+    end: PunchEndSlot,
 
     birthday_hook: Option<BirthdaySocketHook>,
 
@@ -118,12 +132,12 @@ impl Holepuncher {
     ) -> Result<Self, crate::socket_pool::SocketPoolError> {
         let mut socket = pool.acquire(runtime).await?;
 
-        let landed = Arc::new(OnceLock::new());
+        let end = PunchEndSlot::default();
         let recv_task = spawn_recv_adapter_for_socket(
             &mut socket,
             is_initiator,
             event_tx.clone(),
-            Arc::clone(&landed),
+            Arc::clone(&end),
         );
 
         Ok(Self {
@@ -137,7 +151,7 @@ impl Holepuncher {
             remote_holepunching: false,
             sockets: vec![socket],
             event_tx,
-            landed,
+            end,
             birthday_hook: None,
             recv_tasks: RecvTasks(recv_task.into_iter().collect()),
             random_gate: None,
@@ -211,7 +225,15 @@ impl Holepuncher {
     /// landed: the primary socket, or one of the birthday sockets that a
     /// punch from behind a random-class NAT opens.
     pub(crate) fn landed_socket(&self) -> Option<&UdxSocket> {
-        self.landed.get()
+        match self.end.get()? {
+            PunchEnd::Landed { socket, .. } => Some(socket),
+            PunchEnd::GaveUp => None,
+        }
+    }
+
+    /// Where the punch's end is decided, for a caller that waits on it.
+    pub(crate) fn end_slot(&self) -> PunchEndSlot {
+        Arc::clone(&self.end)
     }
 
     /// Run `hook` on each birthday socket that a punch from behind a
@@ -524,7 +546,7 @@ impl Holepuncher {
                         &mut socket,
                         self.is_initiator,
                         self.event_tx.clone(),
-                        Arc::clone(&self.landed),
+                        Arc::clone(&self.end),
                     ) {
                         self.recv_tasks.push(handle);
                     }
@@ -617,7 +639,7 @@ impl Holepuncher {
 
         self.recv_tasks.abort_all();
 
-        if !self.connected && self.landed.get().is_none() {
+        if !self.connected && self.end.set(PunchEnd::GaveUp).is_ok() {
             let _ = self.event_tx.send(HolepunchEvent::Aborted);
         }
     }
@@ -648,7 +670,7 @@ impl Drop for RecvTasks {
 }
 
 /// Take ownership of `socket_ref`'s holepunch-probe receiver and spawn a
-/// [`run_recv_adapter`] task for it, sharing the same `landed` slot and
+/// [`run_recv_adapter`] task for it, sharing the same `end` slot and
 /// `event_tx` as every other socket belonging to the same [`Holepuncher`].
 /// Every socket that can receive a `PEER_HOLEPUNCH` probe — the primary
 /// socket acquired in `Holepuncher::new`, and each birthday-attack socket
@@ -662,7 +684,7 @@ fn spawn_recv_adapter_for_socket(
     socket_ref: &mut SocketRef,
     is_initiator: bool,
     event_tx: mpsc::UnboundedSender<HolepunchEvent>,
-    landed: Arc<OnceLock<UdxSocket>>,
+    end: PunchEndSlot,
 ) -> Option<JoinHandle<()>> {
     let hp_rx = socket_ref.take_holepunch_rx()?;
     let socket_clone = socket_ref.socket.clone();
@@ -671,7 +693,7 @@ fn spawn_recv_adapter_for_socket(
         socket_clone,
         is_initiator,
         event_tx,
-        landed,
+        end,
     )))
 }
 
@@ -680,13 +702,14 @@ async fn run_recv_adapter(
     socket: UdxSocket,
     is_initiator: bool,
     event_tx: mpsc::UnboundedSender<HolepunchEvent>,
-    landed: Arc<OnceLock<UdxSocket>>,
+    end: PunchEndSlot,
 ) {
     while let Some(probe) = hp_rx.recv().await {
         if is_initiator {
             // Set before `Connected` goes out, so whoever receives it finds
             // the socket.
-            if landed.set(socket.clone()).is_ok() {
+            let landed = PunchEnd::Landed { socket: socket.clone(), addr: probe.addr };
+            if end.set(landed).is_ok() {
                 tracing::info!(
                     target: "peeroxide::_events::holepunch::probe_received",
                     addr = %probe.addr,
@@ -902,7 +925,7 @@ mod recv_adapter_tests {
             &mut extra,
             puncher.is_initiator,
             puncher.event_tx.clone(),
-            Arc::clone(&puncher.landed),
+            Arc::clone(&puncher.end),
         ) {
             puncher.recv_tasks.push(handle);
         }
@@ -934,6 +957,31 @@ mod recv_adapter_tests {
             }
             _ => panic!("expected Connected, got something else"),
         }
+    }
+
+    /// A probe a receive task has recorded wins over the puncher giving up
+    /// before that task sends `Connected`: no `Aborted` goes out ahead of it
+    /// (issue #80).
+    #[tokio::test]
+    async fn giving_up_after_a_probe_landed_sends_no_abort() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut puncher =
+            Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+                .await
+                .expect("puncher");
+        let socket = puncher.primary_socket().expect("primary socket").socket.clone();
+        let peer: SocketAddr = "203.0.113.7:49737".parse().unwrap();
+        let _ = puncher.end.set(PunchEnd::Landed { socket, addr: peer });
+
+        puncher.destroy();
+
+        assert!(
+            matches!(event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the puncher sent an event after the probe landed"
+        );
+        assert!(puncher.landed_socket().is_some(), "the landed socket is kept");
     }
 
     /// A puncher behind a random-class NAT whose peer is behind a

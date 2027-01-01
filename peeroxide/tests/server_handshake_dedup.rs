@@ -28,7 +28,8 @@
 //! - `a_begun_punch_keeps_its_session_past_the_handshake_timeout` and
 //!   `a_punch_that_never_begins_ends_at_the_handshake_timeout`: a staged
 //!   session ends with its punch once the punch has begun, and at the
-//!   handshake's 10 s deadline otherwise.
+//!   handshake's 10 s deadline otherwise, its puncher answering the
+//!   client's probe datagrams until then.
 
 use std::time::Duration;
 
@@ -45,7 +46,7 @@ use peeroxide_dht::hyperdht_messages::{
 use peeroxide_dht::messages::Ipv4Peer;
 use peeroxide_dht::noise::Keypair as NoiseKeypair;
 use peeroxide_dht::noise_wrap::NoiseWrap;
-use peeroxide_dht::rpc::{DhtConfig, UserRequestParams};
+use peeroxide_dht::rpc::{DhtConfig, DhtError, UserRequestParams};
 use peeroxide_dht::secure_payload::SecurePayload;
 use peeroxide_dht::socket_pool::SocketPool;
 use peeroxide_dht::Router;
@@ -320,13 +321,30 @@ impl RelayedTestnet {
             remote_token: None,
         };
         let value = Router::encode_client_holepunch(id, secure.encrypt(&probe)?, None)?;
-        let reply = match self.request(PEER_HOLEPUNCH, value, 0).await {
-            Ok(Some(v)) => v,
-            Ok(None) | Err(_) => return Ok(None),
+        let Some(reply) = self.holepunch_request(value).await? else {
+            return Ok(None);
         };
         let reply = decode_holepunch_msg_from_bytes(&reply)?;
         assert_eq!(reply.id, id);
         Ok(Some(secure.decrypt(&reply.payload)?))
+    }
+
+    /// Send a PEER_HOLEPUNCH through the first relay and return the
+    /// server's reply, or `None` when it answers nothing, as it does for a
+    /// session it does not hold: the request then times out, or comes back
+    /// without a value. Any other failure is an error.
+    async fn holepunch_request(
+        &self,
+        value: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+        match self.request(PEER_HOLEPUNCH, value, 0).await {
+            Ok(reply) => Ok(reply),
+            Err(e) if matches!(
+                e.downcast_ref::<DhtError>(),
+                Some(DhtError::RequestFailed(why)) if why == "timeout"
+            ) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Send a PEER_HOLEPUNCH `punching=true` round from a client behind a
@@ -361,9 +379,8 @@ impl RelayedTestnet {
             remote_token: None,
         };
         let value = Router::encode_client_holepunch(id, secure.encrypt(&round)?, None)?;
-        let reply = match self.request(PEER_HOLEPUNCH, value, 0).await {
-            Ok(Some(v)) => v,
-            Ok(None) | Err(_) => return Ok(None),
+        let Some(reply) = self.holepunch_request(value).await? else {
+            return Ok(None);
         };
         let reply = decode_holepunch_msg_from_bytes(&reply)?;
         Ok(Some(secure.decrypt(&reply.payload)?))
@@ -397,6 +414,24 @@ impl RelayedTestnet {
 /// A local address that nothing answers, for a client to punch from.
 fn discard_port() -> Ipv4Peer {
     Ipv4Peer { host: "127.0.0.1".to_string(), port: 9 }
+}
+
+/// Send a client's holepunch probe, one zero byte, to the server's puncher
+/// at the port a holepunch reply advertised, and return whether the puncher
+/// sent it back, as a passive puncher answers each probe of the client's.
+async fn puncher_answers(advertised: &[Ipv4Peer]) -> Result<bool, Box<dyn std::error::Error>> {
+    let port = advertised.first().ok_or("the reply advertises no punch address")?.port;
+    let puncher: std::net::SocketAddr = format!("127.0.0.1:{port}").parse()?;
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    client.send_to(&[0], puncher).await?;
+    let mut buf = [0u8; 64];
+    match tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf)).await {
+        Ok(received) => {
+            let (len, from) = received?;
+            Ok(from == puncher && buf[..len] == [0])
+        }
+        Err(_) => Ok(false),
+    }
 }
 
 async fn with_timeout(name: &str, fut: impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>) {
@@ -620,12 +655,31 @@ async fn run_begun_punch() -> Result<(), Box<dyn std::error::Error>> {
     let (id, secure) = net.stage_holepunch().await?;
     let staged = tokio::time::Instant::now();
 
+    // The client's punch socket, which notes when each of the server's
+    // probes reaches it. Its host is the one the relay saw, so the server
+    // probes it on each of its 10 rounds, the last one more than 10 s after
+    // it took the handshake.
+    let client_punch = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let client_port = client_punch.local_addr()?.port();
+    let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+    let noting = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        while let Ok((len, _)) = client_punch.recv_from(&mut buf).await {
+            // A holepunch probe is at most one byte.
+            if len <= 1 && probe_tx.send(tokio::time::Instant::now()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let client_addresses = vec![Ipv4Peer { host: "127.0.0.1".to_string(), port: client_port }];
     let round = net
-        .punch_round(id, &secure, FIREWALL_CONSISTENT, vec![discard_port()])
+        .punch_round(id, &secure, FIREWALL_CONSISTENT, client_addresses)
         .await?
         .ok_or("no reply to the punching round")?;
     assert_eq!(round.error, ERROR_NONE);
     assert!(round.punching, "the server punches back");
+    let advertised = round.addresses.unwrap_or_default();
 
     tokio::time::sleep_until(staged + HANDSHAKE_INITIAL_TIMEOUT + Duration::from_secs(2)).await;
     assert!(
@@ -640,12 +694,29 @@ async fn run_begun_punch() -> Result<(), Box<dyn std::error::Error>> {
         net.probe_holepunch(id, &secure).await?.is_none(),
         "the session outlived its punch"
     );
+    assert!(
+        !puncher_answers(&advertised).await?,
+        "the server's puncher went on answering probes after its punch ended"
+    );
+
+    noting.abort();
+    let mut last_probe = None;
+    while let Ok(at) = probe_rx.try_recv() {
+        last_probe = Some(at);
+    }
+    let last_probe = last_probe.ok_or("no probe of the server's punch reached the client")?;
+    assert!(
+        last_probe > staged + HANDSHAKE_INITIAL_TIMEOUT,
+        "the server's punch stopped probing by the handshake's deadline"
+    );
 
     net.destroy().await
 }
 
 /// A punching round that gives the server nothing to punch to begins no
-/// punch, so the session still ends at the handshake's deadline.
+/// punch, so the session still ends at the handshake's deadline, and until
+/// then its puncher answers the client's probes, as on a server whose punch
+/// has not begun.
 #[tokio::test]
 async fn a_punch_that_never_begins_ends_at_the_handshake_timeout() {
     with_timeout("unbegun punch session test", run_unbegun_punch()).await;
@@ -661,17 +732,26 @@ async fn run_unbegun_punch() -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .ok_or("no reply to the punching round")?;
     assert_eq!(round.error, ERROR_NONE);
+    let advertised = round.addresses.unwrap_or_default();
 
     tokio::time::sleep_until(staged + HANDSHAKE_INITIAL_TIMEOUT - Duration::from_secs(2)).await;
     assert!(
         net.probe_holepunch(id, &secure).await?.is_some(),
         "the session ended before the handshake's deadline"
     );
+    assert!(
+        puncher_answers(&advertised).await?,
+        "the puncher stopped answering probes before the handshake's deadline"
+    );
 
     tokio::time::sleep_until(staged + HANDSHAKE_INITIAL_TIMEOUT + Duration::from_secs(2)).await;
     assert!(
         net.probe_holepunch(id, &secure).await?.is_none(),
         "a session whose punch never began outlived the handshake's deadline"
+    );
+    assert!(
+        !puncher_answers(&advertised).await?,
+        "the puncher went on answering probes past the handshake's deadline"
     );
 
     net.destroy().await
