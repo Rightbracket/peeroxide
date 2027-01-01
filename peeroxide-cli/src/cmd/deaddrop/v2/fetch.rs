@@ -19,17 +19,19 @@ use crate::cmd::deaddrop::progress::state::ProgressState;
 
 use super::super::GetArgs;
 use super::keys::{ack_topic, need_topic};
-use super::need::{coalesce_missing_ranges, encode_need_list};
+use super::need::{coalesce_missing_ranges, encode_need_list, merge_need_entries, NeedEntry};
 use super::stream::StreamSink;
 use super::tree::{compute_layout, data_chunk_count};
 use super::wire::{
-    decode_data_chunk, decode_non_root_index, decode_root_index, NON_ROOT_INDEX_SLOT_CAP,
+    decode_data_chunk, decode_non_root_index, decode_root_index, NEED_LIST_ENTRY_CAP,
+    NON_ROOT_INDEX_SLOT_CAP,
 };
 use super::PARALLEL_FETCH_CAP;
 
 /// Per-task fetch result variants.
 enum TaskOutcome {
     Index {
+        pk: [u8; 32],
         remaining_depth: u32,
         base: u64,
         end: u64,
@@ -40,6 +42,20 @@ enum TaskOutcome {
         result: Result<Vec<u8>, String>,
     },
 }
+
+/// A non-root index chunk whose fetch timed out. It covers data positions
+/// `[base, end)`, which is what the need-list asks the sender for.
+struct FailedIndex {
+    pk: [u8; 32],
+    remaining_depth: u32,
+    base: u64,
+    end: u64,
+}
+
+/// Need-list rounds allowed in a row with no chunk decoded in between. Each
+/// round gives the retried fetches a fresh `chunk_timeout`, so this bounds
+/// how long a get waits on a sender that never answers.
+const MAX_NEED_ROUNDS_WITHOUT_PROGRESS: u32 = 3;
 
 /// Per-data-position state. Drives need-list publishing: only `Failed`
 /// positions are advertised, so the sender is not asked to re-publish
@@ -52,8 +68,8 @@ enum ChunkState {
     /// A fetch task is running (or queued behind the parallel-fetch
     /// semaphore) for this address.
     InFlight { address: [u8; 32] },
-    /// The fetch task returned an error. Eligible for re-spawn on the
-    /// next need-list publish cycle.
+    /// The fetch task returned an error. Re-spawned by the next need-list
+    /// cycle, which runs at once when no other fetch is still in flight.
     Failed { address: [u8; 32] },
     /// The chunk has been successfully decoded and written.
     Done,
@@ -431,36 +447,52 @@ pub async fn get_from_root(
     let mut need_seq: u64 = 0;
     let mut last_need_publish = tokio::time::Instant::now();
     let need_publish_interval = Duration::from_secs(20);
-    // Skip republishing identical need-list content; keep a single
-    // keepalive republish so the DHT record (which expires in ~20m) stays
-    // alive even when the missing-set hasn't changed. 10m = half the TTL.
-    let mut last_published_encoded: Option<Vec<u8>> = None;
-    let mut last_actual_publish_at: Option<tokio::time::Instant> = None;
-    let need_keepalive_interval = Duration::from_secs(600);
 
     // Sliding no-progress window: updated on every successful index/data
     // decode. The drain loop aborts only if this stops moving forward for
     // `chunk_timeout` seconds.
     let mut last_progress_at = tokio::time::Instant::now();
 
+    // Index chunks whose fetch failed; retried by the need-list cycle.
+    let mut failed_indexes: Vec<FailedIndex> = Vec::new();
+    // Need-list rounds since a chunk last decoded. While a round's retries
+    // are running, their own `chunk_timeout` deadlines bound the wait and
+    // this count bounds the rounds, so the sliding window is not applied.
+    let mut rounds_without_progress: u32 = 0;
+
     // 6. Drain results.
     let mut had_error = false;
-    while !tasks.is_empty() {
-        let outcome = match tokio::time::timeout(Duration::from_secs(1), tasks.join_next()).await {
-            Ok(Some(joined)) => match joined {
-                Ok(o) => Some(o),
-                Err(e) => {
-                    eprintln!("  warning: fetch task panicked: {e}");
-                    None
-                }
-            },
-            Ok(None) => break,
-            Err(_) => None,
+    loop {
+        // A failed chunk keeps the loop alive even with no task running: the
+        // need-list cycle below re-spawns it.
+        let retry_pending = rounds_without_progress < MAX_NEED_ROUNDS_WITHOUT_PROGRESS
+            && (!failed_indexes.is_empty()
+                || chunk_states
+                    .iter()
+                    .any(|s| matches!(s, ChunkState::Failed { .. })));
+        if tasks.is_empty() && !retry_pending {
+            break;
+        }
+        let outcome = if tasks.is_empty() {
+            None
+        } else {
+            match tokio::time::timeout(Duration::from_secs(1), tasks.join_next()).await {
+                Ok(Some(joined)) => match joined {
+                    Ok(o) => Some(o),
+                    Err(e) => {
+                        eprintln!("  warning: fetch task panicked: {e}");
+                        None
+                    }
+                },
+                Ok(None) => None,
+                Err(_) => None,
+            }
         };
 
         if let Some(outcome) = outcome {
             match outcome {
                 TaskOutcome::Index {
+                    pk,
                     remaining_depth,
                     base,
                     end,
@@ -471,6 +503,7 @@ pub async fn get_from_root(
                             Ok(slots) => {
                                 progress.inc_index();
                                 last_progress_at = tokio::time::Instant::now();
+                                rounds_without_progress = 0;
                                 let mut seen = seen_index.lock().await;
                                 // No-op for loop detection; we already
                                 // de-duplicate at schedule time below.
@@ -499,9 +532,15 @@ pub async fn get_from_root(
                         }
                     }
                     Err(e) => {
-                        eprintln!("error: failed to fetch index chunk: {e}");
-                        had_error = true;
-                        break;
+                        eprintln!(
+                            "  warning: failed to fetch index chunk covering positions {base}..{end}: {e}"
+                        );
+                        failed_indexes.push(FailedIndex {
+                            pk,
+                            remaining_depth,
+                            base,
+                            end,
+                        });
                     }
                 },
                 TaskOutcome::Data { position, result } => match result {
@@ -529,6 +568,7 @@ pub async fn get_from_root(
                             }
                             progress.inc_data(trimmed.len() as u64);
                             last_progress_at = tokio::time::Instant::now();
+                            rounds_without_progress = 0;
                             chunk_states[position as usize] = ChunkState::Done;
                         }
                         Err(e) => {
@@ -554,15 +594,19 @@ pub async fn get_from_root(
             }
         }
 
-        // Periodically publish need-list for chunks the receiver has
-        // actually attempted and confirmed missing (Failed state). Chunks
-        // that haven't been scheduled yet, or whose fetch is still in
-        // flight, are deliberately excluded — we don't want to ask the
-        // sender to re-publish what the normal DHT get path may still
-        // deliver. The 20s cadence is a batching window so a burst of
-        // failures gets coalesced into one need-list update.
-        if tokio::time::Instant::now() - last_need_publish >= need_publish_interval {
-            let missing: Vec<u32> = chunk_states
+        // Publish a need-list for chunks the receiver has actually
+        // attempted and confirmed missing (Failed data positions and the
+        // ranges of Failed index chunks). Chunks that haven't been
+        // scheduled yet, or whose fetch is still in flight, are
+        // deliberately excluded — we don't want to ask the sender to
+        // re-publish what the normal DHT get path may still deliver. The
+        // 20s cadence is a batching window so a burst of failures gets
+        // coalesced into one need-list update; when the last task has just
+        // failed nothing else could trigger a cycle, so it runs at once.
+        if tasks.is_empty()
+            || tokio::time::Instant::now() - last_need_publish >= need_publish_interval
+        {
+            let failed_data: Vec<u32> = chunk_states
                 .iter()
                 .enumerate()
                 .filter_map(|(p, s)| match s {
@@ -570,22 +614,39 @@ pub async fn get_from_root(
                     _ => None,
                 })
                 .collect();
-            if !missing.is_empty() {
-                let entries = coalesce_missing_ranges(&missing);
-                let encoded = encode_need_list(&entries);
-                let unchanged = last_published_encoded.as_deref() == Some(encoded.as_slice());
-                let needs_keepalive = last_actual_publish_at
-                    .is_none_or(|t| t.elapsed() >= need_keepalive_interval);
-                if !unchanged || needs_keepalive {
-                    need_seq += 1;
-                    let _ = handle.mutable_put(&need_kp, &encoded, need_seq).await;
-                    last_actual_publish_at = Some(tokio::time::Instant::now());
-                    last_published_encoded = Some(encoded);
+            if !failed_data.is_empty() || !failed_indexes.is_empty() {
+                let mut entries = coalesce_missing_ranges(&failed_data);
+                entries.extend(
+                    failed_indexes
+                        .iter()
+                        .map(|f| NeedEntry::new(f.base as u32, f.end as u32)),
+                );
+                let mut entries = merge_need_entries(entries);
+                entries.truncate(NEED_LIST_ENTRY_CAP);
+                // A new seq on every round, even for an unchanged set: the
+                // encoding stays as 0.3.6 has it, and the sender serves a
+                // need-list it has already answered when its seq is newer.
+                need_seq += 1;
+                let _ = handle
+                    .mutable_put(&need_kp, &encode_need_list(&entries), need_seq)
+                    .await;
+                rounds_without_progress += 1;
+                // Re-spawn the failed fetches: with the need-list now
+                // published, the sender will republish the missing chunks,
+                // and the new task gets a fresh chunk_timeout window to
+                // pick them up.
+                for f in failed_indexes.drain(..) {
+                    spawn_index_fetch(
+                        &handle,
+                        &mut tasks,
+                        sem.clone(),
+                        f.pk,
+                        f.remaining_depth,
+                        f.base,
+                        f.end,
+                        chunk_timeout,
+                    );
                 }
-                // Re-spawn fetch tasks for Failed positions: with the
-                // need-list now published, the sender will republish the
-                // missing chunks, and the in-flight retry loop in the new
-                // task gets a fresh chunk_timeout window to pick them up.
                 for (pos, state) in chunk_states.iter_mut().enumerate() {
                     if let ChunkState::Failed { address } = *state {
                         let h = handle.clone();
@@ -612,7 +673,9 @@ pub async fn get_from_root(
         // Sliding-window timeout: abort only if no chunk has decoded in
         // the last `chunk_timeout` seconds. Steady-progressing downloads
         // can run as long as they need.
-        if tokio::time::Instant::now() - last_progress_at >= chunk_timeout {
+        if rounds_without_progress == 0
+            && tokio::time::Instant::now() - last_progress_at >= chunk_timeout
+        {
             eprintln!(
                 "error: no progress for {}s; aborting",
                 chunk_timeout.as_secs()
@@ -671,6 +734,32 @@ pub async fn get_from_root(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_index_fetch(
+    handle: &HyperDhtHandle,
+    tasks: &mut JoinSet<TaskOutcome>,
+    sem: Arc<Semaphore>,
+    pk: [u8; 32],
+    remaining_depth: u32,
+    base: u64,
+    end: u64,
+    chunk_timeout: Duration,
+) {
+    let h = handle.clone();
+    tasks.spawn(async move {
+        let _permit = sem.acquire_owned().await.unwrap();
+        let task_deadline = tokio::time::Instant::now() + chunk_timeout;
+        let result = fetch_mutable_with_retry(&h, &pk, task_deadline).await;
+        TaskOutcome::Index {
+            pk,
+            remaining_depth,
+            base,
+            end,
+            result,
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn schedule_children_from_index(
     handle: &HyperDhtHandle,
     tasks: &mut JoinSet<TaskOutcome>,
@@ -726,19 +815,16 @@ async fn schedule_children_from_index(
         // less than the full canonical capacity at this layer). Compute
         // the child's end as min(child_base + subtree_size, end).
         let child_end = (child_base + subtree_size).min(end);
-        let h = handle.clone();
-        let permit_sem = sem.clone();
-        tasks.spawn(async move {
-            let _permit = permit_sem.acquire_owned().await.unwrap();
-            let task_deadline = tokio::time::Instant::now() + chunk_timeout;
-            let result = fetch_mutable_with_retry(&h, &child_pk, task_deadline).await;
-            TaskOutcome::Index {
-                remaining_depth: child_remaining,
-                base: child_base,
-                end: child_end,
-                result,
-            }
-        });
+        spawn_index_fetch(
+            handle,
+            tasks,
+            sem.clone(),
+            child_pk,
+            child_remaining,
+            child_base,
+            child_end,
+            chunk_timeout,
+        );
         child_base = child_end;
         let _ = i; // suppress unused
     }
@@ -848,5 +934,208 @@ mod tests {
         assert!(err.contains("rename"), "{err}");
         assert!(!temp_path.exists());
         assert!(final_path.join("keep").exists());
+    }
+
+    // Issue #76: the tests below run `get_from_root` against an in-process
+    // testnet in which one chunk is missing until the receiver's need-list
+    // asks for it, the way a sender that republishes on request behaves.
+    use libudx::UdxRuntime;
+    use peeroxide_dht::hyperdht::{self, HyperDhtConfig, HyperDhtError, ServerEvent};
+    use peeroxide_dht::rpc::DhtConfig;
+
+    use super::super::build::build_tree_from_bytes;
+    use super::super::need::decode_need_list;
+    use super::super::wire::DATA_PAYLOAD_MAX;
+    use crate::cmd::deaddrop::progress::state::Phase;
+
+    struct Node {
+        rt: UdxRuntime,
+        task: tokio::task::JoinHandle<Result<(), HyperDhtError>>,
+        handle: HyperDhtHandle,
+        _rx: tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+    }
+
+    async fn spawn_node(bootstrap_port: Option<u16>) -> Node {
+        let rt = UdxRuntime::new().unwrap();
+        let mut dht = DhtConfig::default();
+        dht.bootstrap = bootstrap_port
+            .map(|p| vec![format!("127.0.0.1:{p}")])
+            .unwrap_or_default();
+        dht.port = 0;
+        dht.host = "127.0.0.1".to_string();
+        dht.firewalled = false;
+        let mut cfg = HyperDhtConfig::default();
+        cfg.dht = dht;
+        let (task, handle, rx) = hyperdht::spawn(&rt, cfg).await.unwrap();
+        if bootstrap_port.is_some() {
+            handle.bootstrapped().await.unwrap();
+        }
+        Node { rt, task, handle, _rx: rx }
+    }
+
+    /// The one record the testnet holds back until a need-list asks for it.
+    enum Withheld {
+        /// Data chunk at this file position.
+        Data(usize),
+        /// Leaf index chunk at this index; it covers 31 data positions.
+        Leaf(usize),
+    }
+
+    /// Runs one `get_from_root` of `file` (a drop of 70 data chunks or fewer)
+    /// and returns its exit code and the output bytes, if any. The withheld
+    /// record is published only once a need-list of seq >= `serve_from_seq`
+    /// covers it.
+    async fn get_with_withheld(
+        file: &[u8],
+        withheld: Withheld,
+        serve_from_seq: u64,
+        timeout: u64,
+    ) -> (i32, Option<Vec<u8>>) {
+        let boot = spawn_node(None).await;
+        let port = boot.handle.local_port().await.unwrap();
+        let _storage_a = spawn_node(Some(port)).await;
+        let _storage_b = spawn_node(Some(port)).await;
+        let sender = spawn_node(Some(port)).await;
+        let receiver = spawn_node(Some(port)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let tree = build_tree_from_bytes(&[7u8; 32], file).unwrap();
+        let root_pk = tree.root_keypair.public_key;
+        sender
+            .handle
+            .mutable_put(&tree.root_keypair, &tree.root_encoded, 1)
+            .await
+            .unwrap();
+        let withheld_leaf = match withheld {
+            Withheld::Leaf(i) => Some(i),
+            Withheld::Data(_) => None,
+        };
+        for (i, chunk) in tree.index_chunks.iter().enumerate() {
+            if withheld_leaf == Some(i) {
+                continue;
+            }
+            sender
+                .handle
+                .mutable_put(&chunk.keypair, &chunk.encoded, 1)
+                .await
+                .unwrap();
+        }
+        let withheld_data = match withheld {
+            Withheld::Data(p) => Some(p),
+            Withheld::Leaf(_) => None,
+        };
+        for (i, chunk) in tree.data_chunks.iter().enumerate() {
+            if withheld_data == Some(i) {
+                continue;
+            }
+            sender.handle.immutable_put(&chunk.encoded).await.unwrap();
+        }
+
+        // First data position the withheld record covers.
+        let probe = match withheld {
+            Withheld::Data(p) => p,
+            Withheld::Leaf(i) => i * NON_ROOT_INDEX_SLOT_CAP,
+        };
+        let restore_data = withheld_data.map(|p| tree.data_chunks[p].encoded.clone());
+        let restore_leaf = withheld_leaf.map(|i| {
+            (tree.index_chunks[i].keypair.clone(), tree.index_chunks[i].encoded.clone())
+        });
+        let responder_handle = sender.handle.clone();
+        let topic = need_topic(&root_pk);
+        let responder = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let Ok(found) = responder_handle.lookup(topic).await else {
+                    continue;
+                };
+                for result in found {
+                    for peer in result.peers {
+                        let Ok(Some(mv)) = responder_handle.mutable_get(&peer.public_key, 0).await
+                        else {
+                            continue;
+                        };
+                        let Ok(entries) = decode_need_list(&mv.value) else {
+                            continue;
+                        };
+                        let covers = entries
+                            .iter()
+                            .any(|e| (e.start as usize) <= probe && probe < e.end as usize);
+                        if mv.seq < serve_from_seq || !covers {
+                            continue;
+                        }
+                        if let Some(bytes) = &restore_data {
+                            responder_handle.immutable_put(bytes).await.unwrap();
+                        }
+                        if let Some((kp, bytes)) = &restore_leaf {
+                            responder_handle.mutable_put(kp, bytes, 1).await.unwrap();
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let args = GetArgs {
+            key: None,
+            passphrase: None,
+            interactive_passphrase: false,
+            no_progress: true,
+            output: Some(out.to_string_lossy().into_owned()),
+            json: false,
+            timeout,
+            no_ack: true,
+        };
+        let state = ProgressState::new_with_wire(
+            Phase::Get,
+            0x02,
+            Arc::from("out"),
+            receiver.handle.wire_counters(),
+        );
+        let reporter = ProgressReporter::from_args(state.clone(), true, false);
+        let Node { rt: _receiver_rt, task, handle, .. } = receiver;
+        let code = tokio::time::timeout(
+            Duration::from_secs(90),
+            get_from_root(tree.root_encoded.clone(), root_pk, handle, task, &args, state, reporter),
+        )
+        .await
+        .expect("get_from_root hung");
+        responder.abort();
+        (code, std::fs::read(&out).ok())
+    }
+
+    fn drop_of(chunks: usize) -> Vec<u8> {
+        (0..chunks * DATA_PAYLOAD_MAX).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Issue #76: the last data chunk fails while every other chunk is
+    /// done, so no task is left to drive the need-list cycle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn last_data_chunk_failing_late_is_recovered_through_the_need_list() {
+        let file = drop_of(5);
+        let (code, out) = get_with_withheld(&file, Withheld::Data(2), 1, 4).await;
+        assert_eq!(code, 0, "get should recover the missing chunk");
+        assert_eq!(out.as_deref(), Some(file.as_slice()));
+    }
+
+    /// Issue #76: the sender answers only a need-list whose seq it has not
+    /// served, so an unchanged missing set must go out again under a new seq.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repeat_request_for_the_same_missing_set_is_published_with_a_new_seq() {
+        let file = drop_of(5);
+        let (code, out) = get_with_withheld(&file, Withheld::Data(2), 2, 4).await;
+        assert_eq!(code, 0, "the second need-list should bring the chunk back");
+        assert_eq!(out.as_deref(), Some(file.as_slice()));
+    }
+
+    /// Issue #76: a failed index chunk is retried through the need-list
+    /// instead of ending the fetch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_index_chunk_is_recovered_through_the_need_list() {
+        let file = drop_of(70);
+        let (code, out) = get_with_withheld(&file, Withheld::Leaf(1), 1, 4).await;
+        assert_eq!(code, 0, "get should recover the missing index chunk");
+        assert_eq!(out.as_deref(), Some(file.as_slice()));
     }
 }

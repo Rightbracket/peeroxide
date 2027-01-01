@@ -553,8 +553,20 @@ struct PeerState {
     /// True once we've observed the empty-need-list "done" sentinel; we
     /// stop fetching from this peer thereafter.
     completed: bool,
-    /// Last seq we observed — informational, only used for log clarity.
+    /// Seq of the need-list we last serviced.
     last_seq: Option<u64>,
+}
+
+impl PeerState {
+    /// Whether a need-list read is the record already serviced. The receiver
+    /// publishes an unchanged missing set under a higher seq when it asks
+    /// again (the encoding carries no nonce, for 0.3.6 compatibility), so an
+    /// equal value with a newer seq is a new request. A 0.3.6 receiver also
+    /// raises the seq on its 600 s keepalive; serving that again republishes
+    /// chunks it still lacks.
+    fn is_repeat(&self, value_hash: [u8; 32], seq: u64) -> bool {
+        self.last_value_hash == Some(value_hash) && self.last_seq.is_none_or(|last| seq <= last)
+    }
 }
 
 fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -619,10 +631,9 @@ async fn run_need_watcher(
                             }
                         };
                         let value_hash = hash_bytes(&mv.value);
-                        if entry.last_value_hash == Some(value_hash) {
-                            // Same content as last time we serviced — keepalive
-                            // republish from the receiver. Skip.
-                            entry.last_seq = Some(mv.seq);
+                        if entry.is_repeat(value_hash, mv.seq) {
+                            // Same content and seq as last time we serviced:
+                            // the same record read again. Skip.
                             continue;
                         }
                         let entries = match decode_need_list(&mv.value) {
@@ -1082,4 +1093,27 @@ pub async fn run_put(args: &PutArgs, cfg: &ResolvedConfig) -> i32 {
     let _ = handle.destroy().await;
     let _ = task.await;
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #76: a need-list with the value already served but a newer seq
+    /// is a repeat request and must be served; the same record is not.
+    #[test]
+    fn need_list_is_a_repeat_only_when_value_and_seq_are_served_ones() {
+        let value = hash_bytes(&[0x02, 0x01, 0x00, 2, 0, 0, 0, 3, 0, 0, 0]);
+        let other = hash_bytes(&[0x02, 0x00, 0x00]);
+        let served = PeerState {
+            last_value_hash: Some(value),
+            completed: false,
+            last_seq: Some(4),
+        };
+        assert!(served.is_repeat(value, 4), "same record read again");
+        assert!(served.is_repeat(value, 3), "stale copy of an older seq");
+        assert!(!served.is_repeat(value, 5), "same set asked again under seq 5");
+        assert!(!served.is_repeat(other, 4), "different missing set");
+        assert!(!PeerState::default().is_repeat(value, 1), "first request");
+    }
 }

@@ -79,7 +79,7 @@ V2 employs an Additive Increase / Multiplicative Decrease (AIMD) controller to m
 - **Stall Watchdog:** Checks every 5s. If no put resolves for 30s, it forces AIMD to a recovery floor.
 - **Sliding-window Timeout:** `get` operations abort only if no chunk decodes for `--timeout` seconds.
 - **Graceful Shutdown:** First Ctrl-C triggers a sticky cancel signal that enqueues cleanups (like empty need-list sentinels). A second double-press force-exits.
-- **Need-list Lifecycle:** Receivers publish the encoded missing-range need-list via `mutable_put` every 20s and announce keepalive on the need topic every 60s. Senders poll the need topic every 5s and prioritize enqueuing the full path (index + data) for any newly-listed chunks.
+- **Need-list Lifecycle:** Receivers publish the encoded missing-range need-list via `mutable_put` every 20s while chunks have failed, or at once when the last running fetch fails, and announce keepalive on the need topic every 60s. Every publish carries a new seq, even for an unchanged set. A failed index chunk is requested as the data range it covers. After 3 rounds in a row with no chunk received, the receiver gives up. Senders poll the need topic every 5s and prioritize enqueuing the full path (index + data) for any need-list whose value or seq they have not served.
 
 ## DHT Wire Monitoring
 
