@@ -31,3 +31,7 @@ serde_json = { workspace = true }
 sha2 = "0.10"
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-subscriber = "0.3"
+
+# To read the TTL a datagram arrives with.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

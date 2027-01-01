@@ -22,6 +22,10 @@
 //!   its handshake straight to a firewalled swarm server (no relay). The
 //!   server now dials such a client, as Node does; this guards that Rust to
 //!   Rust direct connections still work with that dial (data flows both ways).
+//! - `a_punch_*` and `a_server_that_does_not_know_its_nat_*`: how long a staged
+//!   holepunch is held, by how the client's punching round turns out.
+//! - `a_server_behind_a_random_nat_*` and `a_dial_from_behind_a_random_nat_*`:
+//!   each side uses the socket its punch landed on.
 
 use std::time::Duration;
 
@@ -29,16 +33,21 @@ use libudx::UdxRuntime;
 use peeroxide::{spawn as spawn_swarm, JoinOpts, SwarmConfig, SwarmConnection, SwarmHandle};
 use peeroxide_dht::crypto::hash;
 use peeroxide_dht::holepuncher::Holepuncher;
-use peeroxide_dht::hyperdht::{spawn, HyperDhtConfig, KeyPair};
+use peeroxide_dht::hyperdht::{spawn, ConnectOpts, HyperDhtConfig, KeyPair};
 use peeroxide_dht::hyperdht_messages::{
     decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, HolepunchPayload, NoisePayload,
-    RelayInfo, UdxInfo, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
-    PEER_HANDSHAKE, PEER_HOLEPUNCH,
+    RelayInfo, UdxInfo, ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_RANDOM,
+    FIREWALL_UNKNOWN, PEER_HANDSHAKE, PEER_HOLEPUNCH,
 };
-use peeroxide_dht::messages::Ipv4Peer;
+use peeroxide_dht::messages::{
+    decode_message, encode_request_to_bytes, encode_response_to_bytes, Command, Ipv4Peer, Message, Request,
+    Response,
+};
 use peeroxide_dht::noise::Keypair as NoiseKeypair;
-use peeroxide_dht::noise_wrap::NoiseWrap;
+use peeroxide_dht::noise_wrap::{NoiseWrap, NoiseWrapResult};
+use peeroxide_dht::peer::peer_id;
 use peeroxide_dht::rpc::{DhtConfig, UserRequestParams};
+use peeroxide_dht::secret_stream::SecretStream;
 use peeroxide_dht::secure_payload::SecurePayload;
 use peeroxide_dht::socket_pool::SocketPool;
 use peeroxide_dht::Router;
@@ -560,5 +569,348 @@ async fn run_busy_slot() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(admitted.error, ERROR_NONE);
     assert!(admitted.punching);
 
+    net.destroy().await
+}
+
+/// A relayed handshake the server has answered with a holepunch to begin.
+struct Staged {
+    id: u64,
+    secure: SecurePayload,
+    noise: NoiseWrapResult,
+    server_udx_id: u32,
+    at: std::time::Instant,
+}
+
+impl RelayedTestnet {
+    /// Handshake as a new client.
+    async fn stage(&self, client_udx_id: u32) -> Result<Staged, Box<dyn std::error::Error>> {
+        let mut nw = self.noise_initiator();
+        let mut payload = client_noise_payload();
+        payload.udx.as_mut().ok_or("no udx")?.id = u64::from(client_udx_id);
+        let request = Router::encode_client_handshake(nw.send(&payload)?, None, None)?;
+        let reply = self
+            .request(PEER_HANDSHAKE, request, 0)
+            .await?
+            .ok_or("handshake reply without a value")?;
+        let at = std::time::Instant::now();
+        let payload = nw.recv(&decode_handshake_from_bytes(&reply)?.noise)?;
+        let holepunch = payload.holepunch.ok_or("no holepunch offered")?;
+        let noise = nw.finalize()?;
+        Ok(Staged {
+            id: holepunch.id,
+            secure: SecurePayload::new(noise.holepunch_secret),
+            noise,
+            server_udx_id: payload.udx.ok_or("no udx")?.id as u32,
+            at,
+        })
+    }
+
+    /// Send a round from a client behind a consistent NAT. With `addresses`
+    /// it asks the server to punch towards them; without, it only asks.
+    /// `None` if the server does not hold this session.
+    async fn round(
+        &self,
+        staged: &Staged,
+        addresses: Option<Vec<Ipv4Peer>>,
+    ) -> Result<Option<HolepunchPayload>, Box<dyn std::error::Error>> {
+        let round = HolepunchPayload {
+            error: ERROR_NONE,
+            firewall: FIREWALL_CONSISTENT,
+            round: 1,
+            connected: false,
+            punching: addresses.is_some(),
+            addresses,
+            remote_address: None,
+            token: Some([7; 32]),
+            remote_token: None,
+        };
+        let value = Router::encode_client_holepunch(staged.id, staged.secure.encrypt(&round)?, None)?;
+        // A session the server dropped gets no reply.
+        let reply = self.request(PEER_HOLEPUNCH, value, 0);
+        let Ok(Ok(Some(reply))) = tokio::time::timeout(Duration::from_secs(2), reply).await else {
+            return Ok(None);
+        };
+        Ok(Some(staged.secure.decrypt(&decode_holepunch_msg_from_bytes(&reply)?.payload)?))
+    }
+
+    async fn punch_round(
+        &self,
+        staged: &Staged,
+        addresses: Vec<Ipv4Peer>,
+    ) -> Result<HolepunchPayload, Box<dyn std::error::Error>> {
+        Ok(self.round(staged, Some(addresses)).await?.ok_or("no reply to the round")?)
+    }
+
+    /// Whether the server has a place for a new client: one without a place is
+    /// offered a holepunch too, but the server does not hold on to it.
+    async fn has_free_place(&self, client_udx_id: u32) -> Result<bool, Box<dyn std::error::Error>> {
+        let staged = self.stage(client_udx_id).await?;
+        Ok(self.round(&staged, None).await?.is_some())
+    }
+
+    /// Open the client's stream from `socket` to the server's puncher, and
+    /// wait for the connection on the server.
+    async fn connect_staged(
+        &mut self,
+        staged: &Staged,
+        client_udx_id: u32,
+        socket: &libudx::UdxSocket,
+        puncher: std::net::SocketAddr,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let stream = self._rt.create_stream(client_udx_id).await?;
+        stream.connect(socket, staged.server_udx_id, puncher).await?;
+        let session = SecretStream::from_session(
+            true,
+            stream.into_async_stream(),
+            staged.noise.tx,
+            staged.noise.rx,
+            staged.noise.handshake_hash,
+            staged.noise.remote_public_key,
+        );
+        let _client = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .map_err(|_| "the server did not take the stream")??;
+        tokio::time::timeout(Duration::from_secs(5), self.server_conns.recv())
+            .await
+            .map_err(|_| "no connection on the server")?
+            .ok_or("server connection channel closed")?;
+        Ok(())
+    }
+
+    async fn client_socket(&self) -> Result<(libudx::UdxSocket, Ipv4Peer), Box<dyn std::error::Error>> {
+        let socket = self._rt.create_socket().await?;
+        socket.bind("127.0.0.1:0".parse()?).await?;
+        let port = socket.local_addr().await?.port();
+        Ok((socket, Ipv4Peer { host: "127.0.0.1".into(), port }))
+    }
+}
+
+/// Where the server's puncher is, from its reply to a round.
+fn puncher_addr(reply: &HolepunchPayload) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
+    let addr = reply.addresses.as_ref().and_then(|a| a.first()).ok_or("no address")?;
+    Ok(format!("127.0.0.1:{}", addr.port).parse()?)
+}
+
+#[tokio::test]
+async fn a_punch_can_land_more_than_10s_after_the_handshake() {
+    with_timeout("late landing test", run_late_landing()).await;
+}
+
+/// The 10 s a client has to begin punching no longer count once it has: a
+/// stream that arrives after them, while the punch runs, is taken.
+async fn run_late_landing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut net = RelayedTestnet::start(64).await?;
+    let staged = net.stage(7001).await?;
+    let (socket, addr) = net.client_socket().await?;
+    let reply = net.punch_round(&staged, vec![addr]).await?;
+    assert!(reply.punching);
+
+    tokio::time::sleep(Duration::from_millis(10_500).saturating_sub(staged.at.elapsed())).await;
+    net.connect_staged(&staged, 7001, &socket, puncher_addr(&reply)?).await?;
+
+    net.destroy().await
+}
+
+#[tokio::test]
+async fn a_punch_that_runs_out_frees_its_place() {
+    with_timeout("punch runs out test", run_punch_runs_out()).await;
+}
+
+/// The only place (`max_peers = 1`) is held while the punch runs, about 11 s,
+/// and free as soon as it has ended without landing.
+async fn run_punch_runs_out() -> Result<(), Box<dyn std::error::Error>> {
+    let net = RelayedTestnet::start(1).await?;
+    let staged = net.stage(1).await?;
+    let nobody = Ipv4Peer { host: "127.0.0.1".into(), port: 9 };
+    assert!(net.punch_round(&staged, vec![nobody]).await?.punching);
+    let begun = std::time::Instant::now();
+    assert!(!net.has_free_place(2).await?, "the place is free while the punch runs");
+
+    // At the punch's own end and not before, so that no landing is lost.
+    wait_for("the place to be freed", async || net.has_free_place(3).await.ok()?.then_some(())).await?;
+    assert!(begun.elapsed() > Duration::from_secs(9), "freed after {:?}", begun.elapsed());
+
+    net.destroy().await
+}
+
+#[tokio::test]
+async fn a_punch_that_cannot_start_is_aborted_and_frees_its_place() {
+    with_timeout("punch cannot start test", run_cannot_start()).await;
+}
+
+/// A round that names no address leaves nothing to punch towards. As Node's
+/// server, ours says so and frees the place.
+async fn run_cannot_start() -> Result<(), Box<dyn std::error::Error>> {
+    let net = RelayedTestnet::start(1).await?;
+    let staged = net.stage(1).await?;
+    let reply = net.punch_round(&staged, vec![]).await?;
+    assert_eq!(reply.error, ERROR_ABORTED);
+    assert!(!reply.punching);
+    assert!(net.has_free_place(2).await?, "the place is still held");
+
+    net.destroy().await
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_know_its_nat_still_takes_the_client() {
+    with_timeout("unknown NAT test", run_unknown_nat()).await;
+}
+
+/// With too few DHT nodes left to classify the NAT of a new puncher, the
+/// server cannot tell how to punch, but the client may still reach it.
+async fn run_unknown_nat() -> Result<(), Box<dyn std::error::Error>> {
+    let mut net = RelayedTestnet::start(64).await?;
+    // All but the relay the client uses, which may be the bootstrap node.
+    let relay_port = net.relays[0].relay_address.port;
+    for node in net.nodes.iter().chain([&net.bs]) {
+        if node.local_port().await? != relay_port {
+            node.destroy().await?;
+        }
+    }
+    let staged = net.stage(7002).await?;
+    let (socket, addr) = net.client_socket().await?;
+    let reply = net.punch_round(&staged, vec![addr]).await?;
+    assert_eq!(reply.error, ERROR_NONE);
+
+    // The server stays ready, though it has no punch running.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    net.connect_staged(&staged, 7002, &socket, puncher_addr(&reply)?).await?;
+
+    net.server.destroy().await?;
+    net.client.destroy().await?;
+    Ok(())
+}
+
+/// DHT nodes that stand in for a random NAT: each answers every request with a
+/// port of its own making, so that whoever asks finds that its port changes
+/// with the destination. The pings they get come from the sockets that sample
+/// a NAT, a puncher's primary one among them.
+struct RandomNat {
+    nodes: Vec<std::sync::Arc<tokio::net::UdpSocket>>,
+    pinged_from: std::sync::Arc<std::sync::Mutex<Vec<u16>>>,
+}
+
+impl RandomNat {
+    async fn start() -> Result<Self, Box<dyn std::error::Error>> {
+        let pinged_from = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut nodes = Vec::new();
+        for reported in 2000..2012 {
+            let node = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+            let id = peer_id("127.0.0.1", node.local_addr()?.port());
+            let (socket, pinged_from) = (node.clone(), pinged_from.clone());
+            tokio::spawn(async move {
+                let mut buf = [0; 2048];
+                while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                    let Ok(Message::Request(request)) = decode_message(&buf[..len]) else {
+                        continue;
+                    };
+                    pinged_from.lock().unwrap().push(from.port());
+                    let response = Response {
+                        tid: request.tid,
+                        to: Ipv4Peer { host: "127.0.0.1".into(), port: reported },
+                        id: Some(id),
+                        token: None,
+                        closer_nodes: vec![],
+                        error: 0,
+                        value: None,
+                    };
+                    let response = encode_response_to_bytes(&response).expect("encode");
+                    let _ = socket.send_to(&response, from).await;
+                }
+            });
+            nodes.push(node);
+        }
+        Ok(Self { nodes, pinged_from })
+    }
+
+    /// Get into the routing table of the DHT node at `port`, by asking it.
+    async fn surround(&self, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+        for node in &self.nodes {
+            let ping = Request {
+                tid: 1,
+                to: Ipv4Peer { host: "127.0.0.1".into(), port },
+                id: Some(peer_id("127.0.0.1", node.local_addr()?.port())),
+                token: None,
+                internal: true,
+                command: Command::Ping as u64,
+                target: None,
+                value: None,
+            };
+            node.send_to(&encode_request_to_bytes(&ping)?, ("127.0.0.1", port)).await?;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_server_behind_a_random_nat_takes_the_client_on_a_birthday_socket() {
+    with_timeout("random NAT server test", run_random_nat_server()).await;
+}
+
+/// The client reaches one of the server's birthday sockets, not its primary
+/// one, and the connection is made there.
+async fn run_random_nat_server() -> Result<(), Box<dyn std::error::Error>> {
+    let mut net = RelayedTestnet::start(64).await?;
+    let nat = RandomNat::start().await?;
+    let (socket, addr) = net.client_socket().await?;
+
+    // The server samples a few nodes of its table, and the testnet's own,
+    // which report its real port, can be among them: then ask again.
+    let server_port = net.server.dht().local_port().await?;
+    let staged = wait_for("the server to find its NAT random", async || {
+        nat.surround(server_port).await.ok()?;
+        let staged = net.stage(7003).await.ok()?;
+        let reply = net.round(&staged, None).await.ok()??;
+        // The address of a puncher behind a random NAT has no port.
+        (puncher_addr(&reply).ok()?.port() == 0).then_some(staged)
+    })
+    .await?;
+
+    let mut probes = socket.recv_start()?;
+    assert!(net.punch_round(&staged, vec![addr]).await?.punching);
+    let mut heard = Vec::new();
+    while heard.len() < 3 {
+        let from = probes.recv().await.ok_or("no probes")?.addr;
+        if !heard.contains(&from) {
+            heard.push(from);
+        }
+    }
+    net.connect_staged(&staged, 7003, &socket, heard[2]).await?;
+
+    net.destroy().await
+}
+
+#[tokio::test]
+async fn a_dial_from_behind_a_random_nat_uses_the_socket_its_punch_landed_on() {
+    with_timeout("random NAT dial test", run_random_nat_dial()).await;
+}
+
+/// The server answers the first birthday socket it hears from, and the
+/// dialer's connection has to come from that one, not from the primary socket,
+/// which is the one it sampled its NAT with.
+async fn run_random_nat_dial() -> Result<(), Box<dyn std::error::Error>> {
+    let mut net = RelayedTestnet::start(64).await?;
+    let nat = RandomNat::start().await?;
+    let mut bootstrap = Vec::new();
+    for node in &nat.nodes {
+        bootstrap.push(format!("127.0.0.1:{}", node.local_addr()?.port()));
+    }
+    let (_, dialer, _) = spawn(&net._rt, local_dht(bootstrap, true)).await?;
+    dialer.bootstrapped().await?;
+
+    let mut opts = ConnectOpts::default();
+    opts.local_connection = false; // both are on this host: punch all the same
+    let relay = net.relays[0].relay_address.clone();
+    let conn = dialer
+        .connect_with_options(&KeyPair::generate(), net.server_pk, &[relay], &net._rt, opts)
+        .await?;
+    let _server_conn = tokio::time::timeout(Duration::from_secs(5), net.server_conns.recv())
+        .await?
+        .ok_or("server connection channel closed")?;
+    let port = conn.socket.local_addr().await?.port();
+    let sampled_with = nat.pinged_from.lock().unwrap().clone();
+    assert!(!sampled_with.contains(&port), "the connection is on the puncher's primary socket");
+
+    dialer.destroy().await?;
     net.destroy().await
 }

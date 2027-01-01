@@ -1,0 +1,51 @@
+# Random-NAT overlay for the M6 dual-NAT holepunch rig.
+#
+# Puts one of the two peers behind a NAT that takes a new port for every
+# destination (FIREWALL_RANDOM, often called a "symmetric" or "hard" NAT), and
+# leaves the other's as it is in docker-compose.nat.yml: one port for all
+# destinations. A punch then has to find a port by chance, from many sockets
+# on the random side and to many destination ports on the other.
+#
+# RANDOM_NAT says which gateway is random: `a` (the sender's) or `b` (the
+# receiver's). See run-nat-random-test.sh, which runs both.
+
+x-nat-gateway: &nat-gateway
+  # Has iptables and iproute2, which the base file installs at start instead.
+  image: nat-gateway-random
+  build:
+    context: ../../
+    dockerfile: tests/docker/Dockerfile.rust-peer
+  # The INPUT rule has the gateway drop what no connection of its peer's asked
+  # for, as a home router does. Without it Linux tracks a connection of the
+  # gateway's own for each such packet, and that takes the port the peer's next
+  # packet to the same address would have gone out with: the consistent NAT
+  # would turn random when probed.
+  #
+  # The TTL rule stands in for a longer path: what was sent with the low TTL of
+  # a probe that only opens the sender's NAT does not get here.
+  #
+  # See docker-compose.nat.yml on finding the public interface.
+  command: >
+    bash -c "
+      PUB_IFACE=$$(ip -4 -o addr show | awk '/172\.30\.0\./ {print $$2}') &&
+      if [ \"$$RANDOM_NAT\" = \"$$NAT\" ]; then PORTS=--random-fully; fi &&
+      echo \"nat-$$NAT: public iface $$PUB_IFACE $$PORTS\" &&
+      iptables -t nat -A POSTROUTING -o \"$$PUB_IFACE\" -j MASQUERADE $$PORTS &&
+      iptables -A INPUT -i \"$$PUB_IFACE\" -j DROP &&
+      iptables -t mangle -A PREROUTING -i \"$$PUB_IFACE\" -m ttl --ttl-lt 50 -j DROP &&
+      iptables -A FORWARD -j ACCEPT &&
+      tail -f /dev/null
+    "
+
+services:
+  nat-gateway-a:
+    <<: *nat-gateway
+    environment:
+      - NAT=a
+      - RANDOM_NAT=${RANDOM_NAT:?a or b}
+
+  nat-gateway-b:
+    <<: *nat-gateway
+    environment:
+      - NAT=b
+      - RANDOM_NAT=${RANDOM_NAT:?a or b}

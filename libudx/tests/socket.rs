@@ -65,6 +65,65 @@ async fn socket_send_recv_datagram() {
 }
 
 #[tokio::test]
+async fn send_to_with_ttl_leaves_the_sockets_ttl() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    with_timeout(DEFAULT_TIMEOUT, async {
+        let runtime = create_runtime();
+        let (socket_a, addr_a) = create_bound_socket(&runtime).await;
+        let (socket_b, addr_b) = create_bound_socket(&runtime).await;
+        socket_a.set_ttl(50).expect("set_ttl failed");
+
+        let mut rx = socket_b.recv_start().expect("recv_start failed");
+        socket_a
+            .send_to_with_ttl(b"near", addr_b, 5)
+            .await
+            .expect("send_to_with_ttl failed");
+        assert_eq!(socket_a.ttl().expect("ttl failed"), 50);
+
+        let datagram = rx.recv().await.expect("channel closed");
+        assert_eq!(datagram.data, b"near");
+        assert_eq!(datagram.addr, addr_a);
+
+        // Nor does a send that fails: broadcasting takes a permission.
+        let broadcast = SocketAddr::from(([255, 255, 255, 255], 9));
+        assert!(socket_a.send_to_with_ttl(b"near", broadcast, 5).await.is_err());
+        assert_eq!(socket_a.ttl().expect("ttl failed"), 50);
+    })
+    .await;
+}
+
+/// Two sends at a time each put back the TTL they found, which must not be the
+/// one the other has lent its datagram.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_send_to_with_ttl_leaves_the_sockets_ttl() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    with_timeout(DEFAULT_TIMEOUT, async {
+        let runtime = create_runtime();
+        let (socket_a, _) = create_bound_socket(&runtime).await;
+        let (_socket_b, addr_b) = create_bound_socket(&runtime).await;
+        socket_a.set_ttl(50).expect("set_ttl failed");
+
+        let senders: Vec<_> = (0..4)
+            .map(|_| {
+                let socket = socket_a.clone();
+                tokio::spawn(async move {
+                    for _ in 0..2000 {
+                        socket.send_to_with_ttl(b"near", addr_b, 5).await.expect("send failed");
+                    }
+                })
+            })
+            .collect();
+        for sender in senders {
+            sender.await.expect("sender panicked");
+        }
+        assert_eq!(socket_a.ttl().expect("ttl failed"), 50);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn socket_close() {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -156,4 +215,67 @@ async fn stream_receives_after_a_refused_datagram() {
         let _stream_a = write.await.expect("join write");
     })
     .await;
+}
+
+/// The TTL a datagram arrives with.
+#[cfg(target_os = "linux")]
+mod received_ttl {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// Receive one datagram and return its payload and IP TTL.
+    fn recv_with_ttl(sock: &std::net::UdpSocket) -> (Vec<u8>, i32) {
+        let mut data = [0u8; 64];
+        let mut control = [0u8; 64];
+        let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len();
+        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+        assert!(n >= 0, "recvmsg failed: {}", std::io::Error::last_os_error());
+        let mut ttl = -1;
+        let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        while !cmsg.is_null() {
+            let c = unsafe { &*cmsg };
+            if c.cmsg_level == libc::IPPROTO_IP && c.cmsg_type == libc::IP_TTL {
+                ttl = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>()) };
+            }
+            cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+        }
+        (data[..n as usize].to_vec(), ttl)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_to_with_ttl_sends_one_datagram_with_that_ttl() {
+        let runtime = create_runtime();
+        let (socket_a, _) = create_bound_socket(&runtime).await;
+        socket_a.set_ttl(50).expect("set_ttl failed");
+
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        rx.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        let on: libc::c_int = 1;
+        let rc = unsafe {
+            libc::setsockopt(
+                rx.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_RECVTTL,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        let rx_addr = rx.local_addr().expect("addr");
+
+        socket_a.send_to_with_ttl(b"low", rx_addr, 5).await.expect("send_to_with_ttl");
+        let (data, ttl) = tokio::task::block_in_place(|| recv_with_ttl(&rx));
+        assert_eq!(data, b"low");
+        assert_eq!(ttl, 5, "the datagram leaves with the TTL asked for");
+
+        socket_a.send_to(b"usual", rx_addr).expect("send_to");
+        let (data, ttl) = tokio::task::block_in_place(|| recv_with_ttl(&rx));
+        assert_eq!(data, b"usual");
+        assert_eq!(ttl, 50, "the next datagram leaves with the socket's own TTL");
+    }
 }

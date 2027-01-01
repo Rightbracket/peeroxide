@@ -15,9 +15,11 @@
 
 #![allow(missing_docs)]
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use libudx::UdxSocket;
 use tokio::sync::mpsc;
@@ -63,6 +65,19 @@ impl Drop for ReleaseOnCancel {
     }
 }
 
+/// How a puncher would punch the pair of NATs it sees.
+enum PunchPlan {
+    /// Both sides keep their port: probe the addresses the peer gave.
+    Consistent,
+    /// The peer's NAT is random: probe random ports of its verified address.
+    RandomProbes(Ipv4Peer),
+    /// Ours is random: open birthday sockets towards its verified address.
+    BirthdaySockets(Ipv4Peer),
+}
+
+type BirthdaySocketHook =
+    Box<dyn FnMut(UdxSocket) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
 pub struct Holepuncher {
     pub(crate) nat: Nat,
     pub is_initiator: bool,
@@ -96,6 +111,14 @@ pub struct Holepuncher {
     /// loops end, the punch turns out consistent, the puncher is destroyed or
     /// dropped, or the `punch` future holding it is dropped.
     random_permit: PermitSlot,
+
+    /// The socket the punch landed on, set by the recv adapter on the first
+    /// inbound probe. The initiator builds its stream on this socket, because
+    /// behind a random NAT the peer reaches a birthday socket, not the primary.
+    landed: Arc<OnceLock<UdxSocket>>,
+    /// Called with each birthday socket before its first probe, so the passive
+    /// side can listen on it too.
+    birthday_socket_hook: Option<BirthdaySocketHook>,
 }
 
 impl Holepuncher {
@@ -110,11 +133,13 @@ impl Holepuncher {
         let mut socket = pool.acquire(runtime).await?;
 
         let connected_flag = Arc::new(AtomicBool::new(false));
+        let landed = Arc::new(OnceLock::new());
         let recv_task = spawn_recv_adapter_for_socket(
             &mut socket,
             is_initiator,
             event_tx.clone(),
             Arc::clone(&connected_flag),
+            Arc::clone(&landed),
         );
 
         Ok(Self {
@@ -132,6 +157,8 @@ impl Holepuncher {
             recv_tasks: RecvTasks(recv_task.into_iter().collect()),
             random_gate: None,
             random_permit: PermitSlot::default(),
+            landed,
+            birthday_socket_hook: None,
         })
     }
 
@@ -195,6 +222,22 @@ impl Holepuncher {
 
     pub fn primary_socket(&self) -> Option<&SocketRef> {
         self.sockets.first()
+    }
+
+    /// The socket the punch landed on, shared with the recv adapters; filled
+    /// once the first inbound probe arrives.
+    pub(crate) fn landed_socket(&self) -> Arc<OnceLock<UdxSocket>> {
+        Arc::clone(&self.landed)
+    }
+
+    /// Have `hook` called with each birthday socket [`punch`](Self::punch)
+    /// opens, before its first probe, so the passive side can listen there too.
+    pub fn set_birthday_socket_hook<F, Fut>(&mut self, mut hook: F)
+    where
+        F: FnMut(UdxSocket) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.birthday_socket_hook = Some(Box::new(move |socket| Box::pin(hook(socket))));
     }
 
     /// Enumerate IPv4 addresses of local network interfaces, paired with
@@ -328,64 +371,74 @@ impl Holepuncher {
         started
     }
 
+    /// Whether [`Self::punch`] has a way to punch this pair of NATs, or `None`
+    /// while this side's NAT is not classified yet. The randomized-punch limit
+    /// is a separate question: see [`Self::reserve_random_punch`].
+    pub fn can_punch(&self) -> Option<bool> {
+        (self.nat.firewall != FIREWALL_UNKNOWN).then(|| self.plan_punch().is_some())
+    }
+
+    fn plan_punch(&self) -> Option<PunchPlan> {
+        if self.done() || self.remote_addresses.is_empty() {
+            return None;
+        }
+
+        let local = coerce_firewall(self.nat.firewall);
+        let remote = coerce_firewall(self.remote_firewall);
+        if local == FIREWALL_CONSISTENT && remote == FIREWALL_CONSISTENT {
+            return Some(PunchPlan::Consistent);
+        }
+
+        let verified = self.first_verified_address()?;
+        // An address the loops cannot send to must not take the node's slot,
+        // nor start its interval, for a punch that sends nothing.
+        format!("{}:{}", verified.host, verified.port).parse::<SocketAddr>().ok()?;
+
+        if local == FIREWALL_CONSISTENT && remote >= FIREWALL_RANDOM {
+            Some(PunchPlan::RandomProbes(verified))
+        } else if local >= FIREWALL_RANDOM && remote == FIREWALL_CONSISTENT {
+            Some(PunchPlan::BirthdaySockets(verified))
+        } else {
+            None
+        }
+    }
+
     async fn punch_inner(
         &mut self,
         pool: &SocketPool,
         runtime: &libudx::UdxRuntime,
     ) -> bool {
-        if self.done() || self.remote_addresses.is_empty() {
-            return false;
-        }
-
-        self.punching = true;
-
-        let local = coerce_firewall(self.nat.firewall);
-        let remote = coerce_firewall(self.remote_firewall);
-
-        let verified = self.first_verified_address();
-
-        if local == FIREWALL_CONSISTENT && remote == FIREWALL_CONSISTENT {
-            // Not a randomized punch. A slot reserved while the pair looked
-            // randomized (a dial's, before the remote's final reply said
-            // consistent) frees now, with no interval, since no randomized
-            // punch ran; Node counts a punch only once it is randomized.
-            self.random_permit.release();
-            self.consistent_probe().await;
-            return true;
-        }
-
-        let Some(verified_addr) = verified else {
+        let Some(plan) = self.plan_punch() else {
             return false;
         };
-        // An address the loops cannot send to must not take the node's slot,
-        // nor start its interval, for a punch that sends nothing.
-        if format!("{}:{}", verified_addr.host, verified_addr.port)
-            .parse::<SocketAddr>()
-            .is_err()
-        {
-            return false;
-        }
+        self.punching = true;
 
-        if local == FIREWALL_CONSISTENT && remote >= FIREWALL_RANDOM {
-            if !self.start_random_punch() {
-                return false;
+        match plan {
+            PunchPlan::Consistent => {
+                // Not a randomized punch. A slot reserved while the pair looked
+                // randomized (a dial's, before the remote's final reply said
+                // consistent) frees now, with no interval, since no randomized
+                // punch ran; Node counts a punch only once it is randomized.
+                self.random_permit.release();
+                self.consistent_probe().await;
             }
-            self.random_probes(&verified_addr).await;
-            return true;
+            PunchPlan::RandomProbes(addr) => {
+                if !self.start_random_punch() {
+                    return false;
+                }
+                self.random_probes(&addr).await;
+            }
+            PunchPlan::BirthdaySockets(addr) => {
+                if !self.start_random_punch() {
+                    return false;
+                }
+                self.open_birthday_sockets(pool, runtime, &addr).await;
+                if self.punching {
+                    self.keep_alive_random_nat(&addr).await;
+                }
+            }
         }
-
-        if local >= FIREWALL_RANDOM && remote == FIREWALL_CONSISTENT {
-            if !self.start_random_punch() {
-                return false;
-            }
-            self.open_birthday_sockets(pool, runtime, &verified_addr).await;
-            if self.punching {
-                self.keep_alive_random_nat(&verified_addr).await;
-            }
-            return true;
-        }
-
-        false
+        true
     }
 
     /// Take the node's slot if not yet held, and mark the punch as begun so
@@ -474,7 +527,15 @@ impl Holepuncher {
         while self.punching && self.sockets.len() < BIRTHDAY_SOCKETS {
             match pool.acquire(runtime).await {
                 Ok(mut socket) => {
-                    let _ = socket.send_holepunch(target, true);
+                    // Let the passive side listen on this socket before any
+                    // probe goes out on it.
+                    if let Some(hook) = self.birthday_socket_hook.as_mut() {
+                        hook(socket.socket.clone()).await;
+                    }
+                    // The probe opens our NAT mapping without reaching the
+                    // peer. The socket's own TTL stays as it was, so a stream
+                    // on this socket can reach the peer.
+                    let _ = socket.send_low_ttl_holepunch(target).await;
                     // Cover this birthday socket's probe stream with its own
                     // recv-adapter task so a probe landing on it (rather than
                     // the primary socket) still fires `Connected`.
@@ -483,6 +544,7 @@ impl Holepuncher {
                         self.is_initiator,
                         self.event_tx.clone(),
                         Arc::clone(&self.connected_flag),
+                        Arc::clone(&self.landed),
                     ) {
                         self.recv_tasks.push(handle);
                     }
@@ -515,7 +577,11 @@ impl Holepuncher {
             }
 
             if let Some(socket) = self.sockets.get(i) {
-                let _ = socket.send_holepunch(target, low_ttl_rounds > 0);
+                if low_ttl_rounds > 0 {
+                    let _ = socket.send_low_ttl_holepunch(target).await;
+                } else {
+                    let _ = socket.send_holepunch(target, false);
+                }
             }
             i += 1;
 
@@ -568,6 +634,7 @@ impl Holepuncher {
         }
         self.destroyed = true;
         self.punching = false;
+        self.birthday_socket_hook = None;
         self.sockets.clear();
         self.nat.destroy();
         self.random_permit.release();
@@ -620,6 +687,7 @@ fn spawn_recv_adapter_for_socket(
     is_initiator: bool,
     event_tx: mpsc::UnboundedSender<HolepunchEvent>,
     connected_flag: Arc<AtomicBool>,
+    landed: Arc<OnceLock<UdxSocket>>,
 ) -> Option<JoinHandle<()>> {
     let hp_rx = socket_ref.take_holepunch_rx()?;
     let socket_clone = socket_ref.socket.clone();
@@ -629,6 +697,7 @@ fn spawn_recv_adapter_for_socket(
         is_initiator,
         event_tx,
         connected_flag,
+        landed,
     )))
 }
 
@@ -638,6 +707,7 @@ async fn run_recv_adapter(
     is_initiator: bool,
     event_tx: mpsc::UnboundedSender<HolepunchEvent>,
     connected_flag: Arc<AtomicBool>,
+    landed: Arc<OnceLock<UdxSocket>>,
 ) {
     while let Some(probe) = hp_rx.recv().await {
         if is_initiator {
@@ -645,6 +715,8 @@ async fn run_recv_adapter(
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                // This is the socket the peer reached; the stream is built on it.
+                let _ = landed.set(socket.clone());
                 tracing::info!(
                     target: "peeroxide::_events::holepunch::probe_received",
                     addr = %probe.addr,
@@ -861,6 +933,7 @@ mod recv_adapter_tests {
             puncher.is_initiator,
             puncher.event_tx.clone(),
             Arc::clone(&puncher.connected_flag),
+            Arc::clone(&puncher.landed),
         ) {
             puncher.recv_tasks.push(handle);
         }
@@ -892,6 +965,11 @@ mod recv_adapter_tests {
             }
             _ => panic!("expected Connected, got something else"),
         }
+
+        // The stream is built on the socket recorded here.
+        let landed = puncher.landed_socket();
+        let landed = landed.get().expect("landed socket recorded on Connected");
+        assert_eq!(landed.local_addr().await.expect("landed addr"), extra_addr);
     }
 
     #[tokio::test]
@@ -1057,6 +1135,68 @@ mod random_punch_limit_tests {
         assert!(!puncher.reserve_random_punch());
         assert!(!puncher.punch(&pool, &runtime).await);
         assert_eq!(puncher.sockets.len(), 1, "only the primary socket");
+        let _ = dht.destroy().await;
+    }
+
+    /// The passive server listens on every birthday socket the punch opens, not
+    /// just the primary one, so the hook has to run for each of them, and
+    /// before its first probe, which the client may answer at once.
+    #[tokio::test]
+    async fn birthday_socket_hook_runs_before_each_sockets_first_probe() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (_task, dht) = spawn(
+            &runtime,
+            DhtConfig { bootstrap: vec![], ephemeral: Some(true), ..DhtConfig::default() },
+        )
+        .await
+        .expect("spawn dht");
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.limit_random_punches(&dht); // idle node: the slot is free
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("peer");
+        peer.set_nonblocking(true).expect("nonblocking");
+        puncher.nat.firewall = FIREWALL_RANDOM;
+        puncher.update_remote(
+            true,
+            FIREWALL_CONSISTENT,
+            &[Ipv4Peer { host: "127.0.0.1".into(), port: peer.local_addr().expect("addr").port() }],
+            Some("127.0.0.1"),
+        );
+
+        let peer = Arc::new(peer);
+        let hooked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&hooked);
+        puncher.set_birthday_socket_hook(move |socket| {
+            let (peer, seen) = (Arc::clone(&peer), Arc::clone(&seen));
+            async move {
+                let addr = socket.local_addr().await.expect("addr");
+                let mut seen = seen.lock().expect("lock");
+                while let Ok((_, from)) = peer.recv_from(&mut [0; 16]) {
+                    assert!(seen.contains(&from), "{from} sent a probe before its hook ran");
+                }
+                seen.push(addr);
+            }
+        });
+
+        // The keep-alives that follow take about 37 s; they are not needed.
+        let _ = tokio::time::timeout(Duration::from_secs(3), puncher.punch(&pool, &runtime)).await;
+
+        assert!(puncher.sockets.len() > 2, "no birthday sockets opened");
+        let mut opened = Vec::new();
+        for socket in &puncher.sockets[1..] {
+            opened.push(socket.socket.local_addr().await.expect("addr"));
+        }
+        assert_eq!(*hooked.lock().expect("lock"), opened, "the hook runs once for each");
+        // A stream on any of them must be able to reach the peer, so the
+        // low-TTL probes may not leave their TTL on the socket.
+        let usual = pool.acquire(&runtime).await.expect("socket").socket.ttl().expect("ttl");
+        for socket in &puncher.sockets {
+            assert_eq!(socket.socket.ttl().expect("ttl"), usual, "a probe's TTL stayed on a socket");
+        }
         let _ = dht.destroy().await;
     }
 
