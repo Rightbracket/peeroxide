@@ -1344,7 +1344,10 @@ mod tests {
             assert!(waited.is_err());
         }
         tx.write_all(&wire[sent..]).await.unwrap();
-        assert_eq!(frame.read(&mut rx, MAX_MESSAGE_LEN).await.unwrap(), Some(data));
+        let whole = tokio::time::timeout(Duration::from_secs(5), frame.read(&mut rx, MAX_MESSAGE_LEN))
+            .await
+            .expect("the rest of the frame never completed it");
+        assert_eq!(whole.unwrap(), Some(data));
     }
 
     /// A stream over a pipe of `capacity` bytes that its remote does not read
