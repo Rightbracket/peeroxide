@@ -171,12 +171,25 @@ services:
     # forwarded packets then leave un-masqueraded with a private source IP
     # the other side can't route a reply back to. Resolve the public-facing
     # interface by its known IP/subnet instead.
+    #
+    # The INPUT rule drops whatever reaches the gateway's own public address
+    # unasked, as a home router's firewall does. Without it, Linux tracks each
+    # such packet as a connection to the gateway itself, and that entry holds
+    # the public port it was sent to. When the peer behind this gateway then
+    # probes that same sender from the socket mapped to that port, MASQUERADE
+    # gives the probe another port to avoid the clash, and the other gateway,
+    # which expects the mapped port, does not pass it on. One peer's first
+    # probe always reaches the other's gateway before that gateway has sent
+    # anything back, so without this rule no punch between these two NATs
+    # connects, Node hyperdht's included. The rule comes after apt-get, whose
+    # replies can arrive on this interface.
     command: >
       bash -c "
         apt-get update && apt-get install -y iptables iproute2 &&
         PUB_IFACE=$$(ip -4 -o addr show | awk '/172\.30\.0\./ {print $$2}') &&
         echo \"public iface: $$PUB_IFACE\" &&
         iptables -t nat -A POSTROUTING -s 10.0.1.0/24 -o \"$$PUB_IFACE\" -j MASQUERADE &&
+        iptables -A INPUT -i \"$$PUB_IFACE\" -j DROP &&
         iptables -A FORWARD -j ACCEPT &&
         tail -f /dev/null
       "
@@ -192,12 +205,14 @@ services:
         ipv4_address: 172.30.0.30
       nat-b:
         ipv4_address: 10.0.2.1
+    # See nat-gateway-a on the interface lookup and the INPUT rule.
     command: >
       bash -c "
         apt-get update && apt-get install -y iptables iproute2 &&
         PUB_IFACE=$$(ip -4 -o addr show | awk '/172\.30\.0\./ {print $$2}') &&
         echo \"public iface: $$PUB_IFACE\" &&
         iptables -t nat -A POSTROUTING -s 10.0.2.0/24 -o \"$$PUB_IFACE\" -j MASQUERADE &&
+        iptables -A INPUT -i \"$$PUB_IFACE\" -j DROP &&
         iptables -A FORWARD -j ACCEPT &&
         tail -f /dev/null
       "
