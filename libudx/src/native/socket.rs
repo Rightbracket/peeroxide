@@ -187,6 +187,10 @@ struct UdxSocketInner {
     recv_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     streams: StreamMap,
     fallback_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Datagram>>>>,
+    /// Held while the socket's TTL is read or changed, so that a TTL set
+    /// while [`UdxSocket::send_to_with_ttl`] has its own in place is not
+    /// undone when that send puts the old one back.
+    ttl_lock: Mutex<()>,
 }
 
 impl UdxSocketInner {
@@ -196,6 +200,7 @@ impl UdxSocketInner {
             recv_task: Mutex::new(None),
             streams: Arc::new(Mutex::new(HashMap::new())),
             fallback_tx: Arc::new(Mutex::new(None)),
+            ttl_lock: Mutex::new(()),
         }
     }
 
@@ -393,15 +398,61 @@ impl UdxSocket {
     /// expire before reaching the remote peer (birthday-attack probes that
     /// must not trigger a "connection refused" ICMP response visible to the
     /// remote NAT), while the default TTL is used for regular traffic.
+    ///
+    /// The TTL stays on the socket for everything it sends afterwards,
+    /// stream packets included. To give a single datagram its own TTL, use
+    /// [`send_to_with_ttl`](Self::send_to_with_ttl).
     pub fn set_ttl(&self, ttl: u32) -> Result<()> {
         let udp = self.inner.udp_arc()?;
+        let _ttl = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(udp.set_ttl(ttl)?)
     }
 
     /// Return the currently configured IP time-to-live for this socket.
     pub fn ttl(&self) -> Result<u32> {
         let udp = self.inner.udp_arc()?;
+        let _ttl = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(udp.ttl()?)
+    }
+
+    /// Send one unreliable datagram to `addr` with the IPv4 time-to-live
+    /// `ttl`, and leave the socket's own TTL ([`ttl`](Self::ttl)) as it was
+    /// for everything else it sends, as C libudx's `udx_socket_send_ttl`
+    /// does.
+    ///
+    /// A NAT-holepunching probe is sent with a low TTL so that it opens the
+    /// sender's own NAT mapping but expires before it reaches the remote
+    /// NAT. The replies and stream packets that later leave the same socket
+    /// have to reach the peer, which [`set_ttl`](Self::set_ttl) would not
+    /// let them do.
+    ///
+    /// Unlike [`send_to`](Self::send_to), the datagram is handed to the
+    /// system before this returns. If the socket's send buffer is full it
+    /// is not sent, and the error is of kind
+    /// [`std::io::ErrorKind::WouldBlock`]. A stream packet that another task
+    /// sends on this socket while the TTL is changed also goes out with
+    /// `ttl`.
+    pub fn send_to_with_ttl(&self, data: &[u8], addr: SocketAddr, ttl: u32) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        // The send goes through `socket2` rather than tokio's `try_send_to`,
+        // which reports `WouldBlock` without trying until the reactor has
+        // seen the socket writable: the first send from a just-bound socket,
+        // as each birthday socket's probe is, would often fail.
+        let raw = socket2::SockRef::from(&*udp);
+        let addr = socket2::SockAddr::from(addr);
+        let _ttl = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let before = udp.ttl()?;
+        if before == ttl {
+            raw.send_to(data, &addr)?;
+            return Ok(());
+        }
+        udp.set_ttl(ttl)?;
+        let sent = raw.send_to(data, &addr);
+        // Put back whether or not the datagram went out.
+        let restored = udp.set_ttl(before);
+        sent?;
+        restored?;
+        Ok(())
     }
 
     /// Get a shared reference to the underlying UDP socket.

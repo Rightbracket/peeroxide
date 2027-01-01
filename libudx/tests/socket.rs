@@ -122,6 +122,44 @@ async fn socket_receives_after_a_refused_datagram() {
     .await;
 }
 
+/// A datagram sent with its own TTL leaves the socket's TTL as it was, so
+/// that only a holepunch probe goes out with the probe's low TTL (issue
+/// #80). It is the first send of a just-bound socket, as a birthday
+/// socket's probe is, and it arrives.
+#[tokio::test]
+async fn send_to_with_ttl_keeps_the_sockets_ttl() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    with_timeout(DEFAULT_TIMEOUT, async {
+        let runtime = create_runtime();
+        let (socket_a, addr_a) = create_bound_socket(&runtime).await;
+        let (socket_b, addr_b) = create_bound_socket(&runtime).await;
+        let mut rx = socket_b.recv_start().expect("recv_start failed");
+
+        // The low TTL of a holepunch probe; a loopback datagram still
+        // arrives with it.
+        let probe_ttl = 5;
+        let socket_ttl = socket_a.ttl().expect("ttl failed");
+        assert_ne!(socket_ttl, probe_ttl, "the system default is not the probe's TTL");
+
+        socket_a
+            .send_to_with_ttl(&[0], addr_b, probe_ttl)
+            .expect("send_to_with_ttl failed");
+        assert_eq!(socket_a.ttl().expect("ttl failed"), socket_ttl);
+
+        let datagram = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timed out")
+            .expect("channel closed");
+        assert_eq!(datagram.data, [0]);
+        assert_eq!(datagram.addr, addr_a);
+
+        socket_a.close().await.expect("close a failed");
+        socket_b.close().await.expect("close b failed");
+    })
+    .await;
+}
+
 /// A stream keeps receiving after a datagram from its socket is refused.
 ///
 /// A DHT node sends its RPC datagrams and carries its streams on one socket,
