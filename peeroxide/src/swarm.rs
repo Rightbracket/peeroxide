@@ -1986,9 +1986,9 @@ impl SwarmActor {
         // needs the client's key, which Noise only yields after the reply is
         // sent. Before staging, room is made without the key, by closing an
         // older attempt whose peer has not connected, so a handshake that
-        // finds none opens nothing. The client's own dial or punch counts
-        // against it there, so the slot it is refused for is never one it
-        // would take. Paths that stage nothing make room once the key is known.
+        // finds none opens nothing. As the key is not known yet, the client's
+        // own dial or punch is counted as taken there. Paths that stage
+        // nothing make room once the key is known.
         let can_accept = remote_payload
             .udx
             .as_ref()

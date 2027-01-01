@@ -474,7 +474,8 @@ async fn a_handshake_that_cannot_be_staged_closes_no_attempt() {
     .await;
 }
 
-/// A handshake from a peer already connected is refused, and closes no
+/// A handshake that stages no puncher from a peer already connected is
+/// refused, and closes no
 /// other attempt on the way: the peer holds a slot already, so closing
 /// another's attempt would free nothing it could take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -544,12 +545,79 @@ async fn an_already_connected_peer_closes_no_attempt() {
             server_pk,
         );
         let request = Router::encode_client_handshake(nw.send(&client_noise_payload())?, None, Some(server_addr.clone()))?;
-        let _ = request_via(&client, server_pk, &server_addr, PEER_HANDSHAKE, request).await;
+        request_via(&client, server_pk, &server_addr, PEER_HANDSHAKE, request)
+            .await?
+            .ok_or("the connected peer's handshake was not answered")?;
 
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!stream.handle().is_closed(), "the other attempt is kept");
 
         peer.destroy().await?;
+        server.destroy().await?;
+        client.destroy().await?;
+        for node in nodes {
+            let _ = node.destroy().await;
+        }
+        bs.destroy().await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// A swarm whose last slot is held by its own dial to a peer accepts that
+/// peer's handshake: the connection it makes takes the dial's slot. Checked
+/// on a path that stages no puncher, where the client's key is known before
+/// room is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_the_swarm_is_dialling_is_accepted_on_its_last_slot() {
+    with_timeout("dialled peer", 60, async {
+        let rt = UdxRuntime::new()?;
+        let (_, bs, _) = spawn(&rt, local_dht(vec![], false)).await?;
+        let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            let (_, node, _) = spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
+            node.bootstrapped().await?;
+            nodes.push(node);
+        }
+        let mut config = SwarmConfig::default();
+        config.dht = local_dht(bootstrap.clone(), false);
+        config.max_peers = 1;
+        let (_, server, _server_conns) = spawn_swarm(config).await?;
+        let server_pk = server.key_pair().public_key;
+        let server_addr = Ipv4Peer { host: "127.0.0.1".into(), port: server.dht().local_port().await? };
+        server.join([0x5a; 32], { let mut o = JoinOpts::default(); o.client = false; o }).await?;
+        server.flush().await?;
+
+        // A peer that is in no topic, so the dial to it is still going.
+        let kp = KeyPair::generate();
+        server.join_peer(kp.public_key).await?;
+
+        let (_, client, _) = spawn(&rt, local_dht(bootstrap, true)).await?;
+        client.bootstrapped().await?;
+        let socket = client.server_socket().await?.ok_or("client has no socket")?;
+        let dial_addr = std::net::SocketAddr::from(([127, 0, 0, 1], server_addr.port));
+        let stream_id = peeroxide_dht::hyperdht::alloc_stream_id();
+        let stream = rt.create_stream(stream_id).await?;
+        let mut payload = client_noise_payload();
+        payload.firewall = FIREWALL_OPEN;
+        payload.udx = Some(UdxInfo { version: 1, reusable_socket: true, id: u64::from(stream_id), seq: 0 });
+        let mut nw = NoiseWrap::new_initiator(
+            NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+            server_pk,
+        );
+        let request = Router::encode_client_handshake(nw.send(&payload)?, None, Some(server_addr.clone()))?;
+        let value = request_via(&client, server_pk, &server_addr, PEER_HANDSHAKE, request)
+            .await?
+            .ok_or("no reply")?;
+        let reply = nw.recv(&decode_handshake_from_bytes(&value)?.noise)?;
+        let server_stream_id = u32::try_from(reply.udx.ok_or("no udx info")?.id)?;
+        stream.connect(&socket, server_stream_id, dial_addr).await?;
+        // A stream the server made acknowledges the write.
+        tokio::time::timeout(Duration::from_secs(5), stream.write(b"hello"))
+            .await
+            .map_err(|_| "the server set up no stream for the peer it is dialling")??;
+
         server.destroy().await?;
         client.destroy().await?;
         for node in nodes {
