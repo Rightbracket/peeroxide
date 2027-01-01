@@ -224,6 +224,10 @@ impl Holepuncher {
     /// sockets. The primary socket ([`Self::primary_socket`]) is there
     /// before the punch and gets no call. Setting a hook replaces the one
     /// set before.
+    ///
+    /// The hook runs on an initiator's birthday sockets too. The punch
+    /// waits for it on each socket, with no time limit, so a slow hook
+    /// slows the punch.
     pub fn on_birthday_socket<F, Fut>(&mut self, mut hook: F)
     where
         F: FnMut(UdxSocket) -> Fut + Send + Sync + 'static,

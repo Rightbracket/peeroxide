@@ -635,7 +635,7 @@ async fn run_begun_punch() -> Result<(), Box<dyn std::error::Error>> {
 
     // The punch ends about 11 s after it began; the session a few seconds
     // later.
-    tokio::time::sleep_until(staged + Duration::from_secs(18)).await;
+    tokio::time::sleep_until(staged + Duration::from_secs(20)).await;
     assert!(
         net.probe_holepunch(id, &secure).await?.is_none(),
         "the session outlived its punch"

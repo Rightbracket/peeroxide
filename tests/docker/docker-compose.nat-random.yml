@@ -26,7 +26,8 @@ x-nat-gateway: &nat-gateway
   # - The TTL rule stands in for a path longer than the rig's one hop: a
   #   probe sent with a holepunch's low TTL, which only has to open the
   #   sender's own NAT, expires before it gets here. So does anything else a
-  #   socket left at that TTL sends, such as the stream that follows.
+  #   socket left at that TTL sends, such as the stream that follows. The
+  #   peers' other packets leave Linux with a TTL of 64 and arrive with 63.
   #
   # See docker-compose.nat.yml on why the public interface is looked up.
   command: >

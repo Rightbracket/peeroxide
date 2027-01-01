@@ -2095,11 +2095,6 @@ impl HyperDhtHandle {
         //      round with an error such as `ERROR_TRY_LATER`, the dial ends
         //      with `HolepunchFailed` and opens nothing.
 
-        /// Wall-clock time the holepunch flow (probes + final punch + waiting
-        /// for Connected) is given, except that a punch begun by then runs
-        /// to its end (see [`await_punch`]).
-        const HOLEPUNCH_TOTAL_DEADLINE: std::time::Duration =
-            std::time::Duration::from_secs(30);
         /// Maximum number of `punching=false` probe rounds before we either
         /// transition to the final punch round or give up.
         const HOLEPUNCH_MAX_PROBE_ROUNDS: u32 = 3;
@@ -2731,6 +2726,12 @@ fn reserve_dial_punch(puncher: &mut Holepuncher) -> Result<(), HyperDhtError> {
     puncher.destroy();
     Err(HyperDhtError::HolepunchFailed)
 }
+
+/// Wall-clock time a dial's holepunch flow (probes + final punch + waiting
+/// for Connected) is given, except that a punch begun by then runs to its
+/// end (see [`await_punch`]), which for a randomized punch can take about
+/// 35 s more.
+const HOLEPUNCH_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How a dial's punch ended, as [`await_punch`] saw it.
 #[derive(Debug, PartialEq, Eq)]
@@ -4481,9 +4482,6 @@ mod tests {
         assert!(should_direct_connect(true, FIREWALL_RANDOM, true, true));
     }
 
-    /// The whole holepunch flow's deadline in `run_holepunch_rounds`.
-    const HOLEPUNCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-
     /// A randomized punch probes 1750 times, 20 ms apart, for longer than
     /// the holepunch deadline; a probe that lands on its last rounds still
     /// connects (issue #80).
@@ -4491,7 +4489,8 @@ mod tests {
     async fn a_begun_punch_outlives_the_holepunch_deadline() {
         let start = tokio::time::Instant::now();
         let probe_loop = std::time::Duration::from_millis(20) * 1750;
-        let landed_at = std::time::Duration::from_secs(33);
+        let landed_at = HOLEPUNCH_TOTAL_DEADLINE + std::time::Duration::from_secs(3);
+        assert!(landed_at < probe_loop, "the probe lands while the punch still runs");
         let peer: SocketAddr = "203.0.113.7:49737".parse().unwrap();
         let (events_tx, mut events) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -4503,7 +4502,7 @@ mod tests {
             true
         };
 
-        let outcome = await_punch(punch, &mut events, start + HOLEPUNCH_DEADLINE).await;
+        let outcome = await_punch(punch, &mut events, start + HOLEPUNCH_TOTAL_DEADLINE).await;
 
         assert_eq!(outcome, PunchOutcome::Connected(peer));
         assert_eq!(start.elapsed(), landed_at);
@@ -4516,14 +4515,14 @@ mod tests {
         let (_events_tx, mut events) = mpsc::unbounded_channel();
 
         let outcome = tokio::time::timeout(
-            HOLEPUNCH_DEADLINE * 2,
-            await_punch(async { false }, &mut events, start + HOLEPUNCH_DEADLINE),
+            HOLEPUNCH_TOTAL_DEADLINE * 2,
+            await_punch(async { false }, &mut events, start + HOLEPUNCH_TOTAL_DEADLINE),
         )
         .await
         .expect("the deadline ends the wait");
 
         assert_eq!(outcome, PunchOutcome::TimedOut);
-        assert_eq!(start.elapsed(), HOLEPUNCH_DEADLINE);
+        assert_eq!(start.elapsed(), HOLEPUNCH_TOTAL_DEADLINE);
     }
 
     // ── Scenario-matrix topology tests ───────────────────────────────────

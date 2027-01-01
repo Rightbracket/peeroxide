@@ -931,6 +931,19 @@ impl PunchListeners {
     }
 }
 
+/// Sends `Abort` for session `id` when dropped. The session may already be
+/// gone, landed or replaced, in which case the actor ignores it.
+struct AbortOnDrop {
+    id: u64,
+    events: mpsc::UnboundedSender<PassiveHolepunchEvent>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        let _ = self.events.send(PassiveHolepunchEvent::Abort { id: self.id });
+    }
+}
+
 struct ConnectAttemptResult {
     public_key: [u8; 32],
     result: Result<(PeerConnection, UdxRuntime), SwarmError>,
@@ -2126,8 +2139,9 @@ impl SwarmActor {
         // construction is the passive side of the punch. The HolepunchEvent
         // channel is intentionally discarded (`_event_rx` is dropped): the
         // passive puncher never emits `Connected` itself — the libudx
-        // firewall hook on its primary socket is the authoritative
-        // punch-landed signal for the server side.
+        // firewall hook of the listener on whichever of its sockets the
+        // client's stream reaches is the authoritative punch-landed signal
+        // for the server side.
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<HolepunchEvent>();
         let mut puncher = Holepuncher::new(&pool, &runtime, true, false, remote_firewall, event_tx)
             .await
@@ -2309,9 +2323,9 @@ impl SwarmActor {
             // `puncher.nat.add(...)` from PEER_HOLEPUNCH replies), so
             // `puncher.analyze(false).await` would deadlock forever
             // here, blocking the entire SwarmActor event loop. The
-            // passive side's success signal is the firewall hook on
-            // the puncher's primary UDX stream firing when the punch
-            // probe lands — not a NAT classification gate.
+            // passive side's success signal is the firewall hook of one
+            // of its listening UDX streams firing when the client's
+            // stream lands — not a NAT classification gate.
         }
 
         if remote_hp.round > entry.round {
@@ -2341,6 +2355,9 @@ impl SwarmActor {
                 let id = msg.id;
                 let events = self.passive_hp_event_tx.clone();
                 tokio::spawn(async move {
+                    // With the abort timer gone, this ends the session
+                    // however the task ends, a panic included.
+                    let _end_session = AbortOnDrop { id, events };
                     let mut done_rx = done_rx;
                     let pool = SocketPool::new("0.0.0.0".into());
                     let begun = match UdxRuntime::new() {
@@ -2353,22 +2370,25 @@ impl SwarmActor {
                         },
                         Err(_) => Some(false),
                     };
-                    puncher.destroy();
                     // `done_rx` has completed, and must not be polled again.
                     let Some(begun) = begun else {
+                        puncher.destroy();
                         return;
                     };
+                    // A punch that began has destroyed its puncher at the end
+                    // of its probe loop, as Node's passive puncher does. One
+                    // that never began goes on answering the client's probes
+                    // until the handshake's deadline.
                     let end = if begun {
                         tokio::time::Instant::now() + PUNCH_END_GRACE
                     } else {
                         deadline
                     };
                     tokio::select! {
-                        _ = tokio::time::sleep_until(end) => {
-                            let _ = events.send(PassiveHolepunchEvent::Abort { id });
-                        }
+                        _ = tokio::time::sleep_until(end) => {}
                         _ = &mut done_rx => {}
                     }
+                    puncher.destroy();
                 });
             }
         }
