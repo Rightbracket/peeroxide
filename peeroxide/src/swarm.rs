@@ -1984,17 +1984,17 @@ impl SwarmActor {
         // A handshake we will reject anyway (no free slot, no UDX info) is
         // not worth a puncher socket or a sample; the already-connected check
         // needs the client's key, which Noise only yields after the reply is
-        // sent. Room is made first, by closing an older attempt whose peer
-        // has not connected, so one that finds none opens nothing. The client's
-        // own dial or punch counts against it here, as its key is not known
-        // yet, so the slot a handshake is refused for is never one it would
-        // take.
+        // sent. Before staging, room is made without the key, by closing an
+        // older attempt whose peer has not connected, so a handshake that
+        // finds none opens nothing. The client's own dial or punch counts
+        // against it there, so the slot it is refused for is never one it
+        // would take. Paths that stage nothing make room once the key is known.
         let can_accept = remote_payload
             .udx
             .as_ref()
             .is_some_and(|udx| u32::try_from(udx.id).is_ok());
-        let has_room = can_accept && self.make_room(None);
-        let holepunch_setup = if path == ServerPath::Holepunch && has_room {
+        let staging_room = path == ServerPath::Holepunch && can_accept && self.make_room(None);
+        let holepunch_setup = if staging_room {
             match self
                 .try_setup_passive_holepunch(
                     remote_payload.firewall,
@@ -2099,9 +2099,10 @@ impl SwarmActor {
         // A handshake we would reject (already connected, at max_peers, no
         // UDX info) neither takes up cache space nor keeps a staged
         // holepunch: that session would only be dropped when its punch landed.
-        // Only the already-connected check can still release one here.
-        let eligible = has_room
+        let eligible = can_accept
+            && (path != ServerPath::Holepunch || staging_room)
             && !self.connections.has(&remote_pk)
+            && (path == ServerPath::Holepunch || self.make_room(Some(&remote_pk)))
             && self.has_room_for(&remote_pk);
         let holepunch_setup = match holepunch_setup {
             Some(setup) if !eligible => {

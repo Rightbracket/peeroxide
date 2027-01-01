@@ -474,6 +474,93 @@ async fn a_handshake_that_cannot_be_staged_closes_no_attempt() {
     .await;
 }
 
+/// A handshake from a peer already connected is refused, and closes no
+/// other attempt on the way: the peer holds a slot already, so closing
+/// another's attempt would free nothing it could take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_already_connected_peer_closes_no_attempt() {
+    with_timeout("connected peer", 90, async {
+        let rt = UdxRuntime::new()?;
+        let (_, bs, _) = spawn(&rt, local_dht(vec![], false)).await?;
+        let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            let (_, node, _) = spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
+            node.bootstrapped().await?;
+            nodes.push(node);
+        }
+        let mut config = SwarmConfig::default();
+        config.dht = local_dht(bootstrap.clone(), false);
+        config.max_peers = 2;
+        let (_, server, mut server_conns) = spawn_swarm(config).await?;
+        let server_pk = server.key_pair().public_key;
+        let server_addr = Ipv4Peer { host: "127.0.0.1".into(), port: server.dht().local_port().await? };
+        server.join([0x5a; 32], { let mut o = JoinOpts::default(); o.client = false; o }).await?;
+        server.flush().await?;
+
+        let mut peer_config = SwarmConfig::default();
+        peer_config.dht = local_dht(bootstrap.clone(), false);
+        let (_, peer, _peer_conns) = spawn_swarm(peer_config).await?;
+        let peer_keys = peer.key_pair().clone();
+        let peer_pk = peer_keys.public_key;
+        peer.join([0x44; 32], JoinOpts::default()).await?;
+        peer.flush().await?;
+        server.join_peer(peer_pk).await?;
+        let _held = wait_for("the peer's connection", async || {
+            match tokio::time::timeout(Duration::from_millis(500), server_conns.recv()).await {
+                Ok(Some(conn)) if conn.remote_public_key() == &peer_pk => Some(conn),
+                _ => None,
+            }
+        })
+        .await?;
+
+        // An attempt whose client listens at the address it claims holds the
+        // other slot.
+        let (_, client, _) = spawn(&rt, local_dht(bootstrap, true)).await?;
+        client.bootstrapped().await?;
+        let socket = client.server_socket().await?.ok_or("client has no socket")?;
+        let dial_addr = std::net::SocketAddr::from(([127, 0, 0, 1], server_addr.port));
+        let stream_id = peeroxide_dht::hyperdht::alloc_stream_id();
+        let stream = rt.create_stream(stream_id).await?;
+        let mut payload = client_noise_payload();
+        payload.firewall = FIREWALL_OPEN;
+        payload.udx = Some(UdxInfo { version: 1, reusable_socket: true, id: u64::from(stream_id), seq: 0 });
+        let kp = KeyPair::generate();
+        let mut nw = NoiseWrap::new_initiator(
+            NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+            server_pk,
+        );
+        let request = Router::encode_client_handshake(nw.send(&payload)?, None, Some(server_addr.clone()))?;
+        let value = request_via(&client, server_pk, &server_addr, PEER_HANDSHAKE, request)
+            .await?
+            .ok_or("no reply")?;
+        let reply = nw.recv(&decode_handshake_from_bytes(&value)?.noise)?;
+        let server_stream_id = u32::try_from(reply.udx.ok_or("no udx info")?.id)?;
+        stream.connect(&socket, server_stream_id, dial_addr).await?;
+
+        // The connected peer handshakes again.
+        let mut nw = NoiseWrap::new_initiator(
+            NoiseKeypair { public_key: peer_keys.public_key, secret_key: peer_keys.secret_key },
+            server_pk,
+        );
+        let request = Router::encode_client_handshake(nw.send(&client_noise_payload())?, None, Some(server_addr.clone()))?;
+        let _ = request_via(&client, server_pk, &server_addr, PEER_HANDSHAKE, request).await;
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!stream.handle().is_closed(), "the other attempt is kept");
+
+        peer.destroy().await?;
+        server.destroy().await?;
+        client.destroy().await?;
+        for node in nodes {
+            let _ = node.destroy().await;
+        }
+        bs.destroy().await?;
+        Ok(())
+    })
+    .await;
+}
+
 /// A handshake refused for want of room starts no connection of any kind,
 /// though its client has a punch running already.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -507,7 +594,7 @@ async fn a_handshake_refused_for_room_starts_no_connection() {
     .await;
 }
 
-/// A peer found on a topic waits for a slot while the swarm is full, and
+/// A peer joined by its key waits for a slot while the swarm is full, and
 /// takes one freed for a new client before that client does, however often
 /// clients arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
