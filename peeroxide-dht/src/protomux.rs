@@ -85,6 +85,22 @@ const MAX_BUFFERED: usize = 32 * 1024;
 /// What a held message costs besides its payload.
 const PENDING_MESSAGE_OVERHEAD: usize = 32;
 
+/// How many bytes of messages a channel the app has not read may have
+/// queued before the mux closes it, unless [`MuxOptions::channel_budget`]
+/// says otherwise.
+pub const DEFAULT_CHANNEL_BUDGET: usize = 32 * 1024 * 1024;
+
+/// What a message queued for the app costs besides its payload: the event,
+/// its `Vec` header and the queue's own slot. A batch item of two bytes is
+/// queued as an event of about this size, which is why payload bytes alone
+/// would let a remote queue many times the budget.
+const QUEUED_MESSAGE_OVERHEAD: usize = 96;
+
+/// What a message queued for the app counts against a channel's budget.
+fn queued_size(payload_len: usize) -> usize {
+    payload_len.saturating_add(QUEUED_MESSAGE_OVERHEAD)
+}
+
 /// What an open waiting for a pair costs besides its protocol, id and
 /// handshake.
 const OPEN_OVERHEAD: usize = 128;
@@ -525,6 +541,41 @@ pub enum ChannelEvent {
     },
 }
 
+/// Settings for a [`Mux`], for [`Mux::with_options`].
+///
+/// [`Mux::new`] uses [`MuxOptions::default`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct MuxOptions {
+    /// How many bytes of messages, each counted with a fixed overhead, a
+    /// channel may have queued for the app before the mux closes that
+    /// channel, and only that channel. `None` sets no limit. A channel whose
+    /// app reads keeps far below it. Defaults to
+    /// [`DEFAULT_CHANNEL_BUDGET`].
+    pub channel_budget: Option<usize>,
+}
+
+impl MuxOptions {
+    /// The default settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the per-channel budget; `None` removes the limit.
+    pub fn channel_budget(mut self, budget: Option<usize>) -> Self {
+        self.channel_budget = budget;
+        self
+    }
+}
+
+impl Default for MuxOptions {
+    fn default() -> Self {
+        Self {
+            channel_budget: Some(DEFAULT_CHANNEL_BUDGET),
+        }
+    }
+}
+
 /// Internal commands from handles to the Protomux actor.
 enum MuxCommand {
     CreateChannel {
@@ -565,6 +616,9 @@ struct ChannelHandle {
     /// had the id is not let reach a later one.
     generation: u64,
     event_rx: mpsc::UnboundedReceiver<ChannelEvent>,
+    /// What the channel has queued, as [`queued_size`]; the app's reads
+    /// take it off.
+    queued: Arc<AtomicUsize>,
 }
 
 // ── Channel ──────────────────────────────────────────────────────────────────
@@ -581,11 +635,19 @@ pub struct Channel {
     id: Option<Vec<u8>>,
     cmd_tx: mpsc::UnboundedSender<MuxCommand>,
     event_rx: mpsc::UnboundedReceiver<ChannelEvent>,
+    queued: Arc<AtomicUsize>,
     opened: bool,
     closed: bool,
 }
 
 impl Channel {
+    fn take(&self, event: Option<ChannelEvent>) -> Option<ChannelEvent> {
+        if let Some(ChannelEvent::Message { data, .. }) = &event {
+            self.queued.fetch_sub(queued_size(data.len()), Ordering::Relaxed);
+        }
+        event
+    }
+
     /// The local channel ID (1-indexed).
     pub fn local_id(&self) -> u32 {
         self.local_id
@@ -627,9 +689,13 @@ impl Channel {
 
     /// Receive the next event on this channel.
     ///
-    /// Returns `None` when the channel or stream has been closed.
+    /// Returns `None` when the channel or stream has been closed. A channel
+    /// whose messages go unread past the mux's per-channel budget
+    /// ([`MuxOptions::channel_budget`]) is closed by the mux: what was queued
+    /// is still returned, then [`ChannelEvent::Closed`].
     pub async fn recv(&mut self) -> Option<ChannelEvent> {
-        self.event_rx.recv().await
+        let event = self.event_rx.recv().await;
+        self.take(event)
     }
 
     /// Wait until the channel is fully opened (both sides exchanged Open).
@@ -640,7 +706,8 @@ impl Channel {
             return Ok(None);
         }
         loop {
-            match self.event_rx.recv().await {
+            let event = self.event_rx.recv().await;
+            match self.take(event) {
                 Some(ChannelEvent::Opened { handshake }) => {
                     self.opened = true;
                     return Ok(handshake);
@@ -704,11 +771,20 @@ impl Mux {
     /// let channel = mux.create_channel("my-protocol", None, None).await?;
     /// ```
     pub fn new<S: FramedStream>(stream: S) -> (Self, impl std::future::Future<Output = ()> + Send) {
+        Self::with_options(stream, MuxOptions::default())
+    }
+
+    /// As [`Self::new`], with the given [`MuxOptions`].
+    pub fn with_options<S: FramedStream>(
+        stream: S,
+        options: MuxOptions,
+    ) -> (Self, impl std::future::Future<Output = ()> + Send) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let budget = options.channel_budget;
         let task = async move {
             match stream.into_framed_halves() {
-                Ok(halves) => run_split_mux(halves, cmd_rx).await,
-                Err(stream) => run_mux(stream, cmd_rx).await,
+                Ok(halves) => run_split_mux(halves, cmd_rx, budget).await,
+                Err(stream) => run_mux(stream, cmd_rx, budget).await,
             }
         };
         (Self { cmd_tx }, task)
@@ -769,6 +845,7 @@ impl Mux {
             id,
             cmd_tx: self.cmd_tx.clone(),
             event_rx: handle.event_rx,
+            queued: handle.queued,
             opened: false,
             closed: false,
         })
@@ -908,6 +985,7 @@ struct LocalChannel {
     /// The remote's id for the channel, once it has answered our open.
     remote_id: Option<u32>,
     event_tx: mpsc::UnboundedSender<ChannelEvent>,
+    queued: Arc<AtomicUsize>,
     opened: bool,
     closed: bool,
 }
@@ -1006,6 +1084,8 @@ struct MuxState {
     batch_rest: Option<BatchRest>,
     /// The bytes of replies queued and not yet written.
     unsent_replies: Arc<AtomicUsize>,
+    /// What a channel may have queued for its app, or no limit.
+    channel_budget: Option<usize>,
 }
 
 impl MuxState {
@@ -1029,6 +1109,7 @@ impl MuxState {
             pairings: HashMap::new(),
             batch_rest: None,
             unsent_replies: Arc::new(AtomicUsize::new(0)),
+            channel_budget: Some(DEFAULT_CHANNEL_BUDGET),
         }
     }
 
@@ -1120,8 +1201,13 @@ async fn sleep_until_due(timer: std::pin::Pin<&mut tokio::time::Sleep>, deadline
 }
 
 /// Drive the Protomux. This future must be spawned.
-async fn run_mux<S: FramedStream>(mut stream: S, mut cmd_rx: mpsc::UnboundedReceiver<MuxCommand>) {
+async fn run_mux<S: FramedStream>(
+    mut stream: S,
+    mut cmd_rx: mpsc::UnboundedReceiver<MuxCommand>,
+    channel_budget: Option<usize>,
+) {
     let mut state = MuxState::new();
+    state.channel_budget = channel_budget;
     let mut write_queue = WriteQueue::new();
     // Made at the start, so that a runtime without a timer fails here and
     // not on a remote's open.
@@ -1223,7 +1309,11 @@ type ReadAhead = (std::io::Result<Option<Vec<u8>>>, Option<tokio::sync::OwnedSem
 /// The reader and the writer each run on their own, so the mux goes on
 /// reading while a write waits for the remote to make room, and a read is
 /// never cancelled part way through a frame.
-async fn run_split_mux(halves: FramedHalves, cmd_rx: mpsc::UnboundedReceiver<MuxCommand>) {
+async fn run_split_mux(
+    halves: FramedHalves,
+    cmd_rx: mpsc::UnboundedReceiver<MuxCommand>,
+    channel_budget: Option<usize>,
+) {
     let FramedHalves { mut read, mut write } = halves;
     let (incoming_tx, incoming_rx) = mpsc::channel(FRAMES_READ_AHEAD);
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Outgoing>();
@@ -1274,7 +1364,14 @@ async fn run_split_mux(halves: FramedHalves, cmd_rx: mpsc::UnboundedReceiver<Mux
             }
         }
     };
-    let mux = split_mux_state(cmd_rx, incoming_rx, outgoing_tx, write_failed_rx, unsent_replies);
+    let mux = split_mux_state(
+        cmd_rx,
+        incoming_rx,
+        outgoing_tx,
+        write_failed_rx,
+        unsent_replies,
+        channel_budget,
+    );
     tokio::pin!(reader, writer, mux);
 
     let mut written = false;
@@ -1302,9 +1399,11 @@ async fn split_mux_state(
     outgoing_tx: mpsc::UnboundedSender<Outgoing>,
     mut write_failed_rx: oneshot::Receiver<std::io::Error>,
     unsent_replies: Arc<AtomicUsize>,
+    channel_budget: Option<usize>,
 ) -> bool {
     let mut state = MuxState::new();
     state.unsent_replies = unsent_replies;
+    state.channel_budget = channel_budget;
     let mut write_queue = WriteQueue::new();
     let mut writer_done = false;
     // Made at the start, so that a runtime without a timer fails here and
@@ -1514,11 +1613,13 @@ fn open_local_channel(
     state.next_generation += 1;
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
 
     state.local[internal_id as usize] = Some(LocalChannel {
         generation,
         remote_id: waiting,
         event_tx: event_tx.clone(),
+        queued: queued.clone(),
         opened: waiting.is_some(),
         closed: false,
     });
@@ -1543,6 +1644,7 @@ fn open_local_channel(
 
         let _ = event_tx.send(ChannelEvent::Opened { handshake: remote_hs });
         for (msg_type, data) in pending {
+            queued.fetch_add(queued_size(data.len()), Ordering::Relaxed);
             let _ = event_tx.send(ChannelEvent::Message {
                 message_type: msg_type as u32,
                 data,
@@ -1564,6 +1666,7 @@ fn open_local_channel(
         local_id: local_id_wire,
         generation,
         event_rx,
+        queued,
     })
 }
 
@@ -1716,7 +1819,7 @@ fn handle_incoming_frame(
             payload,
         } => {
             if let Ok(channel_id) = u32::try_from(channel_id) {
-                dispatch_message(state, channel_id, message_type, &payload);
+                dispatch_message(state, write_queue, channel_id, message_type, &payload);
             }
             Ok(())
         }
@@ -2006,20 +2109,41 @@ fn handle_remote_reject(state: &mut MuxState, remote_id: u64) {
     state.free_ids.push(internal_id);
 }
 
-fn dispatch_message(state: &mut MuxState, remote_id: u32, message_type: u64, payload: &[u8]) {
+fn dispatch_message(
+    state: &mut MuxState,
+    write_queue: &mut WriteQueue,
+    remote_id: u32,
+    message_type: u64,
+    payload: &[u8],
+) {
     let Some(rc) = state.remote.get_mut(&remote_id) else {
         return;
     };
 
     if let Some(local_id) = rc.local_id {
-        if let Some(ch) = state.local.get(local_id as usize).and_then(|c| c.as_ref()) {
-            if ch.opened && !ch.closed {
-                let _ = ch.event_tx.send(ChannelEvent::Message {
-                    message_type: message_type as u32,
-                    data: payload.to_vec(),
-                });
-            }
+        let Some(ch) = state.local.get(local_id as usize).and_then(|c| c.as_ref()) else {
+            return;
+        };
+        if !ch.opened || ch.closed {
+            return;
         }
+        let queued = ch
+            .queued
+            .fetch_add(queued_size(payload.len()), Ordering::Relaxed)
+            .saturating_add(queued_size(payload.len()));
+        if state.channel_budget.is_some_and(|budget| queued > budget) {
+            // Only this channel: a pause of the whole mux would stall the
+            // channels whose apps do read. The remote is told as for any
+            // close, and what it sends after is dropped.
+            debug!(local_id, queued, "channel over its budget of unread messages, closing it");
+            let (wire_id, generation) = (local_id + 1, ch.generation);
+            close_channel_internal(state, write_queue, wire_id, generation);
+            return;
+        }
+        let _ = ch.event_tx.send(ChannelEvent::Message {
+            message_type: message_type as u32,
+            data: payload.to_vec(),
+        });
         return;
     }
 
@@ -2058,7 +2182,7 @@ fn dispatch_batch_item(
     let mut s = State::from_buffer(data);
     let message_type = c::decode_uint(&mut s)?;
     if let Ok(channel_id) = u32::try_from(channel_id) {
-        dispatch_message(state, channel_id, message_type, &s.buffer[s.start..s.end]);
+        dispatch_message(state, write_queue, channel_id, message_type, &s.buffer[s.start..s.end]);
     }
     Ok(())
 }
@@ -2659,6 +2783,171 @@ mod tests {
         // The remote may open the id again.
         open(&mut state, &mut queue, 1, "p");
         assert_eq!(state.unclaimed_count, 1);
+    }
+
+    // Issue #62 item 4: a remote must not make a channel hold unread
+    // messages without limit, and only that channel is closed.
+    #[test]
+    fn a_channel_over_its_budget_of_unread_messages_is_closed_and_no_other() {
+        let mut state = MuxState::new();
+        state.channel_budget = Some(10 * queued_size(2));
+        let mut queue = WriteQueue::new();
+        open(&mut state, &mut queue, 1, "flooded");
+        open(&mut state, &mut queue, 2, "other");
+        let mut flooded = create(&mut state, &mut queue, "flooded");
+        let mut other = create(&mut state, &mut queue, "other");
+        queue.clear();
+
+        for _ in 0..10 {
+            handle(&mut state, &mut queue, &encode_message(1, 0, b"hi")).unwrap();
+        }
+        assert!(queue.is_empty(), "closed before its budget was passed");
+        assert_eq!(flooded.queued.load(Ordering::Relaxed), 10 * queued_size(2));
+
+        handle(&mut state, &mut queue, &encode_message(1, 0, b"hi")).unwrap();
+        assert_eq!(last_frame(&mut queue), Some(encode_close(1)));
+        assert!(state.local[0].is_none(), "the flooded channel is gone");
+
+        let mut events = Vec::new();
+        while let Ok(event) = flooded.event_rx.try_recv() {
+            events.push(event);
+        }
+        assert!(matches!(events.first(), Some(ChannelEvent::Opened { .. })));
+        assert_eq!(
+            events.iter().filter(|e| matches!(e, ChannelEvent::Message { .. })).count(),
+            10
+        );
+        assert!(matches!(events.last(), Some(ChannelEvent::Closed { is_remote: false })));
+
+        // What the remote sends after the close is dropped, and the other
+        // channel goes on.
+        handle(&mut state, &mut queue, &encode_message(1, 0, b"hi")).unwrap();
+        assert!(queue.is_empty());
+        handle(&mut state, &mut queue, &encode_message(2, 0, b"still here")).unwrap();
+        assert!(matches!(other.event_rx.try_recv(), Ok(ChannelEvent::Opened { .. })));
+        assert!(matches!(
+            other.event_rx.try_recv(),
+            Ok(ChannelEvent::Message { data, .. }) if data == b"still here"
+        ));
+    }
+
+    #[test]
+    fn a_batch_of_tiny_items_counts_each_items_overhead_against_the_budget() {
+        let mut state = MuxState::new();
+        state.channel_budget = Some(1000);
+        let mut queue = WriteQueue::new();
+        open(&mut state, &mut queue, 1, "p");
+        let _ch = create(&mut state, &mut queue, "p");
+        queue.clear();
+
+        // 1000 bytes of payload would be 500 two-byte items; at their
+        // real cost of queued_size(2) each, the eleventh is over.
+        let items: Vec<(u64, Vec<u8>)> = (0..11).map(|_| (1, vec![0u8, b'h'])).collect();
+        let batch: Vec<(u64, Vec<u8>)> = items;
+        handle(&mut state, &mut queue, &encode_batch(&batch)).unwrap();
+        assert_eq!(last_frame(&mut queue), Some(encode_close(1)));
+    }
+
+    #[test]
+    fn with_no_budget_a_channel_queues_without_limit() {
+        let mut state = MuxState::new();
+        state.channel_budget = None;
+        let mut queue = WriteQueue::new();
+        open(&mut state, &mut queue, 1, "p");
+        let ch = create(&mut state, &mut queue, "p");
+        queue.clear();
+        let payload = vec![0u8; 64 * 1024];
+        for _ in 0..(DEFAULT_CHANNEL_BUDGET / payload.len() + 2) {
+            handle(&mut state, &mut queue, &encode_message(1, 0, &payload)).unwrap();
+        }
+        assert!(queue.is_empty());
+        assert!(ch.queued.load(Ordering::Relaxed) > DEFAULT_CHANNEL_BUDGET);
+    }
+
+    #[test]
+    fn a_mux_gets_a_budget_of_32_mib_per_channel_unless_told_otherwise() {
+        assert_eq!(DEFAULT_CHANNEL_BUDGET, 32 * 1024 * 1024);
+        assert_eq!(MuxOptions::default().channel_budget, Some(32 * 1024 * 1024));
+        assert_eq!(MuxOptions::new().channel_budget(None).channel_budget, None);
+        assert_eq!(MuxState::new().channel_budget, Some(32 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn a_remote_flooding_an_unread_channel_loses_it_while_another_channel_works() {
+        let (stream_a, stream_b) = mem_pair();
+        let (mux_a, run_a) = Mux::with_options(stream_a, MuxOptions::new());
+        let (mux_b, run_b) =
+            Mux::with_options(stream_b, MuxOptions::new().channel_budget(Some(50 * queued_size(2))));
+        tokio::spawn(run_a);
+        tokio::spawn(run_b);
+
+        let mut flood_a = mux_a.create_channel("flood", None, None).await.unwrap();
+        let mut flood_b = mux_b.create_channel("flood", None, None).await.unwrap();
+        let mut ok_a = mux_a.create_channel("ok", None, None).await.unwrap();
+        let mut ok_b = mux_b.create_channel("ok", None, None).await.unwrap();
+        for ch in [&mut flood_a, &mut flood_b, &mut ok_a, &mut ok_b] {
+            ch.wait_opened().await.unwrap();
+        }
+
+        for _ in 0..200 {
+            flood_a.send(0, b"hi").unwrap();
+        }
+        ok_a.send(0, b"ping").unwrap();
+
+        // B's app reads `ok` only; `flood` is not read.
+        assert_eq!(message(&mut ok_b).await, b"ping");
+        ok_b.send(0, b"pong").unwrap();
+        assert_eq!(message(&mut ok_a).await, b"pong");
+
+        // The remote is told, and is no longer able to send on it.
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match flood_a.recv().await {
+                    Some(ChannelEvent::Closed { .. }) | None => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the flooded channel was not closed toward the remote");
+
+        // B's app now reads what was queued, then finds the channel closed.
+        let mut read = 0;
+        while let Some(ChannelEvent::Message { .. }) = flood_b.recv().await {
+            read += 1;
+        }
+        assert!((40..=50).contains(&read), "read {read}");
+        assert!(flood_b.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_app_that_reads_gets_far_more_than_the_budget_without_losing_its_channel() {
+        let (stream_a, stream_b) = mem_pair();
+        let (mux_a, run_a) = Mux::new(stream_a);
+        let (mux_b, run_b) =
+            Mux::with_options(stream_b, MuxOptions::new().channel_budget(Some(50 * queued_size(2))));
+        tokio::spawn(run_a);
+        tokio::spawn(run_b);
+        let mut a = mux_a.create_channel("p", None, None).await.unwrap();
+        let mut b = mux_b.create_channel("p", None, None).await.unwrap();
+        a.wait_opened().await.unwrap();
+        b.wait_opened().await.unwrap();
+
+        // A hundred times the budget's worth of messages.
+        let total: u32 = 5000;
+        let sender = tokio::spawn(async move {
+            for i in 0..total {
+                a.send(0, &(i as u16).to_be_bytes()).unwrap();
+                if i % 20 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            a
+        });
+        for i in 0..total {
+            assert_eq!(message(&mut b).await, (i as u16).to_be_bytes());
+        }
+        let _a = sender.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
