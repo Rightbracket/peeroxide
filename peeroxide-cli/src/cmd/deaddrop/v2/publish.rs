@@ -543,13 +543,12 @@ async fn enqueue_root(queue: &WorkQueue, tree: &BuiltTree, lane: Lane, op: &Oper
         .await;
 }
 
-/// Per-peer state tracked by the need-watcher. Dedups by value-hash so a
-/// receiver's 10-minute keepalive republish (identical content, bumped
-/// seq) doesn't trigger a duplicate service.
+/// Per-peer state tracked by the need-watcher. Dedups by the need-list's seq
+/// alone: every receiver raises it on each publish, and a receiver that asks
+/// again for an unchanged missing set (the encoding carries no nonce, for
+/// 0.3.6 compatibility) is told apart only by it.
 #[derive(Default)]
 struct PeerState {
-    /// Hash of the last value bytes we serviced (or empty-marker for done).
-    last_value_hash: Option<[u8; 32]>,
     /// True once we've observed the empty-need-list "done" sentinel; we
     /// stop fetching from this peer thereafter.
     completed: bool,
@@ -558,30 +557,19 @@ struct PeerState {
 }
 
 impl PeerState {
-    /// Whether a need-list read is the record already serviced. The receiver
-    /// publishes an unchanged missing set under a higher seq when it asks
-    /// again (the encoding carries no nonce, for 0.3.6 compatibility), so an
-    /// equal value with a newer seq is a new request. A 0.3.6 receiver also
-    /// raises the seq on its 600 s keepalive; serving that again republishes
-    /// chunks it still lacks.
-    fn is_repeat(&self, value_hash: [u8; 32], seq: u64) -> bool {
-        self.last_value_hash == Some(value_hash) && self.last_seq.is_none_or(|last| seq <= last)
+    /// Whether a need-list read is one already serviced. `mutable_get`
+    /// returns the first valid reply, not the newest, so an older seq can
+    /// come back and must not be served again or move `last_seq` back. A
+    /// 0.3.6 receiver also raises the seq on its 600 s keepalive; serving
+    /// that again republishes chunks it still lacks.
+    fn is_repeat(&self, seq: u64) -> bool {
+        self.last_seq.is_some_and(|last| seq <= last)
     }
 }
 
-fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let out = h.finalize();
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    arr
-}
-
 /// Background task: poll the need topic and enqueue chunks as receivers
-/// request them. Dedups by per-peer value hash so identical keepalive
-/// republishes from the receiver cost only a single `mutable_get`.
+/// request them. Dedups by per-peer seq, so the same record read again on a
+/// later poll costs only a `mutable_get`.
 async fn run_need_watcher(
     handle: HyperDhtHandle,
     tree: Arc<BuiltTree>,
@@ -630,10 +618,7 @@ async fn run_need_watcher(
                                 continue;
                             }
                         };
-                        let value_hash = hash_bytes(&mv.value);
-                        if entry.is_repeat(value_hash, mv.seq) {
-                            // Same content and seq as last time we serviced:
-                            // the same record read again. Skip.
+                        if entry.is_repeat(mv.seq) {
                             continue;
                         }
                         let entries = match decode_need_list(&mv.value) {
@@ -648,7 +633,6 @@ async fn run_need_watcher(
                         };
                         if entries.is_empty() {
                             entry.completed = true;
-                            entry.last_value_hash = Some(value_hash);
                             entry.last_seq = Some(mv.seq);
                             eprintln!(
                                 "  need-list peer {} signaled done",
@@ -687,10 +671,8 @@ async fn run_need_watcher(
                         .await;
                         // Mark as serviced on enqueue (not completion) — a
                         // failed put causes AIMD shrink, the receiver
-                        // times out and publishes a fresh seq with the
-                        // still-missing set, which we'll see as a new
-                        // value hash and service again.
-                        entry.last_value_hash = Some(value_hash);
+                        // times out and publishes the still-missing set
+                        // under a newer seq, which we service again.
                         entry.last_seq = Some(mv.seq);
                         tokio::select! {
                             _ = shutdown.cancelled() => return,
@@ -1099,21 +1081,18 @@ pub async fn run_put(args: &PutArgs, cfg: &ResolvedConfig) -> i32 {
 mod tests {
     use super::*;
 
-    /// Issue #76: a need-list with the value already served but a newer seq
-    /// is a repeat request and must be served; the same record is not.
+    /// Issue #76: a need-list with a newer seq than the last served is a new
+    /// request, even for an unchanged missing set; the same record or an
+    /// older one read again is not.
     #[test]
-    fn need_list_is_a_repeat_only_when_value_and_seq_are_served_ones() {
-        let value = hash_bytes(&[0x02, 0x01, 0x00, 2, 0, 0, 0, 3, 0, 0, 0]);
-        let other = hash_bytes(&[0x02, 0x00, 0x00]);
+    fn need_list_is_a_repeat_only_when_its_seq_is_not_newer() {
         let served = PeerState {
-            last_value_hash: Some(value),
             completed: false,
             last_seq: Some(4),
         };
-        assert!(served.is_repeat(value, 4), "same record read again");
-        assert!(served.is_repeat(value, 3), "stale copy of an older seq");
-        assert!(!served.is_repeat(value, 5), "same set asked again under seq 5");
-        assert!(!served.is_repeat(other, 4), "different missing set");
-        assert!(!PeerState::default().is_repeat(value, 1), "first request");
+        assert!(served.is_repeat(4), "same record read again");
+        assert!(served.is_repeat(3), "stale copy of an older seq");
+        assert!(!served.is_repeat(5), "same set asked again under seq 5");
+        assert!(!PeerState::default().is_repeat(1), "first request");
     }
 }

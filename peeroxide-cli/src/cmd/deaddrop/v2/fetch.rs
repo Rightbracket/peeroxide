@@ -57,6 +57,10 @@ struct FailedIndex {
 /// how long a get waits on a sender that never answers.
 const MAX_NEED_ROUNDS_WITHOUT_PROGRESS: u32 = 3;
 
+/// Time past the no-progress window before it closes: a fetch's last DHT
+/// query starts at the fetch's own deadline and takes a whole query to end.
+const NO_PROGRESS_GRACE: Duration = Duration::from_secs(30);
+
 /// Per-data-position state. Drives need-list publishing: only `Failed`
 /// positions are advertised, so the sender is not asked to re-publish
 /// chunks the receiver hasn't actually attempted yet.
@@ -399,9 +403,11 @@ pub async fn get_from_root(
     // 4. BFS fetch.
     //
     // `chunk_timeout` is a *sliding* no-progress window: if no chunk has been
-    // successfully decoded for this long, the operation aborts. It's *not* a
-    // wall-clock budget for the whole download — a steady-progressing fetch
-    // can run as long as it needs to.
+    // successfully decoded, and no need-list round has been published, for
+    // this long, the operation aborts. It's *not* a wall-clock budget for
+    // the whole download — a steady-progressing fetch can run as long as it
+    // needs to, and up to `MAX_NEED_ROUNDS_WITHOUT_PROGRESS` need-list
+    // rounds each restart the window.
     //
     // Per-fetch-task deadlines are anchored at spawn time (see
     // `schedule_children_from_index`), so each individual `mutable_get` /
@@ -409,7 +415,8 @@ pub async fn get_from_root(
     // chunk. Combined with the outer sliding window, this gives:
     //   - Any single chunk: up to chunk_timeout from when its task started.
     //   - Whole operation: aborts only when no progress is being made
-    //     anywhere for chunk_timeout.
+    //     anywhere for chunk_timeout (plus `NO_PROGRESS_GRACE`), after the
+    //     need-list rounds have run.
     let chunk_timeout = Duration::from_secs(args.timeout);
     let sem = Arc::new(Semaphore::new(PARALLEL_FETCH_CAP));
     let mut tasks: JoinSet<TaskOutcome> = JoinSet::new();
@@ -453,23 +460,25 @@ pub async fn get_from_root(
     // `chunk_timeout` seconds.
     let mut last_progress_at = tokio::time::Instant::now();
 
-    // Index chunks whose fetch failed; retried by the need-list cycle.
+    // Index chunks and data positions whose fetch failed; retried by the
+    // need-list cycle. `failed_data` counts the `Failed` entries of
+    // `chunk_states` so the loop need not scan them on every pass.
     let mut failed_indexes: Vec<FailedIndex> = Vec::new();
-    // Need-list rounds since a chunk last decoded. While a round's retries
-    // are running, their own `chunk_timeout` deadlines bound the wait and
-    // this count bounds the rounds, so the sliding window is not applied.
+    let mut failed_data: usize = 0;
+    // Need-list rounds since a chunk last decoded; capped at
+    // `MAX_NEED_ROUNDS_WITHOUT_PROGRESS`. A round also restarts the
+    // no-progress window, so the window never ends a get that is still
+    // asking the sender.
     let mut rounds_without_progress: u32 = 0;
+    let mut last_round_at = tokio::time::Instant::now();
 
     // 6. Drain results.
     let mut had_error = false;
     loop {
         // A failed chunk keeps the loop alive even with no task running: the
-        // need-list cycle below re-spawns it.
+        // need-list cycle below re-spawns it, until the round cap.
         let retry_pending = rounds_without_progress < MAX_NEED_ROUNDS_WITHOUT_PROGRESS
-            && (!failed_indexes.is_empty()
-                || chunk_states
-                    .iter()
-                    .any(|s| matches!(s, ChunkState::Failed { .. })));
+            && (failed_data > 0 || !failed_indexes.is_empty());
         if tasks.is_empty() && !retry_pending {
             break;
         }
@@ -588,6 +597,7 @@ pub async fn get_from_root(
                         {
                             chunk_states[position as usize] =
                                 ChunkState::Failed { address };
+                            failed_data += 1;
                         }
                     }
                 },
@@ -603,19 +613,20 @@ pub async fn get_from_root(
         // 20s cadence is a batching window so a burst of failures gets
         // coalesced into one need-list update; when the last task has just
         // failed nothing else could trigger a cycle, so it runs at once.
-        if tasks.is_empty()
-            || tokio::time::Instant::now() - last_need_publish >= need_publish_interval
-        {
-            let failed_data: Vec<u32> = chunk_states
-                .iter()
-                .enumerate()
-                .filter_map(|(p, s)| match s {
-                    ChunkState::Failed { .. } => Some(p as u32),
-                    _ => None,
-                })
-                .collect();
-            if !failed_data.is_empty() || !failed_indexes.is_empty() {
-                let mut entries = coalesce_missing_ranges(&failed_data);
+        let round_allowed = rounds_without_progress < MAX_NEED_ROUNDS_WITHOUT_PROGRESS
+            && (failed_data > 0 || !failed_indexes.is_empty());
+        let cycle_due = tokio::time::Instant::now() - last_need_publish >= need_publish_interval;
+        if round_allowed && (tasks.is_empty() || cycle_due) {
+            {
+                let failed_positions: Vec<u32> = chunk_states
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(p, s)| match s {
+                        ChunkState::Failed { .. } => Some(p as u32),
+                        _ => None,
+                    })
+                    .collect();
+                let mut entries = coalesce_missing_ranges(&failed_positions);
                 entries.extend(
                     failed_indexes
                         .iter()
@@ -631,6 +642,8 @@ pub async fn get_from_root(
                     .mutable_put(&need_kp, &encode_need_list(&entries), need_seq)
                     .await;
                 rounds_without_progress += 1;
+                last_round_at = tokio::time::Instant::now();
+                failed_data = 0;
                 // Re-spawn the failed fetches: with the need-list now
                 // published, the sender will republish the missing chunks,
                 // and the new task gets a fresh chunk_timeout window to
@@ -667,14 +680,20 @@ pub async fn get_from_root(
                     }
                 }
             }
+        }
+        if cycle_due {
             last_need_publish = tokio::time::Instant::now();
         }
 
-        // Sliding-window timeout: abort only if no chunk has decoded in
-        // the last `chunk_timeout` seconds. Steady-progressing downloads
-        // can run as long as they need.
-        if rounds_without_progress == 0
-            && tokio::time::Instant::now() - last_progress_at >= chunk_timeout
+        // Sliding-window timeout: abort only if no chunk has decoded and no
+        // need-list round has been published in the last `chunk_timeout`
+        // seconds. Steady-progressing downloads can run as long as they
+        // need. The grace covers a fetch whose last DHT query starts at its
+        // own deadline, which is when the window would otherwise close
+        // ahead of its failure and the round that retries it.
+        let window_start = last_progress_at.max(last_round_at);
+        if !round_allowed
+            && tokio::time::Instant::now() - window_start >= chunk_timeout + NO_PROGRESS_GRACE
         {
             eprintln!(
                 "error: no progress for {}s; aborting",
@@ -1127,6 +1146,19 @@ mod tests {
         let (code, out) = get_with_withheld(&file, Withheld::Data(2), 2, 4).await;
         assert_eq!(code, 0, "the second need-list should bring the chunk back");
         assert_eq!(out.as_deref(), Some(file.as_slice()));
+    }
+
+    /// Issue #76 review: a get whose missing chunk no sender ever
+    /// republishes gives up after the need-list rounds instead of asking for
+    /// ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn get_ends_with_an_error_when_nobody_answers_the_need_list() {
+        let file = drop_of(5);
+        let started = tokio::time::Instant::now();
+        let (code, out) = get_with_withheld(&file, Withheld::Data(2), u64::MAX, 2).await;
+        assert_eq!(code, 1);
+        assert_eq!(out, None, "an incomplete output must not be left behind");
+        assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
     }
 
     /// Issue #76: a failed index chunk is retried through the need-list
