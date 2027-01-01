@@ -93,8 +93,8 @@ pub struct Holepuncher {
     /// [`Self::limit_random_punches`] has bound it.
     random_gate: Option<RandomPunchGate>,
     /// Held from the moment a randomized punch is admitted until the probe
-    /// loops end, the puncher is destroyed or dropped, or the `punch` future
-    /// holding it is dropped.
+    /// loops end, the punch turns out consistent, the puncher is destroyed or
+    /// dropped, or the `punch` future holding it is dropped.
     random_permit: PermitSlot,
 }
 
@@ -345,6 +345,11 @@ impl Holepuncher {
         let verified = self.first_verified_address();
 
         if local == FIREWALL_CONSISTENT && remote == FIREWALL_CONSISTENT {
+            // Not a randomized punch. A slot reserved while the pair looked
+            // randomized (a dial's, before the remote's final reply said
+            // consistent) frees now, with no interval, since no randomized
+            // punch ran; Node counts a punch only once it is randomized.
+            self.random_permit.release();
             self.consistent_probe().await;
             return true;
         }
@@ -1135,6 +1140,43 @@ mod random_punch_limit_tests {
         }
         assert!(gate.try_acquire().is_some(), "slot freed by the cancellation");
         drop(puncher);
+    }
+
+    /// A dial takes the node's slot while the remote looks randomized; when
+    /// the remote's final reply says consistent, the punch is a consistent
+    /// one, which must not hold the slot through its probe.
+    #[tokio::test]
+    async fn a_consistent_punch_frees_a_slot_reserved_for_a_randomized_one() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let gate = RandomPunchGate::with_interval(Duration::from_secs(20));
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(&pool, &runtime, true, true, FIREWALL_RANDOM, event_tx)
+            .await
+            .expect("puncher");
+        puncher.random_gate = Some(gate.clone());
+        puncher.nat.firewall = FIREWALL_CONSISTENT;
+        assert!(puncher.reserve_random_punch());
+        assert!(gate.try_acquire().is_none(), "slot reserved");
+
+        puncher.update_remote(
+            true,
+            FIREWALL_CONSISTENT,
+            &[Ipv4Peer { host: "192.0.2.1".into(), port: 9 }],
+            Some("192.0.2.1"),
+        );
+        let punch = puncher.punch(&pool, &runtime);
+        tokio::pin!(punch);
+        tokio::select! {
+            _ = &mut punch => panic!("the consistent probe runs for about 10 s"),
+            _ = sleep(Duration::from_millis(100)) => {
+                assert!(
+                    gate.try_acquire().is_some(),
+                    "the slot is free, with no interval, while the consistent probe runs"
+                );
+            }
+        }
     }
 
     /// An address the probe loops cannot send to neither takes the slot nor
