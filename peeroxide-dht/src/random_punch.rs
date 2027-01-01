@@ -54,6 +54,12 @@ impl RandomPunchGate {
             started: false,
         })
     }
+
+    /// Record that the last punch that ran ended at `at`.
+    #[cfg(test)]
+    pub(crate) fn set_last_ended(&self, at: Instant) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_ended = Some(at);
+    }
 }
 
 /// Holds the slot until dropped. The interval runs from the end of a punch
