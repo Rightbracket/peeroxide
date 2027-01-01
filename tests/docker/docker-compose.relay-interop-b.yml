@@ -53,6 +53,7 @@ services:
     environment:
       - GATEWAY_IP=10.0.2.1
       - FORCE_RELAY_PUBKEY=df521e9451e3bb401805fcc0e075da39252a1c7da1d38dc0b32e313d37e308fe
+      - FORCE_RELAY_ADDR=172.30.0.40:49737
       - NAT_TEST_TOPIC=6e6f64656e6f64656e6f64656e6f64656e6f64656e6f64656e6f64656e6f6465
       - RECEIVER_SETTLE_SECONDS=40
     command: ["bash", "/app/scripts/run-node-peer.sh", "receiver"]

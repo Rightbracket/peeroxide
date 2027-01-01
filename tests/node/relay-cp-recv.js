@@ -8,17 +8,34 @@
 // Usage:
 //   node relay-cp-recv.js <topic-hex> <dest-file>
 //     [--bootstrap host:port ...] [--relay-through <pubkey-hex>]
-//     [--timeout-ms N]
+//     [--relay-host <ip>] [--timeout-ms N]
 //
-// See relay-cp-send.js for --relay-through semantics.
+// See relay-cp-send.js for --relay-through semantics. With --relay-host,
+// the run fails unless the stream that carried the file ends on that host,
+// the relay's own address.
 
 const fs = require('fs')
 const Hyperswarm = require('hyperswarm')
 const DHT = require('hyperdht')
 const b4a = require('b4a')
 
+// hyperdht keeps holepunching beside a relayThrough connection and moves the
+// stream onto the punched path once the punch connects (lib/connect.js), so a
+// punch that gets through the rig's NATs would carry the file instead of the
+// relay. A connection given a relay here vetoes the punch, and with fastOpen
+// off it neither opens its NAT with a low-TTL packet nor tells the server its
+// address, which is what would let the server's fast-mode ping connect before
+// the veto. The connection to the relay itself, which hyperdht opens with no
+// options, punches as usual.
+class NoPunchDHT extends DHT {
+  connect (publicKey, opts = {}) {
+    if (!opts.relayThrough) return super.connect(publicKey, opts)
+    return super.connect(publicKey, { ...opts, fastOpen: false, holepunch: () => false })
+  }
+}
+
 function parseArgs (argv) {
-  const opts = { bootstrap: [], relayThrough: undefined, timeoutMs: 60000, positional: [] }
+  const opts = { bootstrap: [], relayThrough: undefined, relayHost: undefined, timeoutMs: 60000, positional: [] }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--bootstrap') {
@@ -26,6 +43,8 @@ function parseArgs (argv) {
       opts.bootstrap.push({ host, port: Number(portStr) })
     } else if (arg === '--relay-through') {
       opts.relayThrough = argv[++i]
+    } else if (arg === '--relay-host') {
+      opts.relayHost = argv[++i]
     } else if (arg === '--timeout-ms') {
       opts.timeoutMs = Number(argv[++i])
     } else {
@@ -39,7 +58,7 @@ async function main () {
   const opts = parseArgs(process.argv.slice(2))
   const [topicHex, destPath] = opts.positional
   if (!topicHex || !destPath) {
-    console.error('usage: node relay-cp-recv.js <topic-hex> <dest-file> [--bootstrap host:port ...] [--relay-through <pubkey-hex>] [--timeout-ms N]')
+    console.error('usage: node relay-cp-recv.js <topic-hex> <dest-file> [--bootstrap host:port ...] [--relay-through <pubkey-hex>] [--relay-host <ip>] [--timeout-ms N]')
     process.exit(1)
   }
 
@@ -50,7 +69,7 @@ async function main () {
     dhtOpts.ephemeral = true
     dhtOpts.bootstrap = opts.bootstrap
   }
-  const dht = new DHT(dhtOpts)
+  const dht = opts.relayThrough ? new NoPunchDHT(dhtOpts) : new DHT(dhtOpts)
   await dht.fullyBootstrapped()
 
   const swarmOpts = { dht }
@@ -80,7 +99,16 @@ async function main () {
       console.log(`connected: ${b4a.toString(info.publicKey, 'hex')} (initiator=${info.client})`)
       const chunks = []
       socket.on('data', (chunk) => chunks.push(chunk))
-      socket.on('end', () => finish(resolve, b4a.concat(chunks)))
+      socket.on('end', () => {
+        const raw = socket.rawStream
+        const over = raw ? `${raw.remoteHost}:${raw.remotePort}` : 'no raw stream'
+        console.log(`relay-cp-recv: stream ended over ${over}`)
+        if (opts.relayHost && !(raw && raw.remoteHost === opts.relayHost)) {
+          finish(reject, new Error(`stream ended over ${over}, not the relay at ${opts.relayHost}`))
+          return
+        }
+        finish(resolve, b4a.concat(chunks))
+      })
       socket.on('error', (err) => finish(reject, err))
     })
 
