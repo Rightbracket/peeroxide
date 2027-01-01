@@ -170,7 +170,7 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 | Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 22 |
 | Unit tests (noise_wrap) | `cargo test -p peeroxide-dht --lib noise_wrap` | Unit | 6 |
 | Unit tests (secure_payload) | `cargo test -p peeroxide-dht --lib secure_payload` | Unit | 11 |
-| Unit tests (run_server handshake state) | `cargo test -p peeroxide-dht --lib server_session` | Unit | 16 |
+| Unit tests (run_server handshake state) | `cargo test -p peeroxide-dht --lib server_session` | Unit | 17 |
 | Golden fixtures (IK) | `cargo test -p peeroxide-dht --test noise_ik_golden_interop` | Golden | 3 |
 | Golden fixtures (secure_payload) | `cargo test -p peeroxide-dht --test secure_payload_golden_interop` | Golden | 3 |
 | Integration (2-node handshake) | `cargo test -p peeroxide-dht --test hyperdht_connect_interop` | Live | 1 |

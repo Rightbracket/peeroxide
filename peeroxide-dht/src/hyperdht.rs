@@ -2935,11 +2935,11 @@ async fn handle_server_holepunch(
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         // The handshake's deadline holds while its puncher is staged: NAT
         // sampling can wait on nodes that never answer, and this loop
-        // handles nothing else meanwhile. Cut off at the deadline, the
+        // handles nothing else meanwhile. Past the deadline, the staged or
         // half-staged puncher drops here, with its socket and place.
         let staging =
             stage_passive_puncher(pool, runtime, peer_address, &remote_hp, event_tx, Some(dht));
-        let (puncher, local_addrs) = tokio::time::timeout_at(ends, staging).await.ok()?.ok()?;
+        let (puncher, local_addrs) = staged_before(ends, staging).await?.ok()?;
         let puncher = StagedPuncher { puncher, _open: open };
         state.passive = Some(PassivePunch { puncher: Some(puncher), local_addrs, task: None });
     }
@@ -2990,6 +2990,18 @@ async fn handle_server_holepunch(
         msg.id,
     )
     .ok()
+}
+
+/// `staging`'s result if it ends before `ends`; otherwise `None`, and the
+/// result, if there was one, is dropped. The clock is read again once
+/// staging ends, because `timeout_at` polls its future before its deadline:
+/// a staging whose last poll runs past the deadline still wins there.
+async fn staged_before<T>(
+    ends: tokio::time::Instant,
+    staging: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let staged = tokio::time::timeout_at(ends, staging).await.ok()?;
+    (tokio::time::Instant::now() < ends).then_some(staged)
 }
 
 /// Run a handshake's taken puncher. A punch whose probe loops ran destroys
@@ -5069,6 +5081,45 @@ mod server_session_tests {
         );
         let session = server.stop().await;
         assert_eq!(session.punchers_open(), 0, "and gives up its place under the cap");
+    }
+
+    /// Staging whose last poll runs on past the handshake's deadline, as when
+    /// other work holds up the server's thread, ends inside the poll that
+    /// `timeout_at` gives it before checking its deadline. The window's end
+    /// is read again then: the puncher is not kept, and it closes.
+    #[tokio::test]
+    async fn staging_that_ends_just_past_the_deadline_is_dropped() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("0.0.0.0".into());
+        let round = HolepunchPayload {
+            error: ERROR_NONE,
+            firewall: FIREWALL_CONSISTENT,
+            round: 0,
+            connected: false,
+            punching: true,
+            addresses: Some(vec![client_address()]),
+            remote_address: None,
+            token: Some([9u8; 32]),
+            remote_token: None,
+        };
+        let ends = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut port = None;
+        let staging = async {
+            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let staged =
+                stage_passive_puncher(&pool, &runtime, &client_address(), &round, event_tx, None)
+                    .await
+                    .expect("staged");
+            port = Some(staged.1.first().expect("the puncher's address").port);
+            std::thread::sleep(
+                ends.saturating_duration_since(tokio::time::Instant::now())
+                    + Duration::from_millis(50),
+            );
+            staged
+        };
+        assert!(staged_before(ends, staging).await.is_none(), "the late puncher is not kept");
+        let port = port.expect("staging ran");
+        assert!(port_freed_within(port, Duration::from_secs(2)).await, "the late puncher closes");
     }
 
     /// A punch that runs on past its handshake's window keeps its place under
