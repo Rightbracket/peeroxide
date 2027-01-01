@@ -1,0 +1,156 @@
+//! A `run_server` refusing a randomized punch that reached it through a
+//! relay: its `ERROR_TRY_LATER` answer has to cross the relay back to the
+//! client, which a relay does only for a server's reply in
+//! `MODE_FROM_SERVER`.
+
+use std::time::Duration;
+
+use libudx::UdxRuntime;
+use peeroxide_dht::crypto::hash;
+use peeroxide_dht::holepuncher::Holepuncher;
+use peeroxide_dht::hyperdht::{
+    run_server, spawn, HyperDhtConfig, HyperDhtHandle, KeyPair, ServerConfig, ServerEvent,
+};
+use peeroxide_dht::hyperdht_messages::{
+    HolepunchPayload, NoisePayload, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_RANDOM,
+    FIREWALL_UNKNOWN, PEER_HANDSHAKE, PEER_HOLEPUNCH,
+};
+use peeroxide_dht::messages::Ipv4Peer;
+use peeroxide_dht::noise::Keypair as NoiseKeypair;
+use peeroxide_dht::noise_wrap::NoiseWrap;
+use peeroxide_dht::rpc::{DhtConfig, UserRequestParams};
+use peeroxide_dht::secure_payload::SecurePayload;
+use peeroxide_dht::socket_pool::SocketPool;
+use peeroxide_dht::Router;
+use tokio::sync::mpsc;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A DHT node on loopback, with its address and its server events. A relay
+/// is `reachable`, as the nodes a server announces to are.
+async fn node(
+    rt: &UdxRuntime,
+    reachable: bool,
+) -> Result<(HyperDhtHandle, Ipv4Peer, mpsc::UnboundedReceiver<ServerEvent>), Box<dyn std::error::Error>>
+{
+    let mut dht = DhtConfig::default();
+    dht.bootstrap = vec![];
+    dht.host = "127.0.0.1".to_string();
+    dht.firewalled = !reachable;
+    let mut config = HyperDhtConfig::default();
+    config.dht = dht;
+    let (_task, handle, events) = spawn(rt, config).await?;
+    let address = Ipv4Peer { host: "127.0.0.1".to_string(), port: handle.dht().local_port().await? };
+    Ok((handle, address, events))
+}
+
+fn request(command: u64, target: [u8; 32], value: Vec<u8>) -> UserRequestParams {
+    let mut params = UserRequestParams::default();
+    params.command = command;
+    params.target = Some(target);
+    params.value = Some(value);
+    params
+}
+
+#[tokio::test]
+async fn a_refused_relayed_round_reaches_the_client_as_try_later() {
+    match tokio::time::timeout(Duration::from_secs(30), refused_relayed_round()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("{e}"),
+        Err(_) => panic!("timed out after 30 s"),
+    }
+}
+
+async fn refused_relayed_round() -> TestResult {
+    let rt = UdxRuntime::new()?;
+    let (relay, relay_address, _relay_events) = node(&rt, true).await?;
+    let (server, server_address, server_events) = node(&rt, false).await?;
+    let (client, client_address, _client_events) = node(&rt, false).await?;
+
+    let server_key_pair = KeyPair::generate();
+    let target = hash(&server_key_pair.public_key);
+    server.register_server(&target);
+    let server_task = tokio::spawn(run_server(
+        server_events,
+        ServerConfig::new(server_key_pair.clone(), FIREWALL_UNKNOWN),
+        UdxRuntime::new()?,
+        server.dht().clone(),
+    ));
+
+    // The handshake goes straight to the server; only the round under test
+    // goes through the relay.
+    let client_key_pair = KeyPair::generate();
+    let mut noise = NoiseWrap::new_initiator(
+        NoiseKeypair { public_key: client_key_pair.public_key, secret_key: client_key_pair.secret_key },
+        server_key_pair.public_key,
+    );
+    let hello = noise.send(&NoisePayload {
+        version: 1,
+        error: ERROR_NONE,
+        firewall: FIREWALL_RANDOM,
+        holepunch: None,
+        addresses4: vec![],
+        addresses6: vec![],
+        udx: None,
+        secret_stream: None,
+        relay_through: None,
+        relay_addresses: None,
+    })?;
+    let value = Router::encode_client_handshake(hello, None, Some(server_address.clone()))?;
+    let response = client
+        .dht()
+        .request(request(PEER_HANDSHAKE, target, value), &server_address.host, server_address.port)
+        .await?;
+    let reply = response.value.ok_or("the server answers the handshake")?;
+    let handshake = client
+        .router()
+        .lock()
+        .map_err(|_| "router lock poisoned")?
+        .validate_handshake_reply(&reply, &server_address, &response.from)?;
+    let id = noise.recv(&handshake.noise)?.holepunch.ok_or("the reply names a holepunch id")?.id;
+    let secret = noise.finalize()?.holepunch_secret;
+
+    // Another punch holds the server node's one randomized-punch slot.
+    let pool = SocketPool::new("127.0.0.1".to_string());
+    let (events, _events) = mpsc::unbounded_channel();
+    let mut other_punch = Holepuncher::new(&pool, &rt, true, true, FIREWALL_RANDOM, events).await?;
+    other_punch.limit_random_punches(server.dht());
+    assert!(other_punch.reserve_random_punch(), "an idle node admits a punch");
+
+    let payload = SecurePayload::new(secret);
+    let token = [5u8; 32];
+    let round = payload.encrypt(&HolepunchPayload {
+        error: ERROR_NONE,
+        firewall: FIREWALL_RANDOM,
+        round: 0,
+        connected: false,
+        punching: true,
+        addresses: Some(vec![client_address]),
+        remote_address: None,
+        token: Some(token),
+        remote_token: None,
+    })?;
+    let value = Router::encode_client_holepunch(id, round, Some(server_address.clone()))?;
+    let response = client
+        .dht()
+        .request(request(PEER_HOLEPUNCH, target, value), &relay_address.host, relay_address.port)
+        .await?;
+    let reply = response.value.ok_or("the relay passes the server's answer on")?;
+    let reply = client
+        .router()
+        .lock()
+        .map_err(|_| "router lock poisoned")?
+        .validate_holepunch_reply(&reply, &relay_address, &response.from, &relay_address)?;
+    let reply = payload.decrypt(&reply.payload)?;
+    assert_eq!(reply.remote_token, Some(token), "the answer is to this round");
+    assert_eq!(reply.error, ERROR_TRY_LATER);
+    assert!(!reply.punching, "the server does not punch");
+
+    drop(other_punch);
+    server_task.abort();
+    let _ = server_task.await;
+    client.destroy().await?;
+    server.destroy().await?;
+    relay.destroy().await?;
+    Ok(())
+}

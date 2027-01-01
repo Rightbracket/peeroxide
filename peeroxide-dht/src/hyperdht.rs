@@ -69,8 +69,8 @@ const PASSIVE_PUNCHER_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// closes, and reuses freed slots. Like run_server past this window, Node
 /// answers a round nothing once the handshake's puncher is gone; it sends an
 /// encrypted abort only when the round carries an error or a live puncher
-/// declines to punch. run_server keeps no puncher in a handshake's state, so
-/// a fixed deadline from the handshake bounds it.
+/// declines to punch. A punch run_server started within the window runs on
+/// past it, as Node's does, but its handshake is no longer answered then.
 const SERVER_HANDSHAKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The most handshakes [`run_server`] holds state for at once. Node's server
@@ -79,6 +79,13 @@ const SERVER_HANDSHAKE_WINDOW: std::time::Duration = std::time::Duration::from_s
 /// Past this the oldest is dropped first: a flood can cost a client its
 /// holepunch, never its handshake. Legitimate traffic stays far below it.
 const MAX_SERVER_HANDSHAKES: usize = 1024;
+
+/// The most punchers [`run_server`] keeps open at once, staged or punching,
+/// each with at least one socket. Node opens one for every handshake, but a
+/// remote peer can start handshakes as fast as it likes, and sockets run out
+/// long before memory does. Past this a new handshake's PEER_HOLEPUNCH round
+/// is not answered and opens nothing until one closes.
+const MAX_PASSIVE_PUNCHERS: usize = 32;
 
 /// How long a connection through a relay has from the start of its
 /// connection to the relay to the relay's pairing, as Node's `relayTimeout`.
@@ -2651,6 +2658,9 @@ pub struct ServerSession {
     first_id: u64,
     window: std::time::Duration,
     capacity: usize,
+    /// Punches still running for handshakes no longer held. They end with
+    /// the session, so none outlives the server.
+    running: Vec<PunchTask>,
 }
 
 impl ServerSession {
@@ -2660,6 +2670,7 @@ impl ServerSession {
             first_id: 0,
             window,
             capacity,
+            running: Vec::new(),
         }
     }
 
@@ -2675,7 +2686,9 @@ impl ServerSession {
     fn insert(&mut self, state: ServerPeerState) {
         self.retire();
         if self.handshakes.len() >= self.capacity {
-            self.handshakes.pop_front();
+            if let Some((_, oldest)) = self.handshakes.pop_front() {
+                self.release(oldest);
+            }
             self.first_id += 1;
         }
         let ends = tokio::time::Instant::now() + self.window;
@@ -2683,9 +2696,17 @@ impl ServerSession {
     }
 
     /// The state of the handshake `id` names, while its window lasts.
+    #[cfg(test)]
     fn get(&self, id: u64) -> Option<&ServerPeerState> {
         let index = usize::try_from(id.checked_sub(self.first_id)?).ok()?;
         let (ends, state) = self.handshakes.get(index)?;
+        (tokio::time::Instant::now() < *ends).then_some(state)
+    }
+
+    /// The state of the handshake `id` names, while its window lasts.
+    fn get_mut(&mut self, id: u64) -> Option<&mut ServerPeerState> {
+        let index = usize::try_from(id.checked_sub(self.first_id)?).ok()?;
+        let (ends, state) = self.handshakes.get_mut(index)?;
         (tokio::time::Instant::now() < *ends).then_some(state)
     }
 
@@ -2693,9 +2714,34 @@ impl ServerSession {
     fn retire(&mut self) {
         let now = tokio::time::Instant::now();
         while self.handshakes.front().is_some_and(|(ends, _)| *ends <= now) {
-            self.handshakes.pop_front();
+            if let Some((_, state)) = self.handshakes.pop_front() {
+                self.release(state);
+            }
             self.first_id += 1;
         }
+    }
+
+    /// Let a handshake's state go. Its staged puncher closes with it; a
+    /// punch it started runs on, as Node's server stops a handshake's timer
+    /// once punching starts, until it ends or the session does.
+    fn release(&mut self, state: ServerPeerState) {
+        self.running.retain(|task| !task.is_finished());
+        if let Some(task) = state.passive.and_then(|passive| passive.task) {
+            if !task.is_finished() {
+                self.running.push(task);
+            }
+        }
+    }
+
+    /// How many punchers are open: staged for a held handshake, or punching,
+    /// whether or not their handshake is still held.
+    fn punchers_open(&self) -> usize {
+        let held = self
+            .handshakes
+            .iter()
+            .filter(|(_, state)| state.passive.as_ref().is_some_and(PassivePunch::is_open))
+            .count();
+        held + self.running.iter().filter(|task| !task.is_finished()).count()
     }
 
     /// When the oldest handshake's window ends, if one is held.
@@ -2711,6 +2757,44 @@ struct ServerPeerState {
     client_address: Ipv4Peer,
     local_stream_id: u32,
     remote_udx: Option<UdxInfo>,
+    /// The handshake's one puncher, opened by its first PEER_HOLEPUNCH round.
+    passive: Option<PassivePunch>,
+}
+
+/// A handshake's puncher. Every PEER_HOLEPUNCH round of the handshake uses
+/// this one, as Node's server keeps one per handshake, so repeating rounds
+/// opens no more sockets.
+struct PassivePunch {
+    /// The staged puncher; `None` once a punching round has taken it.
+    puncher: Option<Holepuncher>,
+    /// The addresses every reply for the handshake advertises.
+    local_addrs: Vec<Ipv4Peer>,
+    /// The task running the taken puncher.
+    task: Option<PunchTask>,
+}
+
+impl PassivePunch {
+    /// Whether the puncher is still open: staged, or its task still running.
+    fn is_open(&self) -> bool {
+        self.puncher.is_some() || self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+}
+
+/// The task running a handshake's taken puncher. Dropping it aborts the
+/// task, which drops the puncher and with it its sockets and any hold on the
+/// node's randomized-punch slot.
+struct PunchTask(JoinHandle<()>);
+
+impl PunchTask {
+    fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
+impl Drop for PunchTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Run the server-side request loop for peer handshakes and holepunches.
@@ -2719,6 +2803,15 @@ struct ServerPeerState {
 /// handshakes are held at once, the oldest dropped first. A PEER_HOLEPUNCH
 /// round names its handshake by the id the handshake's reply gave it; a round
 /// for a handshake no longer held gets no reply.
+///
+/// A handshake's first round opens its one puncher, which every later round
+/// uses, and at most 32 punchers are open at once. A round asking the server
+/// to punch that would be a randomized punch while another holds the node's
+/// slot, or within 20 s of the last one, is answered `ERROR_TRY_LATER` and
+/// ends its handshake, as Node `hyperdht` 6.37 answers it when it offers no
+/// relay. Once a punch has ended, or could not start, its handshake is no
+/// longer answered. A punch runs on past its handshake's window and ends
+/// when the server stops.
 pub async fn run_server(
     event_rx: mpsc::UnboundedReceiver<ServerEvent>,
     config: ServerConfig,
@@ -2777,50 +2870,118 @@ async fn serve(
                 target: _,
                 reply_tx,
             } => {
-                let holepunch_secret = session.get(msg.id).map(|state| state.holepunch_secret);
-                let reply: Option<Vec<u8>> = if let Some(secret) = holepunch_secret {
-                    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-                    match build_passive_holepunch_reply(
-                        config.firewall,
-                        &pool,
-                        &runtime,
-                        &peer_address,
-                        secret,
-                        &msg.payload,
-                        msg.id,
-                        event_tx,
-                        Some(&dht),
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            // The puncher answers the client's probes on the
-                            // addresses this reply gives it, punching first if
-                            // asked to, then for as long as Node keeps a
-                            // puncher waiting, and is then destroyed.
-                            let punching = result.remote_hp.punching;
-                            let mut puncher = result.puncher;
-                            tokio::spawn(async move {
-                                if punching {
-                                    let pool = SocketPool::new("0.0.0.0".into());
-                                    if let Ok(rt) = UdxRuntime::new() {
-                                        puncher.punch(&pool, &rt).await;
-                                    }
-                                }
-                                tokio::time::sleep(PASSIVE_PUNCHER_WAIT).await;
-                                puncher.destroy();
-                            });
-                            Some(result.reply_bytes)
-                        }
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
+                let reply = handle_server_holepunch(
+                    &config,
+                    &pool,
+                    &runtime,
+                    &dht,
+                    session,
+                    &msg,
+                    &peer_address,
+                )
+                .await;
                 let _ = reply_tx.send(reply);
             }
         }
     }
+}
+
+/// Answer a PEER_HOLEPUNCH round for a held handshake, or nothing.
+async fn handle_server_holepunch(
+    config: &ServerConfig,
+    pool: &SocketPool,
+    runtime: &UdxRuntime,
+    dht: &DhtHandle,
+    session: &mut ServerSession,
+    msg: &HolepunchMessage,
+    peer_address: &Ipv4Peer,
+) -> Option<Vec<u8>> {
+    session.retire();
+    let punchers_open = session.punchers_open();
+    let state = session.get_mut(msg.id)?;
+    let sp = SecurePayload::new(state.holepunch_secret);
+    let remote_hp = sp.decrypt(&msg.payload).ok()?;
+
+    if let Some(passive) = state.passive.as_mut() {
+        if let (Some(puncher), Some(addrs)) = (passive.puncher.as_mut(), &remote_hp.addresses) {
+            puncher.update_remote(true, remote_hp.firewall, addrs, Some(peer_address.host.as_str()));
+        }
+    } else {
+        if punchers_open >= MAX_PASSIVE_PUNCHERS {
+            return None;
+        }
+        // Only a dialling client reads a puncher's events.
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (puncher, local_addrs) =
+            stage_passive_puncher(pool, runtime, peer_address, &remote_hp, event_tx, Some(dht))
+                .await
+                .ok()?;
+        state.passive = Some(PassivePunch { puncher: Some(puncher), local_addrs, task: None });
+    }
+    let passive = state.passive.as_mut()?;
+    // A punch that ran has destroyed its puncher: the addresses a reply would
+    // give are of closed sockets.
+    if !passive.is_open() {
+        return None;
+    }
+
+    let mut try_later = false;
+    if remote_hp.punching {
+        if let Some(mut puncher) = passive.puncher.take() {
+            if puncher.reserve_random_punch() {
+                passive.task = Some(PunchTask(tokio::spawn(run_passive_punch(puncher))));
+            } else {
+                // Node's server aborts the handshake here unless it offered a
+                // blind relay to fall back on, which run_server never does:
+                // the puncher closes, and the handshake gets no more answers.
+                puncher.destroy();
+                try_later = true;
+            }
+        }
+    }
+
+    let (error, punching, mode) = if try_later {
+        // A relay passes on only a server's reply in MODE_FROM_SERVER.
+        let mode = match msg.mode {
+            crate::hyperdht_messages::MODE_FROM_RELAY
+            | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => {
+                crate::hyperdht_messages::MODE_FROM_SERVER
+            }
+            _ => crate::hyperdht_messages::MODE_REPLY,
+        };
+        (ERROR_TRY_LATER, false, mode)
+    } else {
+        (ERROR_NONE, remote_hp.punching, crate::hyperdht_messages::MODE_REPLY)
+    };
+    encode_passive_reply(
+        config.firewall,
+        &sp,
+        peer_address,
+        &remote_hp,
+        passive.local_addrs.clone(),
+        error,
+        punching,
+        mode,
+        msg.id,
+    )
+    .ok()
+}
+
+/// Run a handshake's taken puncher. A punch whose probe loops ran destroys
+/// the puncher when they end, unless it connected, and the task ends with
+/// it; a punch that could not start ends it at once, as Node's server aborts
+/// the handshake then. A connected puncher goes on answering the client for
+/// as long as Node keeps a puncher waiting.
+async fn run_passive_punch(mut puncher: Holepuncher) {
+    let pool = SocketPool::new("0.0.0.0".into());
+    let started = match UdxRuntime::new() {
+        Ok(rt) => puncher.punch(&pool, &rt).await,
+        Err(_) => false,
+    };
+    if started && !puncher.destroyed {
+        tokio::time::sleep(PASSIVE_PUNCHER_WAIT).await;
+    }
+    puncher.destroy();
 }
 
 fn handle_server_handshake(
@@ -2892,6 +3053,7 @@ fn handle_server_handshake(
         client_address: from.clone(),
         local_stream_id,
         remote_udx: remote_payload.udx.clone(),
+        passive: None,
     });
 
     Some(reply)
@@ -2933,6 +3095,39 @@ pub async fn build_passive_holepunch_reply(
     let sp = SecurePayload::new(holepunch_secret);
     let remote_hp = sp.decrypt(incoming_payload)?;
 
+    let (puncher, local_punch_addrs) =
+        stage_passive_puncher(pool, runtime, peer_address, &remote_hp, event_tx, dht).await?;
+
+    let reply_bytes = encode_passive_reply(
+        config_firewall,
+        &sp,
+        peer_address,
+        &remote_hp,
+        local_punch_addrs,
+        ERROR_NONE,
+        remote_hp.punching,
+        crate::hyperdht_messages::MODE_REPLY,
+        msg_id,
+    )?;
+
+    Ok(PassiveHolepunchReply {
+        reply_bytes,
+        remote_hp,
+        payload: sp,
+        puncher,
+    })
+}
+
+/// Open a passive puncher for a client's holepunch payload, with the
+/// addresses to advertise for it.
+async fn stage_passive_puncher(
+    pool: &SocketPool,
+    runtime: &UdxRuntime,
+    peer_address: &Ipv4Peer,
+    remote_hp: &HolepunchPayload,
+    event_tx: mpsc::UnboundedSender<HolepunchEvent>,
+    dht: Option<&crate::rpc::DhtHandle>,
+) -> Result<(Holepuncher, Vec<Ipv4Peer>), HyperDhtError> {
     let mut puncher = Holepuncher::new(pool, runtime, true, false, remote_hp.firewall, event_tx)
         .await
         .map_err(|_| HyperDhtError::HolepunchFailed)?;
@@ -2973,12 +3168,28 @@ pub async fn build_passive_holepunch_reply(
         None => Vec::new(),
     };
 
+    Ok((puncher, local_punch_addrs))
+}
+
+/// Encode a passive puncher's reply to a client's holepunch payload.
+#[allow(clippy::too_many_arguments)]
+fn encode_passive_reply(
+    config_firewall: u64,
+    sp: &SecurePayload,
+    peer_address: &Ipv4Peer,
+    remote_hp: &HolepunchPayload,
+    local_punch_addrs: Vec<Ipv4Peer>,
+    error: u64,
+    punching: bool,
+    mode: u64,
+    msg_id: u64,
+) -> Result<Vec<u8>, HyperDhtError> {
     let reply_hp = HolepunchPayload {
-        error: 0,
+        error,
         firewall: config_firewall,
         round: remote_hp.round,
         connected: false,
-        punching: remote_hp.punching,
+        punching,
         addresses: Some(local_punch_addrs),
         remote_address: Some(peer_address.clone()),
         token: Some(sp.token(&peer_address.host)),
@@ -2988,20 +3199,13 @@ pub async fn build_passive_holepunch_reply(
     let encrypted_reply = sp.encrypt(&reply_hp)?;
 
     let reply_msg = HolepunchMessage {
-        mode: crate::hyperdht_messages::MODE_REPLY,
+        mode,
         id: msg_id,
         payload: encrypted_reply,
         peer_address: Some(peer_address.clone()),
     };
 
-    let reply_bytes = crate::hyperdht_messages::encode_holepunch_msg_to_bytes(&reply_msg)?;
-
-    Ok(PassiveHolepunchReply {
-        reply_bytes,
-        remote_hp,
-        payload: sp,
-        puncher,
-    })
+    Ok(crate::hyperdht_messages::encode_holepunch_msg_to_bytes(&reply_msg)?)
 }
 
 // ── Spawn ─────────────────────────────────────────────────────────────────────
@@ -4375,7 +4579,7 @@ mod server_session_tests {
     use super::*;
     use crate::hyperdht_messages::{
         decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, FIREWALL_CONSISTENT,
-        MODE_FROM_RELAY,
+        FIREWALL_RANDOM, MODE_FROM_CLIENT, MODE_FROM_RELAY, MODE_FROM_SERVER, MODE_REPLY,
     };
     use std::time::Duration;
 
@@ -4477,23 +4681,76 @@ mod server_session_tests {
         task: JoinHandle<ServerSession>,
         dht: DhtHandle,
         _dht_task: JoinHandle<Result<(), DhtError>>,
+        /// Nodes the server's DHT node pings to classify a puncher's NAT.
+        samplers: Vec<DhtHandle>,
         _runtime: UdxRuntime,
     }
 
+    /// What a client's PEER_HOLEPUNCH round says about it.
+    #[derive(Clone, Copy)]
+    struct Round {
+        /// How the round reached the server.
+        mode: u64,
+        /// The client's NAT class.
+        firewall: u64,
+        /// Whether it asks the server to punch.
+        punching: bool,
+    }
+
+    /// A round that only probes, from a client behind a consistent NAT,
+    /// as a relay hands it on.
+    const PROBE: Round =
+        Round { mode: MODE_FROM_RELAY, firewall: FIREWALL_CONSISTENT, punching: false };
+
+    /// A round asking a server to punch to a client behind a random NAT: a
+    /// randomized punch.
+    const RANDOM_PUNCH: Round =
+        Round { mode: MODE_FROM_RELAY, firewall: FIREWALL_RANDOM, punching: true };
+
     impl Server {
         async fn start(window: Duration, capacity: usize) -> Self {
+            Self::start_with(window, capacity, false).await
+        }
+
+        /// A server whose DHT node can ping as many loopback nodes as a NAT
+        /// classification needs, so its punchers read their NAT as
+        /// consistent, as a server's on an open network would.
+        async fn start_sampled(window: Duration, capacity: usize) -> Self {
+            Self::start_with(window, capacity, true).await
+        }
+
+        async fn start_with(window: Duration, capacity: usize, sampled: bool) -> Self {
             let runtime = UdxRuntime::new().expect("runtime");
-            let (dht_task, dht) = crate::rpc::spawn(
-                &runtime,
-                DhtConfig {
-                    bootstrap: vec![],
-                    host: "127.0.0.1".into(),
-                    ephemeral: Some(true),
-                    ..DhtConfig::default()
-                },
-            )
-            .await
-            .expect("spawn dht");
+            let local = || DhtConfig {
+                bootstrap: vec![],
+                host: "127.0.0.1".into(),
+                ephemeral: Some(true),
+                ..DhtConfig::default()
+            };
+            let (dht_task, dht) = crate::rpc::spawn(&runtime, local()).await.expect("spawn dht");
+            let mut samplers = Vec::new();
+            if sampled {
+                for _ in 0..crate::nat::NAT_MIN_SAMPLES {
+                    let (_task, sampler) = crate::rpc::spawn(
+                        &runtime,
+                        DhtConfig { firewalled: false, ..local() },
+                    )
+                    .await
+                    .expect("spawn sampler");
+                    let port = sampler.local_port().await.expect("sampler port");
+                    dht.insert_node_for_test(crate::routing_table::Node {
+                        id: rand::random(),
+                        host: "127.0.0.1".into(),
+                        port,
+                        token: None,
+                        added_tick: 0,
+                        seen_tick: 0,
+                        pinged_tick: 0,
+                        down_hints: 0,
+                    });
+                    samplers.push(sampler);
+                }
+            }
             let key_pair = KeyPair::generate();
             let key = key_pair.public_key;
             let config = ServerConfig::new(key_pair, FIREWALL_CONSISTENT);
@@ -4505,7 +4762,7 @@ mod server_session_tests {
                 serve(event_rx, config, server_runtime, server_dht, &mut session).await;
                 session
             });
-            Self { key, events, task, dht, _dht_task: dht_task, _runtime: runtime }
+            Self { key, events, task, dht, _dht_task: dht_task, samplers, _runtime: runtime }
         }
 
         async fn handshake(&self) -> (u64, [u8; 32]) {
@@ -4530,14 +4787,26 @@ mod server_session_tests {
         /// A probe round naming handshake `id`, encrypted with `secret`, and
         /// the server's reply decrypted with `secret`, if it replied.
         async fn round(&self, id: u64, secret: [u8; 32]) -> Option<HolepunchPayload> {
+            self.send_round(id, secret, PROBE).await.map(|(_, reply)| reply)
+        }
+
+        /// A round as `round` describes, naming handshake `id` and encrypted
+        /// with `secret`, and the mode and decrypted payload of the server's
+        /// reply, if it replied.
+        async fn send_round(
+            &self,
+            id: u64,
+            secret: [u8; 32],
+            round: Round,
+        ) -> Option<(u64, HolepunchPayload)> {
             let token = [9u8; 32];
             let payload = SecurePayload::new(secret)
                 .encrypt(&HolepunchPayload {
                     error: ERROR_NONE,
-                    firewall: FIREWALL_CONSISTENT,
+                    firewall: round.firewall,
                     round: 0,
                     connected: false,
-                    punching: false,
+                    punching: round.punching,
                     addresses: Some(vec![client_address()]),
                     remote_address: None,
                     token: Some(token),
@@ -4548,7 +4817,7 @@ mod server_session_tests {
             self.events
                 .send(ServerEvent::PeerHolepunch {
                     msg: HolepunchMessage {
-                        mode: MODE_FROM_RELAY,
+                        mode: round.mode,
                         id,
                         payload,
                         peer_address: Some(client_address()),
@@ -4561,11 +4830,12 @@ mod server_session_tests {
                 .expect("server running");
             let reply = reply_rx.await.expect("server answers")?;
             let reply = decode_holepunch_msg_from_bytes(&reply).expect("decode round reply");
+            let mode = reply.mode;
             let reply = SecurePayload::new(secret)
                 .decrypt(&reply.payload)
                 .expect("the reply is encrypted for this handshake");
             assert_eq!(reply.remote_token, Some(token), "the reply answers this round");
-            Some(reply)
+            Some((mode, reply))
         }
 
         /// Close the server's events and return its session once it ends.
@@ -4573,6 +4843,9 @@ mod server_session_tests {
             drop(self.events);
             let session = self.task.await.expect("server task");
             let _ = self.dht.destroy().await;
+            for sampler in &self.samplers {
+                let _ = sampler.destroy().await;
+            }
             session
         }
     }
@@ -4626,5 +4899,206 @@ mod server_session_tests {
         tokio::time::sleep(window).await;
         let session = server.stop().await;
         assert!(session.handshakes.is_empty());
+    }
+
+    /// The port of the puncher a reply advertises.
+    fn puncher_port(reply: &HolepunchPayload) -> u16 {
+        reply.addresses.as_ref().and_then(|a| a.first()).expect("the reply advertises the puncher").port
+    }
+
+    /// Whether a UDP socket holds `port`: the server's punchers bind the
+    /// wildcard address, so another bind to it fails while one is open.
+    fn port_in_use(port: u16) -> bool {
+        std::net::UdpSocket::bind(("0.0.0.0", port)).is_err()
+    }
+
+    /// Whether `port` is let go of within `limit`. A dropped puncher's
+    /// receive tasks end, and its socket closes, on the runtime's next turn.
+    async fn port_freed_within(port: u16, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while port_in_use(port) {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Node `hyperdht` 6.37 runs one randomized punch at a time per node, and
+    /// its server answers a punching round it refuses for that
+    /// `ERROR_TRY_LATER`, which a relay passes on only in `MODE_FROM_SERVER`,
+    /// and, with no blind relay to fall back on, aborts the handshake.
+    /// Holding the slot stands for the other punch.
+    #[tokio::test]
+    async fn a_refused_randomized_round_is_answered_try_later() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let other_punch = server
+            .dht
+            .random_punch_gate()
+            .try_acquire()
+            .expect("an idle node admits a punch");
+
+        let (id, secret) = server.handshake().await;
+        let (mode, relayed) =
+            server.send_round(id, secret, RANDOM_PUNCH).await.expect("a relayed round is answered");
+        assert_eq!(relayed.error, ERROR_TRY_LATER);
+        assert!(!relayed.punching, "the server does not punch");
+        assert_eq!(mode, MODE_FROM_SERVER, "in the mode a relay passes on");
+        assert!(server.round(id, secret).await.is_none(), "the refused handshake has ended");
+
+        let (id, secret) = server.handshake().await;
+        let direct = Round { mode: MODE_FROM_CLIENT, ..RANDOM_PUNCH };
+        let (mode, direct) =
+            server.send_round(id, secret, direct).await.expect("a direct round is answered");
+        assert_eq!(direct.error, ERROR_TRY_LATER);
+        assert_eq!(mode, MODE_REPLY);
+
+        // That punch never began, so its end leaves no wait.
+        drop(other_punch);
+        let (id, secret) = server.handshake().await;
+        let (_, admitted) =
+            server.send_round(id, secret, RANDOM_PUNCH).await.expect("the round is answered");
+        assert_eq!(admitted.error, ERROR_NONE);
+        assert!(admitted.punching, "the server punches once the slot is free");
+        server.stop().await;
+    }
+
+    /// Node's server also refuses a randomized punch within 20 s of the end
+    /// of the last one that ran.
+    #[tokio::test]
+    async fn a_randomized_round_within_the_interval_is_answered_try_later() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let mut last_punch = server
+            .dht
+            .random_punch_gate()
+            .try_acquire()
+            .expect("an idle node admits a punch");
+        last_punch.mark_started();
+        drop(last_punch);
+
+        let (id, secret) = server.handshake().await;
+        let (_, reply) = server.send_round(id, secret, RANDOM_PUNCH).await.expect("answered");
+        assert_eq!(reply.error, ERROR_TRY_LATER);
+        assert!(!reply.punching, "the server does not punch");
+        server.stop().await;
+    }
+
+    /// Node's server keeps one puncher per handshake, so a client repeating
+    /// rounds cannot make it open a socket for each.
+    #[tokio::test]
+    async fn a_handshakes_rounds_share_one_puncher() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let (id, secret) = server.handshake().await;
+        let mut ports = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let reply = server.round(id, secret).await.expect("answered");
+            ports.extend(reply.addresses.unwrap_or_default().iter().map(|a| a.port));
+        }
+        assert_eq!(ports.len(), 1, "one puncher socket, not one per round: {ports:?}");
+        server.stop().await;
+    }
+
+    /// A punch whose probe loops ran destroys its puncher when they end, as
+    /// Node's does, and its handshake is no longer answered then, rather
+    /// than given the addresses of closed sockets for another 10 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handshake_whose_punch_ended_is_not_answered() {
+        // A passive puncher's consistent punch waits 1 s, then sends ten
+        // probes 1 s apart (`Holepuncher::consistent_probe`): 11 s.
+        let punch_runs = Duration::from_secs(11);
+        let server = Server::start_sampled(Duration::from_secs(60), MAX_SERVER_HANDSHAKES).await;
+        let (id, secret) = server.handshake().await;
+        let staged = server.round(id, secret).await.expect("answered");
+        assert!(
+            staged.addresses.unwrap_or_default().iter().any(|a| a.host == "127.0.0.1"),
+            "the puncher has sampled its loopback address, so its NAT reads as consistent"
+        );
+
+        let punch = Round { punching: true, ..PROBE };
+        let (_, reply) = server.send_round(id, secret, punch).await.expect("answered");
+        assert!(reply.punching, "the server punches");
+        let started = tokio::time::Instant::now();
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(server.round(id, secret).await.is_some(), "answered while the punch runs");
+
+        tokio::time::sleep_until(started + punch_runs + Duration::from_secs(3)).await;
+        assert!(server.round(id, secret).await.is_none(), "no answer once the punch has ended");
+        server.stop().await;
+    }
+
+    /// A punch that cannot start ends its puncher at once, as Node's server
+    /// aborts the handshake then, and its handshake is no longer answered.
+    #[tokio::test]
+    async fn a_handshake_whose_punch_could_not_start_is_not_answered() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let (id, secret) = server.handshake().await;
+        // With no NAT samples the puncher cannot tell where to punch from.
+        let (_, reply) = server.send_round(id, secret, RANDOM_PUNCH).await.expect("answered");
+        assert!(reply.punching, "the server took the puncher to punch");
+        assert!(
+            port_freed_within(puncher_port(&reply), Duration::from_secs(2)).await,
+            "the puncher closes"
+        );
+        assert!(server.round(id, secret).await.is_none(), "the handshake has ended");
+        server.stop().await;
+    }
+
+    /// Every open puncher holds a socket, and a remote peer can start
+    /// handshakes as fast as it likes: past the cap, a new handshake's round
+    /// gets no reply and opens nothing.
+    #[tokio::test]
+    async fn open_punchers_are_capped() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        for _ in 0..MAX_PASSIVE_PUNCHERS {
+            let (id, secret) = server.handshake().await;
+            assert!(server.round(id, secret).await.is_some(), "answered below the cap");
+        }
+        let (id, secret) = server.handshake().await;
+        assert!(server.round(id, secret).await.is_none(), "not answered past the cap");
+        server.stop().await;
+    }
+
+    /// A staged puncher closes, and lets go of its socket, when its
+    /// handshake's window ends.
+    #[tokio::test]
+    async fn a_staged_puncher_closes_when_its_window_ends() {
+        let window = Duration::from_millis(500);
+        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
+        let (id, secret) = server.handshake().await;
+        let port = puncher_port(&server.round(id, secret).await.expect("answered"));
+        assert!(port_in_use(port), "the staged puncher holds its socket");
+        assert!(
+            port_freed_within(port, window + Duration::from_secs(2)).await,
+            "its socket closes with the window"
+        );
+        server.stop().await;
+    }
+
+    /// A punch runs on past its handshake's window, as Node's server stops a
+    /// handshake's timer once punching starts, and ends when the server
+    /// stops.
+    #[tokio::test]
+    async fn a_punch_outlives_its_handshake_and_ends_with_the_server() {
+        let window = Duration::from_secs(4);
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
+        let (id, secret) = server.handshake().await;
+        server.round(id, secret).await.expect("answered");
+        // A consistent punch runs 11 s (`a_handshake_whose_punch_ended_is_not_answered`).
+        let punch = Round { punching: true, ..PROBE };
+        let (_, reply) = server.send_round(id, secret, punch).await.expect("answered");
+        assert!(reply.punching, "the server punches");
+        let port = puncher_port(&reply);
+
+        tokio::time::sleep(window).await;
+        assert!(server.round(id, secret).await.is_none(), "the handshake's window has ended");
+        assert!(port_in_use(port), "its punch is still running");
+
+        drop(server.stop().await);
+        assert!(
+            port_freed_within(port, Duration::from_secs(2)).await,
+            "the punch ends with the server"
+        );
     }
 }
