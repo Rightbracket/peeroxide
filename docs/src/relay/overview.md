@@ -1,6 +1,6 @@
 # Relay Overview
 
-A blind relay helps two peers connect when a direct UDX path is not possible. In the normal case, peeroxide prefers a direct connection or DHT-assisted holepunching. A relay is the fallback when NAT or firewall behavior prevents that direct path from coming up.
+A blind relay helps two peers connect when a direct UDX path is not possible. In the normal case, peeroxide prefers a direct connection or DHT-assisted holepunching. Nothing falls back to a relay on its own, though: a connection is relayed only when the server's handshake reply names a relay (the `relay_through` setting of `SwarmConfig`, which `cp send` takes from `PEEROXIDE_FORCE_RELAY`). If NAT or firewall behavior prevents the direct path and the server names no relay, the connection is not relayed.
 
 For background on peer discovery and routing, see [DHT and Routing](../concepts/dht-and-routing.md) and [Topics and Discovery](../concepts/topics-and-discovery.md).
 

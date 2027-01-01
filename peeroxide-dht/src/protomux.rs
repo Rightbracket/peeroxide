@@ -66,7 +66,6 @@ const CTRL_REJECT: u64 = 2;
 const CTRL_CLOSE: u64 = 3;
 
 /// Maximum size of a single batch frame (8 MiB, matching Node.js).
-#[allow(dead_code)]
 const MAX_BATCH: usize = 8 * 1024 * 1024;
 
 /// How long a channel the remote opened waits for a local channel to pair

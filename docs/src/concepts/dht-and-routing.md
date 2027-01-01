@@ -35,6 +35,6 @@ The first node of a new or private DHT has nobody to ask, so if it is bound to a
 The DHT doesn't just store peer records; it also facilitates connectivity:
 
 - **Holepunching**: The DHT helps two firewalled peers coordinate a direct UDP connection.
-- **Relaying**: If a direct connection is impossible, the DHT can help set up a relayed connection through other nodes.
+- **Relaying**: When a server's handshake reply names a blind relay, the DHT carries the handshake that sets up a connection through that relay. Nothing switches to a relay on its own when a direct connection fails; see [Relay overview](../relay/overview.md).
 
 For more details on how these primitives are used in practice, see the [lookup](../lookup/overview.md) and [announce](../announce/overview.md) command documentation.
