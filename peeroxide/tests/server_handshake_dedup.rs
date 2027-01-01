@@ -423,13 +423,22 @@ async fn puncher_answers(advertised: &[Ipv4Peer]) -> Result<bool, Box<dyn std::e
     let port = advertised.first().ok_or("the reply advertises no punch address")?.port;
     let puncher: std::net::SocketAddr = format!("127.0.0.1:{port}").parse()?;
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    client.send_to(&[0], puncher).await?;
+    // Connected, so every platform reports a closed port as a receive error,
+    // as Windows does even for an unconnected socket; both mean no answer.
+    client.connect(puncher).await?;
+    client.send(&[0]).await?;
     let mut buf = [0u8; 64];
-    match tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf)).await {
-        Ok(received) => {
-            let (len, from) = received?;
-            Ok(from == puncher && buf[..len] == [0])
+    match tokio::time::timeout(Duration::from_secs(1), client.recv(&mut buf)).await {
+        Ok(Ok(len)) => Ok(buf[..len] == [0]),
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(false)
         }
+        Ok(Err(e)) => Err(e.into()),
         Err(_) => Ok(false),
     }
 }
@@ -688,15 +697,16 @@ async fn run_begun_punch() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // The punch ends about 11 s after it began; the session a few seconds
-    // later.
+    // later. The puncher is asked first: asking for a session that is gone
+    // waits out the request's time-out, about 4 s.
     tokio::time::sleep_until(staged + Duration::from_secs(20)).await;
-    assert!(
-        net.probe_holepunch(id, &secure).await?.is_none(),
-        "the session outlived its punch"
-    );
     assert!(
         !puncher_answers(&advertised).await?,
         "the server's puncher went on answering probes after its punch ended"
+    );
+    assert!(
+        net.probe_holepunch(id, &secure).await?.is_none(),
+        "the session outlived its punch"
     );
 
     noting.abort();
@@ -744,14 +754,16 @@ async fn run_unbegun_punch() -> Result<(), Box<dyn std::error::Error>> {
         "the puncher stopped answering probes before the handshake's deadline"
     );
 
+    // The puncher first, as in the test above, so that it is asked 2 s past
+    // the deadline, not after the session request's time-out.
     tokio::time::sleep_until(staged + HANDSHAKE_INITIAL_TIMEOUT + Duration::from_secs(2)).await;
-    assert!(
-        net.probe_holepunch(id, &secure).await?.is_none(),
-        "a session whose punch never began outlived the handshake's deadline"
-    );
     assert!(
         !puncher_answers(&advertised).await?,
         "the puncher went on answering probes past the handshake's deadline"
+    );
+    assert!(
+        net.probe_holepunch(id, &secure).await?.is_none(),
+        "a session whose punch never began outlived the handshake's deadline"
     );
 
     net.destroy().await
