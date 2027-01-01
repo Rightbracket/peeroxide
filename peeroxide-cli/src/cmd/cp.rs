@@ -1,10 +1,11 @@
 use clap::{Args, Subcommand};
-use peeroxide::{spawn, JoinOpts, SwarmConfig};
+use peeroxide::{spawn, JoinOpts, SwarmConfig, SwarmHandle};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::signal;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 
 use crate::config::ResolvedConfig;
 use super::{apply_force_relay_env, build_dht_config, parse_topic, to_hex};
@@ -16,6 +17,10 @@ use super::{apply_force_relay_env, build_dht_config, parse_topic, to_hex};
 const READ_BUFFER_LIMIT: Option<u32> = Some(peeroxide_dht::hyperdht::DEFAULT_READ_BUFFER_LIMIT);
 
 const CHUNK_SIZE: usize = 65536;
+
+/// The least time from the start of one lookup for the sender to the start
+/// of the next, while `cp recv` waits for it.
+const LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Subcommand)]
 pub enum CpCommands {
@@ -392,48 +397,38 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
     eprintln!("CP RECV topic: {topic_hex}");
     eprintln!("  looking up sender...");
 
-    let timeout_dur = Duration::from_secs(args.timeout);
-    let retry_interval = Duration::from_secs(5);
-    let deadline = tokio::time::Instant::now() + timeout_dur;
-    let mut conn = loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+    let mut lookup = SwarmLookup { handle: &handle, topic };
+    let waited = tokio::select! {
+        waited = wait_for_sender(
+            &mut lookup,
+            &mut conn_rx,
+            Duration::from_secs(args.timeout),
+            LOOKUP_INTERVAL,
+        ) => Some(waited),
+        _ = signal::ctrl_c() => None,
+    };
+    let waited = match waited {
+        Some(SenderWait::Connected(conn)) => Ok(conn),
+        Some(SenderWait::TimedOut) => {
             eprintln!("error: sender not found within {}s timeout", args.timeout);
+            Err(1)
+        }
+        Some(SenderWait::Closed) => {
+            eprintln!("error: connection channel closed");
+            Err(1)
+        }
+        Some(SenderWait::LookupFailed(e)) => {
+            eprintln!("error: retry join failed: {e}");
+            Err(1)
+        }
+        None => Err(130),
+    };
+    let mut conn = match waited {
+        Ok(conn) => conn,
+        Err(code) => {
             let _ = handle.destroy().await;
             let _ = task.await;
-            return 1;
-        }
-        let wait_time = remaining.min(retry_interval);
-
-        tokio::select! {
-            c = conn_rx.recv() => {
-                match c {
-                    Some(c) => break c,
-                    None => {
-                        eprintln!("error: connection channel closed");
-                        let _ = handle.destroy().await;
-                        let _ = task.await;
-                        return 1;
-                    }
-                }
-            }
-            _ = tokio::time::sleep(wait_time) => {
-                let _ = handle.leave(topic).await;
-                let mut retry_opts = JoinOpts::default();
-                retry_opts.server = false;
-                if let Err(e) = handle.join(topic, retry_opts).await {
-                    eprintln!("error: retry join failed: {e}");
-                    let _ = handle.destroy().await;
-                    let _ = task.await;
-                    return 1;
-                }
-                eprintln!("  retrying lookup...");
-            }
-            _ = signal::ctrl_c() => {
-                let _ = handle.destroy().await;
-                let _ = task.await;
-                return 130;
-            }
+            return code;
         }
     };
 
@@ -786,6 +781,84 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
     0
 }
 
+/// The lookups `cp recv` makes for the sender.
+trait SenderLookup {
+    /// Start a new lookup of the topic. What the one before found and had
+    /// not yet dialled is dropped.
+    async fn look_again(&mut self) -> Result<(), String>;
+
+    /// Wait until the current lookup has ended and what it found is being
+    /// dialled.
+    async fn lookup_ended(&self);
+}
+
+/// The receiver's swarm, whose lookups of the topic are its joins.
+struct SwarmLookup<'a> {
+    handle: &'a SwarmHandle,
+    topic: [u8; 32],
+}
+
+impl SenderLookup for SwarmLookup<'_> {
+    async fn look_again(&mut self) -> Result<(), String> {
+        let _ = self.handle.leave(self.topic).await;
+        let mut opts = JoinOpts::default();
+        opts.server = false;
+        self.handle.join(self.topic, opts).await.map_err(|e| e.to_string())
+    }
+
+    async fn lookup_ended(&self) {
+        // A swarm that has gone closes the connection channel, which ends
+        // the wait; its flush error adds nothing to that.
+        let _ = self.handle.flush().await;
+    }
+}
+
+enum SenderWait<C> {
+    Connected(C),
+    TimedOut,
+    Closed,
+    LookupFailed(String),
+}
+
+/// Wait up to `timeout` for the sender's connection, looking the topic up
+/// again while none arrives.
+///
+/// A lookup is never cut short. The swarm dials what a lookup found only
+/// once the lookup ends, which on the public HyperDHT takes about 4 to 8 s,
+/// and a new lookup drops what the last one found: looking again at a fixed
+/// interval shorter than a lookup would never dial the sender. So the next
+/// lookup starts once the current one has ended and `interval` has passed
+/// since it began.
+async fn wait_for_sender<C>(
+    lookup: &mut impl SenderLookup,
+    conns: &mut mpsc::Receiver<C>,
+    timeout: Duration,
+    interval: Duration,
+) -> SenderWait<C> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let began = tokio::time::Instant::now();
+        let ended = async {
+            lookup.lookup_ended().await;
+            tokio::time::sleep_until(began + interval).await;
+        };
+        tokio::select! {
+            conn = conns.recv() => {
+                return match conn {
+                    Some(conn) => SenderWait::Connected(conn),
+                    None => SenderWait::Closed,
+                };
+            }
+            _ = tokio::time::sleep_until(deadline) => return SenderWait::TimedOut,
+            _ = ended => {}
+        }
+        if let Err(e) = lookup.look_again().await {
+            return SenderWait::LookupFailed(e);
+        }
+        eprintln!("  retrying lookup...");
+    }
+}
+
 fn prompt_tty_yes() -> bool {
     use std::io::Read;
     if let Ok(mut tty) = std::fs::File::open("/dev/tty") {
@@ -842,5 +915,99 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::watch;
+
+    /// Lookups as the receiver's swarm makes them. Each takes `takes`; one
+    /// that ends while it is still the current lookup has its find dialled,
+    /// and the connection arrives `dial` later. One that a newer lookup
+    /// replaced before it ended finds nothing, as the swarm drops what a
+    /// left join finds.
+    struct TimedLookups {
+        takes: Duration,
+        dial: Duration,
+        /// The number of the current lookup, counting from 1.
+        current: Arc<AtomicU64>,
+        /// The number of the last lookup that ended as the current one.
+        ended: watch::Receiver<u64>,
+        ended_tx: Arc<watch::Sender<u64>>,
+        conns: mpsc::Sender<u64>,
+    }
+
+    impl TimedLookups {
+        fn start(takes: Duration, dial: Duration, conns: mpsc::Sender<u64>) -> Self {
+            let (ended_tx, ended) = watch::channel(0);
+            let mut lookups = Self {
+                takes,
+                dial,
+                current: Arc::new(AtomicU64::new(0)),
+                ended,
+                ended_tx: Arc::new(ended_tx),
+                conns,
+            };
+            lookups.begin();
+            lookups
+        }
+
+        fn begin(&mut self) {
+            let number = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+            let current = self.current.clone();
+            let ended_tx = self.ended_tx.clone();
+            let conns = self.conns.clone();
+            let (takes, dial) = (self.takes, self.dial);
+            tokio::spawn(async move {
+                tokio::time::sleep(takes).await;
+                if current.load(Ordering::SeqCst) != number {
+                    return;
+                }
+                // The swarm starts the dial before it reports the lookup
+                // ended, so a lookup started after this one ends cannot
+                // drop its find.
+                let _ = ended_tx.send(number);
+                tokio::time::sleep(dial).await;
+                let _ = conns.send(number).await;
+            });
+        }
+    }
+
+    impl SenderLookup for TimedLookups {
+        async fn look_again(&mut self) -> Result<(), String> {
+            self.begin();
+            Ok(())
+        }
+
+        async fn lookup_ended(&self) {
+            let number = self.current.load(Ordering::SeqCst);
+            let mut ended = self.ended.clone();
+            let _ = ended.wait_for(|&n| n == number).await;
+        }
+    }
+
+    /// The live copy tests failed when every lookup the receiver made took
+    /// longer than the 5 s it waited before looking again: each new lookup
+    /// dropped the one before, so the sender was never dialled.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_slower_than_the_interval_is_dialled() {
+        // The slowest of 24 lookups timed on the public HyperDHT took 8.2 s,
+        // and a dial there took about 5 s.
+        let (conns_tx, mut conns) = mpsc::channel(1);
+        let mut lookups =
+            TimedLookups::start(Duration::from_millis(8200), Duration::from_secs(5), conns_tx);
+
+        let waited =
+            wait_for_sender(&mut lookups, &mut conns, Duration::from_secs(30), LOOKUP_INTERVAL)
+                .await;
+
+        assert!(
+            matches!(waited, SenderWait::Connected(1)),
+            "the receiver did not get the connection its first lookup found"
+        );
     }
 }
