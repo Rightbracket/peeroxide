@@ -234,6 +234,48 @@ async fn open_claim(net: &Net, relay: usize) -> R<()> {
     Ok(())
 }
 
+/// What a handshake offered with `payload` under `kp` got back: the
+/// holepunch id, the secret its rounds are encrypted with, and the id of the
+/// stream the server made for it.
+struct Offer {
+    hp_id: Option<u64>,
+    secure: SecurePayload,
+    server_stream_id: u32,
+}
+
+async fn offer(net: &Net, kp: &KeyPair, payload: NoisePayload, relay: usize) -> R<Offer> {
+    let mut nw = NoiseWrap::new_initiator(
+        NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+        net.server_pk,
+    );
+    let request = Router::encode_client_handshake(nw.send(&payload)?, None, None)?;
+    let value = net.request(PEER_HANDSHAKE, request, relay).await?.ok_or("no reply")?;
+    let reply = nw.recv(&decode_handshake_from_bytes(&value)?.noise)?;
+    let secure = SecurePayload::new(nw.finalize()?.holepunch_secret);
+    Ok(Offer {
+        hp_id: reply.holepunch.map(|h| h.id),
+        secure,
+        server_stream_id: u32::try_from(reply.udx.ok_or("no udx info")?.id)?,
+    })
+}
+
+/// A client that claims an open firewall and has a UDX stream of its own
+/// listening at the address it claims, as a real one would: the server
+/// dials it, and sets up the connection. Returns that stream, which the
+/// server destroys if it closes the setup.
+async fn listening_open_claim(net: &Net, relay: usize) -> R<libudx::UdxStream> {
+    let socket = net.client.server_socket().await?.ok_or("client has no socket")?;
+    let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], net.server.dht().local_port().await?));
+    let stream_id = peeroxide_dht::hyperdht::alloc_stream_id();
+    let stream = net.rt.create_stream(stream_id).await?;
+    let mut payload = client_noise_payload();
+    payload.firewall = FIREWALL_OPEN;
+    payload.udx = Some(UdxInfo { version: 1, reusable_socket: true, id: u64::from(stream_id), seq: 0 });
+    let offered = offer(net, &KeyPair::generate(), payload, relay).await?;
+    stream.connect(&socket, offered.server_stream_id, server_addr).await?;
+    Ok(stream)
+}
+
 /// A client that handshakes with a fresh key and offers its punch: the
 /// server's answer to its round, and the handshake to round again with.
 async fn punching_client(net: &Net) -> R<(u64, SecurePayload, Option<HolepunchPayload>)> {
@@ -243,8 +285,10 @@ async fn punching_client(net: &Net) -> R<(u64, SecurePayload, Option<HolepunchPa
     Ok((id, h.secure, answer))
 }
 
-/// When every slot is held by a staged handshake that has not connected, a
-/// new client is admitted by closing the oldest, and is answered at once.
+/// Connections the server is setting up count against `max_peers`, and the
+/// staged punchers and running punches that came after them too. A client
+/// that arrives when every slot is held is admitted, as the attempt made
+/// longest ago whose peer has not connected gives way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn staged_handshakes_do_not_keep_a_new_client_out() {
     with_timeout("staged flood", 60, async {
@@ -265,7 +309,6 @@ async fn staged_handshakes_do_not_keep_a_new_client_out() {
             "the new client's round is answered at once, not when a slot times out"
         );
 
-        // The attempt made longest ago gave way; the later ones did not.
         let (oldest_id, oldest_secure) = &flood[0];
         assert!(net.probe(*oldest_id, oldest_secure, 0).await?.is_none(), "the oldest is closed");
         let (newest_id, newest_secure) = &flood[max_peers - 1];
@@ -275,8 +318,8 @@ async fn staged_handshakes_do_not_keep_a_new_client_out() {
     .await;
 }
 
-/// When every slot is held by a connection being set up, a new client is
-/// admitted by closing a setup, and is answered at once.
+/// Handshakes that claim an open firewall make the server dial them and set
+/// up a connection, which holds a slot until it is set up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connections_being_set_up_do_not_keep_a_new_client_out() {
     with_timeout("open claims", 60, async {
@@ -299,8 +342,58 @@ async fn connections_being_set_up_do_not_keep_a_new_client_out() {
     .await;
 }
 
-/// A running punch is never closed to make room, and a handshake that finds
-/// every slot held by one is offered no puncher.
+/// Of the connections being set up, the one accepted longest ago is closed
+/// first, and its client is told: its stream is destroyed, not left to wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_oldest_connection_being_set_up_is_closed_and_destroyed_for_its_client() {
+    with_timeout("oldest setup", 60, async {
+        let net = Net::start(2, 0).await?;
+        let oldest = listening_open_claim(&net, 0).await?;
+        let newer = listening_open_claim(&net, 1).await?;
+
+        let victim = net.handshake(0).await?;
+        assert!(victim.hp_id.is_some(), "the new client is admitted");
+
+        let oldest_handle = oldest.handle();
+        wait_for("the oldest client's stream to be closed", async || {
+            oldest_handle.is_closed().then_some(())
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!newer.handle().is_closed(), "the newer setup is kept");
+        net.destroy().await
+    })
+    .await;
+}
+
+/// A staged puncher that is not yet punching gives way before a connection
+/// being set up, even one accepted earlier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_puncher_is_closed_before_a_connection_being_set_up() {
+    with_timeout("staged before setup", 60, async {
+        let net = Net::start(4, 0).await?;
+        let setup = listening_open_claim(&net, 0).await?;
+        open_claim(&net, 1).await?;
+        let mut staged = Vec::new();
+        for _ in 0..2 {
+            let h = net.handshake(0).await?;
+            staged.push((h.hp_id.ok_or("no holepunch offered")?, h.secure));
+        }
+
+        let victim = net.handshake(0).await?;
+        assert!(victim.hp_id.is_some(), "the new client is admitted");
+
+        assert!(net.probe(staged[0].0, &staged[0].1, 0).await?.is_none(), "the oldest staged puncher is closed");
+        assert!(net.probe(staged[1].0, &staged[1].1, 0).await?.is_some(), "the newer one is kept");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!setup.handle().is_closed(), "the older connection being set up is kept");
+        net.destroy().await
+    })
+    .await;
+}
+
+/// A punch that is running is never closed to make room, and a handshake
+/// that finds every slot held by one is offered no puncher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_punches_are_not_closed_to_make_room() {
     with_timeout("running punches", 60, async {
@@ -314,13 +407,11 @@ async fn running_punches_are_not_closed_to_make_room() {
         let staged = net.handshake(1).await?;
         let sid = staged.hp_id.ok_or("no holepunch offered")?;
 
-        // Full: the staged one gives way, the running ones do not.
         let (vid, vsecure, answer) = punching_client(&net).await?;
         assert!(answer.is_some_and(|a| a.error == ERROR_NONE && a.punching), "the new client punches");
         running.push((vid, vsecure));
         assert!(net.probe(sid, &staged.secure, 1).await?.is_none(), "the staged puncher is closed");
 
-        // Full of running punches: nothing to close, and nothing staged.
         let refused = net.handshake(0).await?;
         assert!(refused.hp_id.is_none(), "no puncher is offered when every slot is punching");
         for (id, secure) in &running {
@@ -331,7 +422,7 @@ async fn running_punches_are_not_closed_to_make_room() {
     .await;
 }
 
-/// One host's running punches are limited to a share, so that it cannot
+/// One host's running punches are limited to a share of 4, so that it cannot
 /// hold every slot with punches that are never closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_host_runs_a_share_of_the_punches() {
@@ -351,11 +442,143 @@ async fn one_host_runs_a_share_of_the_punches() {
         for (id, secure) in &running {
             assert!(net.probe(*id, secure, 0).await?.is_some(), "the running punches are kept");
         }
-        // Not punching, a client from the same host is still admitted.
         let other = net.handshake(0).await?;
         let oid = other.hp_id.ok_or("no holepunch offered")?;
         assert!(net.probe(oid, &other.secure, 0).await?.is_some());
         net.destroy().await
+    })
+    .await;
+}
+
+/// A handshake that cannot be staged, because its UDX id does not fit, is
+/// refused before it closes anyone else's attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handshake_that_cannot_be_staged_closes_no_attempt() {
+    with_timeout("unstageable", 60, async {
+        let max_peers = 4;
+        let net = Net::start(max_peers, 0).await?;
+        let mut flood = Vec::new();
+        for i in 0..max_peers {
+            let h = net.handshake(i % 2).await?;
+            flood.push((h.hp_id.ok_or("no holepunch offered")?, h.secure));
+        }
+        let mut payload = client_noise_payload();
+        payload.udx = Some(UdxInfo { version: 1, reusable_socket: false, id: u64::MAX, seq: 0 });
+        let offered = offer(&net, &KeyPair::generate(), payload, 0).await?;
+        assert!(offered.hp_id.is_none(), "nothing is staged for it");
+        for (id, secure) in &flood {
+            assert!(net.probe(*id, secure, 0).await?.is_some(), "the earlier attempts are kept");
+        }
+        net.destroy().await
+    })
+    .await;
+}
+
+/// A handshake refused for want of room starts no connection of any kind,
+/// though its client has a punch running already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handshake_refused_for_room_starts_no_connection() {
+    with_timeout("refused", 60, async {
+        let net = Net::start(1, 0).await?;
+        let kp = KeyPair::generate();
+        let first = offer(&net, &kp, client_noise_payload(), 0).await?;
+        let running = net.round(first.hp_id.ok_or("no holepunch offered")?, &first.secure, 0, true).await?;
+        assert!(running.is_some_and(|a| a.punching), "the client's punch is running");
+
+        // The same client again, with a stream of its own to the server.
+        let socket = net.client.server_socket().await?.ok_or("client has no socket")?;
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], net.server.dht().local_port().await?));
+        let stream_id = peeroxide_dht::hyperdht::alloc_stream_id();
+        let mut stream = net.rt.create_stream(stream_id).await?;
+        let mut payload = client_noise_payload();
+        payload.udx = Some(UdxInfo { version: 1, reusable_socket: true, id: u64::from(stream_id), seq: 0 });
+        let second = offer(&net, &kp, payload, 1).await?;
+        stream.connect(&socket, second.server_stream_id, server_addr).await?;
+        // A stream the server never made acknowledges nothing.
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.write(b"hello")).await;
+        let heard = tokio::time::timeout(Duration::from_secs(2), stream.read()).await;
+        assert!(
+            !matches!(heard, Ok(Ok(Some(_)))),
+            "the server set up no stream for a handshake it refused"
+        );
+        net.destroy().await
+    })
+    .await;
+}
+
+/// A peer found on a topic waits for a slot while the swarm is full, and
+/// takes one freed for a new client before that client does, however often
+/// clients arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_dial_is_not_starved_by_arriving_clients() {
+    with_timeout("dial", 120, async {
+        let rt = UdxRuntime::new()?;
+        let (_, bs, _) = spawn(&rt, local_dht(vec![], false)).await?;
+        let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            let (_, node, _) = spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
+            node.bootstrapped().await?;
+            nodes.push(node);
+        }
+        let mut config = SwarmConfig::default();
+        config.dht = local_dht(bootstrap.clone(), false);
+        config.max_peers = 3;
+        let (_, server, mut server_conns) = spawn_swarm(config).await?;
+        let server_pk = server.key_pair().public_key;
+        let server_addr = Ipv4Peer { host: "127.0.0.1".into(), port: server.dht().local_port().await? };
+        server.join([0x5a; 32], { let mut o = JoinOpts::default(); o.client = false; o }).await?;
+        server.flush().await?;
+
+        let mut peer_config = SwarmConfig::default();
+        peer_config.dht = local_dht(bootstrap.clone(), false);
+        let (_, peer, _peer_conns) = spawn_swarm(peer_config).await?;
+        let peer_pk = peer.key_pair().public_key;
+        let topic = [0x44; 32];
+        peer.join(topic, JoinOpts::default()).await?;
+        peer.flush().await?;
+
+        let (_, client, _) = spawn(&rt, local_dht(bootstrap, true)).await?;
+        client.bootstrapped().await?;
+        let arrive = async || -> R<()> {
+            let kp = KeyPair::generate();
+            let mut nw = NoiseWrap::new_initiator(
+                NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+                server_pk,
+            );
+            let request = Router::encode_client_handshake(
+                nw.send(&client_noise_payload())?,
+                None,
+                Some(server_addr.clone()),
+            )?;
+            request_via(&client, server_pk, &server_addr, PEER_HANDSHAKE, request).await?;
+            Ok(())
+        };
+
+        // Every slot held by a client that never goes on to connect.
+        for _ in 0..3 {
+            arrive().await?;
+        }
+        server.join_peer(peer_pk).await?;
+
+        // Clients keep arriving, each before any attempt has timed out.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut dialled = false;
+        while tokio::time::Instant::now() < deadline && !dialled {
+            arrive().await?;
+            if let Ok(Some(conn)) = tokio::time::timeout(Duration::from_millis(700), server_conns.recv()).await {
+                dialled = conn.remote_public_key() == &peer_pk;
+            }
+        }
+        assert!(dialled, "the waiting dial connected while clients kept arriving");
+        peer.destroy().await?;
+        server.destroy().await?;
+        client.destroy().await?;
+        for node in nodes {
+            let _ = node.destroy().await;
+        }
+        bs.destroy().await?;
+        Ok(())
     })
     .await;
 }

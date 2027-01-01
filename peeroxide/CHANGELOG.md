@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- When a swarm has no free `max_peers` slot, a new peer that connects to it is admitted by closing the connection the swarm accepted longest ago whose peer has not yet connected: a staged holepunch first, then a connection being set up. A holepunch that is running is not closed, and no one host runs more than 4 at once; a refused handshake opens no socket.
+- When a swarm has no free `max_peers` slot, a new peer that connects to it is admitted by closing the connection the swarm accepted longest ago whose peer has not yet connected: a staged holepunch first, then a connection being set up. A holepunch that is running is not closed, and no one host runs more than 4 at once; a handshake that finds no room stages no puncher. A dial waiting for a slot takes one freed for a new client before that client does.
 - The swarm's holepunch server answers `ERROR_TRY_LATER` when the node's one randomized-punch slot is taken, instead of opening more sockets (see the `peeroxide-dht` changelog). Thanks to @ianfollett, whose pull request #82 first addressed the problem.
 
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-v1.8.2...peeroxide-v1.8.3) - 2026-11-23
