@@ -5357,8 +5357,9 @@ mod server_session_tests {
     }
 
     /// With the cap full, a new handshake's round closes the puncher staged
-    /// longest ago, whatever the age of its handshake, and that handshake is
-    /// answered no more; every other staged puncher stays open.
+    /// longest ago, whatever the age of its handshake, and that one alone:
+    /// its handshake is answered no more, and every other staged puncher
+    /// stays open.
     #[tokio::test]
     async fn past_the_cap_the_puncher_staged_first_is_closed() {
         let window = Duration::from_secs(60 * 60);
@@ -5375,17 +5376,21 @@ mod server_session_tests {
             staged.push((id, secret, port));
         }
 
-        for &(closed, closed_secret, closed_port) in &staged[..2] {
+        for (i, &(closed, closed_secret, closed_port)) in staged[..2].iter().enumerate() {
             let (id, secret) = server.handshake().await;
             let reply = server.round(id, secret).await.expect("answered past the cap");
             assert!(closed_before(closed_port, &reply).await, "the puncher staged first closes");
             assert!(server.round(closed, closed_secret).await.is_none(), "its handshake has ended");
+            let (next, next_secret, next_port) = staged[i + 1];
+            assert!(server.round(next, next_secret).await.is_some(), "the one staged next is kept");
+            assert!(port_in_use(next_port), "with its socket");
         }
         for &(id, secret, port) in &staged[2..] {
             assert!(port_in_use(port), "the others stay open");
             assert!(server.round(id, secret).await.is_some(), "and are answered");
         }
-        server.stop().await;
+        let session = server.stop().await;
+        assert_eq!(session.punchers_open(), MAX_PASSIVE_PUNCHERS, "one closed for each staged");
     }
 
     /// A running punch is not closed to make room, though its puncher was
