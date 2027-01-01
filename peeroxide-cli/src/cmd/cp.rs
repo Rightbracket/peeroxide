@@ -990,9 +990,10 @@ mod tests {
         }
     }
 
-    /// The live copy tests failed when every lookup the receiver made took
-    /// longer than the 5 s it waited before looking again: each new lookup
-    /// dropped the one before, so the sender was never dialled.
+    /// A receiver whose every lookup takes longer than the interval still
+    /// dials what its first lookup found, because no lookup is replaced
+    /// before it ends. Without that, `cp recv` reports `sender not found`
+    /// for a sender that is announced.
     #[tokio::test(start_paused = true)]
     async fn a_lookup_slower_than_the_interval_is_dialled() {
         // The slowest of 24 lookups timed on the public HyperDHT took 8.2 s,
