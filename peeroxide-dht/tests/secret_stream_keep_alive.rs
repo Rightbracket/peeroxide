@@ -138,3 +138,113 @@ async fn a_half_closed_stream_reads_a_reply_that_comes_after_the_interval() {
     assert!(!a_handle.is_closed() && !b_handle.is_closed());
     drop(reply.await.unwrap());
 }
+
+/// A real UDX stream behind a gate on how many bytes it takes: what a remote
+/// with no room in its receive window does to a writer, at a byte count the
+/// test chooses.
+struct Gated {
+    inner: libudx::UdxAsyncStream,
+    room: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tokio::io::AsyncRead for Gated {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Gated {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::sync::atomic::Ordering;
+        let room = self.room.load(Ordering::SeqCst);
+        if room == 0 {
+            return std::task::Poll::Pending;
+        }
+        let take = room.min(buf.len());
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, &buf[..take]);
+        if let std::task::Poll::Ready(Ok(n)) = &polled {
+            self.room.fetch_sub(*n, Ordering::SeqCst);
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A keep-alive that is dropped part written, because the remote has no room
+/// for the rest, must not leave the cipher out of step once room comes back.
+async fn part_written_keep_alive_is_finished(split: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let runtime = UdxRuntime::new().unwrap();
+    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let socket_a = runtime.create_socket().await.unwrap();
+    socket_a.bind(loopback).await.unwrap();
+    let socket_b = runtime.create_socket().await.unwrap();
+    socket_b.bind(loopback).await.unwrap();
+    let stream_a = runtime.create_stream(11).await.unwrap();
+    let stream_b = runtime.create_stream(12).await.unwrap();
+    stream_a.connect(&socket_a, 12, socket_b.local_addr().await.unwrap()).await.unwrap();
+    stream_b.connect(&socket_b, 11, socket_a.local_addr().await.unwrap()).await.unwrap();
+    let room = Arc::new(AtomicUsize::new(usize::MAX));
+    let gated = Gated { inner: stream_a.into_async_stream(), room: Arc::clone(&room) };
+    let (a, b) = tokio::join!(
+        SecretStream::from_session(true, gated, [1; 32], [2; 32], [3; 64], [4; 32]),
+        SecretStream::from_session(false, stream_b.into_async_stream(), [2; 32], [1; 32], [3; 64], [5; 32]),
+    );
+    let b = b.unwrap();
+    let interval = Some(Duration::from_secs(1));
+    let (mut a, mut b) = (a.unwrap().with_keep_alive(interval), b.with_keep_alive(None));
+
+    // Room for 9 of the keep-alive's 20 bytes.
+    room.store(9, Ordering::SeqCst);
+    if split {
+        let (_read, mut write) = a.into_split();
+        let blocked = tokio::time::timeout(Duration::from_secs(3), write.write_keep_alive_when_idle()).await;
+        assert!(blocked.is_err(), "the keep-alive did not wait for room");
+        room.store(usize::MAX, Ordering::SeqCst);
+        write.write(b"after").await.unwrap();
+    } else {
+        let blocked = tokio::time::timeout(Duration::from_secs(3), a.read()).await;
+        assert!(blocked.is_err(), "the keep-alive did not wait for room");
+        room.store(usize::MAX, Ordering::SeqCst);
+        a.write(b"after").await.unwrap();
+    }
+    let got = tokio::time::timeout(Duration::from_secs(10), b.read())
+        .await
+        .expect("the message after a part-sent keep-alive never arrived")
+        .expect("it failed to decrypt");
+    assert_eq!(got.as_deref(), Some(&b"after"[..]));
+    drop((socket_a, socket_b));
+}
+
+#[tokio::test]
+async fn a_read_dropped_while_a_keep_alive_waits_for_room_leaves_a_real_stream_in_step() {
+    part_written_keep_alive_is_finished(false).await;
+}
+
+#[tokio::test]
+async fn a_write_half_dropped_while_a_keep_alive_waits_for_room_leaves_a_real_stream_in_step() {
+    part_written_keep_alive_is_finished(true).await;
+}
