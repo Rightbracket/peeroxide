@@ -98,9 +98,9 @@ async fn within_30_s(test: impl std::future::Future<Output = TestResult>) {
     }
 }
 
-/// A client reaches a server through a relay as Node's `hyperdht` client
-/// does: its handshake and its holepunch rounds go to the relay, and the
-/// server's answers come back through it.
+/// A handshake and a holepunch round, each sent by hand to a relay that
+/// passes it on to the server, whose answers have to come back through the
+/// relay.
 #[tokio::test]
 async fn a_relayed_handshake_and_round_reach_the_client() {
     within_30_s(async {
