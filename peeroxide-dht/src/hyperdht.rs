@@ -2659,8 +2659,6 @@ pub struct ServerSession {
     running: Vec<PunchTask>,
     /// How many punchers are open, each counted by its [`OpenPuncher`].
     open_punchers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// How many punchers may be open at once.
-    puncher_cap: usize,
 }
 
 impl ServerSession {
@@ -2672,17 +2670,7 @@ impl ServerSession {
             capacity,
             running: Vec::new(),
             open_punchers: Default::default(),
-            puncher_cap: MAX_PASSIVE_PUNCHERS,
         }
-    }
-
-    /// This session with room for `cap` open punchers: a test can fill a cap
-    /// of a few with handshakes made well inside one window, where filling
-    /// the real one takes long enough on a slow machine for windows to end.
-    #[cfg(test)]
-    fn with_puncher_cap(mut self, cap: usize) -> Self {
-        self.puncher_cap = cap;
-        self
     }
 
     /// The id the next handshake given to [`insert`](Self::insert) is held
@@ -2924,7 +2912,6 @@ async fn handle_server_holepunch(
 ) -> Option<Vec<u8>> {
     session.retire();
     let punchers_open = session.punchers_open();
-    let puncher_cap = session.puncher_cap;
     let open_punchers = session.open_punchers.clone();
     let (ends, state) = session.get_mut(msg.id)?;
     let sp = SecurePayload::new(state.holepunch_secret);
@@ -2940,7 +2927,7 @@ async fn handle_server_holepunch(
             );
         }
     } else {
-        if punchers_open >= puncher_cap {
+        if punchers_open >= MAX_PASSIVE_PUNCHERS {
             return None;
         }
         let open = OpenPuncher::new(&open_punchers);
@@ -4772,21 +4759,23 @@ mod server_session_tests {
 
     impl Server {
         async fn start(window: Duration, capacity: usize) -> Self {
-            Self::start_with(window, capacity, false, MAX_PASSIVE_PUNCHERS).await
+            Self::start_with(window, capacity, false, 0).await
         }
 
         /// A server whose DHT node can ping as many loopback nodes as a NAT
         /// classification needs, so its punchers read their NAT as
         /// consistent, as a server's on an open network would.
         async fn start_sampled(window: Duration, capacity: usize) -> Self {
-            Self::start_with(window, capacity, true, MAX_PASSIVE_PUNCHERS).await
+            Self::start_with(window, capacity, true, 0).await
         }
 
+        /// A server with `held` of its places under the cap taken, as other
+        /// punchers would take them, for as long as it runs.
         async fn start_with(
             window: Duration,
             capacity: usize,
             sampled: bool,
-            puncher_cap: usize,
+            held: usize,
         ) -> Self {
             let runtime = UdxRuntime::new().expect("runtime");
             let local = || DhtConfig {
@@ -4817,8 +4806,9 @@ mod server_session_tests {
             let server_runtime = UdxRuntime::new().expect("server runtime");
             let server_dht = dht.clone();
             let task = tokio::spawn(async move {
-                let mut session =
-                    ServerSession::new(window, capacity).with_puncher_cap(puncher_cap);
+                let mut session = ServerSession::new(window, capacity);
+                let _held: Vec<OpenPuncher> =
+                    (0..held).map(|_| OpenPuncher::new(&session.open_punchers)).collect();
                 serve(event_rx, config, server_runtime, server_dht, &mut session).await;
                 session
             });
@@ -5145,13 +5135,14 @@ mod server_session_tests {
     /// the cap until it ends, beside a puncher staged for a held handshake.
     #[tokio::test]
     async fn a_punch_past_its_window_keeps_its_place_under_the_cap() {
-        // Two places fill with the punch and one staged puncher, so after the
-        // punch's window only two handshakes are made: both must fit in one
-        // window, and come before the 11 s punch ends
+        // With all but two places held, the punch and one staged puncher fill
+        // the cap, so after the punch's window only two handshakes are made:
+        // both must fit in one window, and come before the 11 s punch ends
         // (`a_handshake_whose_punch_ended_is_not_answered`). A 5 s window
         // leaves about 5 s for them under each bound.
         let window = Duration::from_secs(5);
-        let server = Server::start_with(window, MAX_SERVER_HANDSHAKES, true, 2).await;
+        let held = MAX_PASSIVE_PUNCHERS - 2;
+        let server = Server::start_with(window, MAX_SERVER_HANDSHAKES, true, held).await;
         let (punched, punched_secret) = server.handshake().await;
         server.round(punched, punched_secret).await.expect("answered");
         let punch = Round { punching: true, ..PROBE };
@@ -5250,8 +5241,8 @@ mod server_session_tests {
         server.stop().await;
     }
 
-    /// A staged puncher closes, and lets go of its socket, when its
-    /// handshake's window ends.
+    /// A staged puncher closes, letting go of its socket and its place under
+    /// the cap, when its handshake's window ends.
     #[tokio::test]
     async fn a_staged_puncher_closes_when_its_window_ends() {
         let window = Duration::from_millis(500);
@@ -5263,7 +5254,8 @@ mod server_session_tests {
             port_freed_within(port, window + Duration::from_secs(2)).await,
             "its socket closes with the window"
         );
-        server.stop().await;
+        let session = server.stop().await;
+        assert_eq!(session.punchers_open(), 0, "and it gives up its place under the cap");
     }
 
     /// A punch runs on past its handshake's window, as Node's server stops a
