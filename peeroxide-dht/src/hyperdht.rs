@@ -2951,7 +2951,13 @@ async fn serve(
 
     loop {
         let event = match waiting.pop_front() {
-            Some(event) => Some(event),
+            Some(event) => {
+                // Held requests are handled without waiting on the channel,
+                // so nothing else here gives way to other tasks: this yields
+                // once the task has used its share of the scheduler.
+                tokio::task::consume_budget().await;
+                Some(event)
+            }
             // A handshake's state is dropped when its window ends, not only
             // when the next event comes, so its secret does not outlive the
             // window.
@@ -5265,19 +5271,23 @@ mod server_session_tests {
     }
 
     /// While a puncher is being staged, the requests that come meanwhile
-    /// wait, up to the bound, and are answered once it ends; one past the
-    /// bound is answered at once with no reply.
+    /// wait, up to the bound, and are answered once it ends, in the order
+    /// they came and before any that comes later, the server giving way to
+    /// other tasks as it goes; one past the bound is answered at once with no
+    /// reply.
     #[tokio::test]
     async fn a_request_past_the_bound_is_refused_while_a_puncher_is_staged() {
-        let window = Duration::from_secs(2);
-        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
-        // A node that never answers holds the puncher's staging for the
-        // DHT's 1 s request timeout, if not until the window ends.
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        // A node that never answers holds the puncher's staging until the
+        // ping to it times out.
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
         add_node(&server.dht, silent.local_addr().expect("silent address").port());
+        // Built before the handshake whose window the staging runs in: this
+        // many Noise messages take about a second in a debug build.
+        let (clients, hellos): (Vec<_>, Vec<_>) =
+            (0..=MAX_WAITING_REQUESTS).map(|_| client_hello(server.key)).unzip();
+        let (later_client, later_hello) = client_hello(server.key);
         let (id, secret) = server.handshake().await;
-        let hellos: Vec<_> =
-            (0..=MAX_WAITING_REQUESTS).map(|_| client_hello(server.key).1).collect();
 
         let mut staging = server.send_round_request(id, secret, PROBE);
         let mut held: Vec<_> = hellos.into_iter().map(|msg| server.send_hello(msg)).collect();
@@ -5287,10 +5297,27 @@ mod server_session_tests {
             matches!(staging.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
             "given while the puncher is still being staged"
         );
-        staging.await.expect("the staging round is answered");
-        for answer in held {
-            assert!(answer.await.expect("server answers").is_some(), "each held request replied");
+        assert!(staging.await.expect("server answers").is_some(), "the staging round is answered");
+
+        // This test runs on one thread, so it sends again only once the
+        // server gives way.
+        let later = server.send_hello(later_hello);
+        let last = held.last_mut().expect("held requests");
+        assert!(
+            matches!(last.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the server gives way before it has answered every held request"
+        );
+        let mut ids = Vec::new();
+        for (client, answer) in clients.into_iter().zip(held) {
+            let reply = answer.await.expect("server answers").expect("each held request replied");
+            ids.push(client_finish(client, &reply).0);
         }
+        let reply = later.await.expect("server answers").expect("the later request replied");
+        ids.push(client_finish(later_client, &reply).0);
+        assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "held requests are answered in the order they came, and before a later one"
+        );
         server.stop().await;
     }
 
