@@ -101,6 +101,19 @@ fn queued_size(payload_len: usize) -> usize {
     payload_len.saturating_add(QUEUED_MESSAGE_OVERHEAD)
 }
 
+/// Counts a message about to be queued for a channel's app, unless that
+/// passes `budget`: then nothing is counted and the channel is to be closed.
+/// Every place that queues a message for the app goes through this.
+fn admit_queued(queued: &AtomicUsize, budget: Option<usize>, payload_len: usize) -> bool {
+    let size = queued_size(payload_len);
+    let total = queued.fetch_add(size, Ordering::Relaxed).saturating_add(size);
+    if budget.is_some_and(|budget| total > budget) {
+        queued.fetch_sub(size, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
 /// What an open waiting for a pair costs besides its protocol, id and
 /// handshake.
 const OPEN_OVERHEAD: usize = 128;
@@ -1649,7 +1662,11 @@ fn open_local_channel(
 
         let _ = event_tx.send(ChannelEvent::Opened { handshake: remote_hs });
         for (msg_type, data) in pending {
-            queued.fetch_add(queued_size(data.len()), Ordering::Relaxed);
+            if !admit_queued(&queued, state.channel_budget, data.len()) {
+                debug!(local_id = local_id_wire, "messages held for a channel pass its budget, closing it");
+                close_channel_internal(state, write_queue, local_id_wire, generation);
+                break;
+            }
             let _ = event_tx.send(ChannelEvent::Message {
                 message_type: msg_type as u32,
                 data,
@@ -2132,15 +2149,11 @@ fn dispatch_message(
         if !ch.opened || ch.closed {
             return;
         }
-        let queued = ch
-            .queued
-            .fetch_add(queued_size(payload.len()), Ordering::Relaxed)
-            .saturating_add(queued_size(payload.len()));
-        if state.channel_budget.is_some_and(|budget| queued > budget) {
+        if !admit_queued(&ch.queued, state.channel_budget, payload.len()) {
             // Only this channel: a pause of the whole mux would stall the
             // channels whose apps do read. The remote is told as for any
             // close, and what it sends after is dropped.
-            debug!(local_id, queued, "channel over its budget of unread messages, closing it");
+            debug!(local_id, "channel over its budget of unread messages, closing it");
             let (wire_id, generation) = (local_id + 1, ch.generation);
             close_channel_internal(state, write_queue, wire_id, generation);
             return;
@@ -3007,21 +3020,60 @@ mod tests {
         a.wait_opened().await.unwrap();
         b.wait_opened().await.unwrap();
 
-        // A hundred times the budget's worth of messages.
-        let total: u32 = 5000;
-        let sender = tokio::spawn(async move {
-            for i in 0..total {
-                a.send(0, &(i as u16).to_be_bytes()).unwrap();
-                if i % 20 == 0 {
-                    tokio::task::yield_now().await;
-                }
+        // A hundred times the budget's worth of messages, in groups that
+        // fit it: each group is read in full, and the mux then holds
+        // nothing for the app, before the next is sent.
+        for group in 0..250u32 {
+            for i in 0..20u32 {
+                a.send(0, &((group * 20 + i) as u16).to_be_bytes()).unwrap();
             }
-            a
-        });
-        for i in 0..total {
-            assert_eq!(message(&mut b).await, (i as u16).to_be_bytes());
+            for i in 0..20u32 {
+                assert_eq!(message(&mut b).await, ((group * 20 + i) as u16).to_be_bytes());
+            }
+            assert_eq!(b.queued.load(Ordering::Relaxed), 0);
         }
-        let _a = sender.await.unwrap();
+    }
+
+    // Messages the remote sent before a local channel paired with its open
+    // are queued for the app when it does, and count against the budget as
+    // any others.
+    #[test]
+    fn messages_held_for_a_channel_over_its_budget_close_it_when_it_pairs() {
+        for (budget, fit) in [(Some(0), 0), (Some(queued_size(2)), 1), (Some(2 * queued_size(2) - 1), 1)] {
+            let mut state = MuxState::new();
+            state.channel_budget = budget;
+            let mut queue = WriteQueue::new();
+            let mut other_queue = WriteQueue::new();
+            open(&mut state, &mut queue, 1, "held");
+            open(&mut state, &mut queue, 2, "other");
+            handle(&mut state, &mut queue, &encode_message(1, 0, b"aa")).unwrap();
+            handle(&mut state, &mut queue, &encode_message(1, 0, b"bb")).unwrap();
+            queue.clear();
+
+            let mut ch = create(&mut state, &mut queue, "held");
+            let mut events = Vec::new();
+            while let Ok(event) = ch.event_rx.try_recv() {
+                events.push(event);
+            }
+            assert!(matches!(events.first(), Some(ChannelEvent::Opened { .. })));
+            let delivered = events.iter().filter(|e| matches!(e, ChannelEvent::Message { .. })).count();
+            assert_eq!(delivered, fit, "budget {budget:?}");
+            assert!(matches!(events.last(), Some(ChannelEvent::Closed { is_remote: false })));
+            assert_eq!(ch.queued.load(Ordering::Relaxed), fit * queued_size(2), "a refused message is not counted");
+
+            // One Close on the wire for it, after its Open; nothing is
+            // delivered after, and a second channel still works.
+            let closes = queue.iter().filter(|out| out.frame == encode_close(1)).count();
+            assert_eq!(closes, 1);
+            assert!(matches!(ch.event_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+            handle(&mut state, &mut other_queue, &encode_message(1, 0, b"cc")).unwrap();
+            assert!(matches!(ch.event_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+            state.channel_budget = None; // the budget is the same for every channel: what is shown is that the closed one took nothing from the second
+            let mut second = create(&mut state, &mut other_queue, "other");
+            assert!(matches!(second.event_rx.try_recv(), Ok(ChannelEvent::Opened { .. })));
+            handle(&mut state, &mut other_queue, &encode_message(2, 0, b"dd")).unwrap();
+            assert!(matches!(second.event_rx.try_recv(), Ok(ChannelEvent::Message { data, .. }) if data == b"dd"));
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -185,7 +185,7 @@ Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and 
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (protomux) | `cargo test -p peeroxide-dht --lib protomux` | Unit | 45 |
+| Unit tests (protomux) | `cargo test -p peeroxide-dht --lib protomux` | Unit | 46 |
 | Unit tests (blind_relay) | `cargo test -p peeroxide-dht --lib blind_relay` | Unit | 34 |
 | Unit tests (establish_stream)| `cargo test -p peeroxide-dht --lib establish_stream` | Unit | 3 |
 | Golden fixtures (protomux) | `cargo test -p peeroxide-dht --test protomux_golden_interop` | Golden | 7 |
