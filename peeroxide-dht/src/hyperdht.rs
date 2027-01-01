@@ -6147,7 +6147,7 @@ mod server_session_tests {
 
     /// A peer whose handshakes each ask to punch runs no more than one host's
     /// share of punches at once: each round past it is answered try-later,
-    /// in the mode a relay passes on, and closes its puncher, while the
+    /// in the mode a relay passes on, and opens no puncher, while the
     /// punches the peer already runs keep running. So with every other place
     /// under the cap taken, another client is still answered, and punches.
     #[tokio::test]
@@ -6196,7 +6196,7 @@ mod server_session_tests {
         assert_eq!(
             session.punchers_open(),
             MAX_PUNCHES_PER_HOST + 1,
-            "only the punches are open: each refused round closed its puncher"
+            "only the punches are open: the refused rounds opened no puncher"
         );
     }
 
