@@ -56,10 +56,6 @@ static NEXT_STREAM_ID: AtomicU32 = AtomicU32::new(1);
 /// otherwise hold the connect forever.
 pub(crate) const STREAM_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// How long the server side keeps a passive puncher answering a client's
-/// probes, as Node's `HANDSHAKE_INITIAL_TIMEOUT`.
-const PASSIVE_PUNCHER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// How long [`run_server`] holds a handshake's state and answers its
 /// PEER_HOLEPUNCH rounds: a fixed 10 s from the handshake. The length is
 /// Node's `HANDSHAKE_INITIAL_TIMEOUT`, the time its server gives a
@@ -2696,14 +2692,6 @@ impl ServerSession {
     }
 
     /// The state of the handshake `id` names, while its window lasts.
-    #[cfg(test)]
-    fn get(&self, id: u64) -> Option<&ServerPeerState> {
-        let index = usize::try_from(id.checked_sub(self.first_id)?).ok()?;
-        let (ends, state) = self.handshakes.get(index)?;
-        (tokio::time::Instant::now() < *ends).then_some(state)
-    }
-
-    /// The state of the handshake `id` names, while its window lasts.
     fn get_mut(&mut self, id: u64) -> Option<&mut ServerPeerState> {
         let index = usize::try_from(id.checked_sub(self.first_id)?).ok()?;
         let (ends, state) = self.handshakes.get_mut(index)?;
@@ -2968,18 +2956,14 @@ async fn handle_server_holepunch(
 }
 
 /// Run a handshake's taken puncher. A punch whose probe loops ran destroys
-/// the puncher when they end, unless it connected, and the task ends with
-/// it; a punch that could not start ends it at once, as Node's server aborts
-/// the handshake then. A connected puncher goes on answering the client for
-/// as long as Node keeps a puncher waiting.
+/// the puncher when they end (a passive puncher is never marked connected,
+/// so its `auto_destroy` always destroys it); one that could not start is
+/// destroyed here, as Node's server aborts the handshake then. Either way
+/// the task ends with the puncher, and the handshake is answered no more.
 async fn run_passive_punch(mut puncher: Holepuncher) {
     let pool = SocketPool::new("0.0.0.0".into());
-    let started = match UdxRuntime::new() {
-        Ok(rt) => puncher.punch(&pool, &rt).await,
-        Err(_) => false,
-    };
-    if started && !puncher.destroyed {
-        tokio::time::sleep(PASSIVE_PUNCHER_WAIT).await;
+    if let Ok(rt) = UdxRuntime::new() {
+        puncher.punch(&pool, &rt).await;
     }
     puncher.destroy();
 }
@@ -4643,13 +4627,13 @@ mod server_session_tests {
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
         let (first, first_secret) = handshake(&config, &mut session);
         let (second, second_secret) = handshake(&config, &mut session);
-        assert_eq!(session.get(first).map(|s| s.holepunch_secret), Some(first_secret));
-        assert_eq!(session.get(second).map(|s| s.holepunch_secret), Some(second_secret));
+        assert_eq!(session.get_mut(first).map(|s| s.holepunch_secret), Some(first_secret));
+        assert_eq!(session.get_mut(second).map(|s| s.holepunch_secret), Some(second_secret));
 
         tokio::time::advance(Duration::from_millis(9_999)).await;
-        assert!(session.get(first).is_some(), "held until 10 s have passed");
+        assert!(session.get_mut(first).is_some(), "held until 10 s have passed");
         tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(session.get(first).is_none(), "not held once 10 s have passed");
+        assert!(session.get_mut(first).is_none(), "not held once 10 s have passed");
         session.retire();
         assert!(session.handshakes.is_empty(), "and its state is dropped");
     }
@@ -4662,9 +4646,9 @@ mod server_session_tests {
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, 3);
         let held: Vec<u64> = (0..3).map(|_| handshake(&config, &mut session).0).collect();
         let (newest, _) = handshake(&config, &mut session);
-        assert!(session.get(held[0]).is_none(), "the oldest is dropped");
+        assert!(session.get_mut(held[0]).is_none(), "the oldest is dropped");
         for id in [held[1], held[2], newest] {
-            assert!(session.get(id).is_some(), "the others are held");
+            assert!(session.get_mut(id).is_some(), "the others are held");
         }
 
         for _ in 0..50 {
