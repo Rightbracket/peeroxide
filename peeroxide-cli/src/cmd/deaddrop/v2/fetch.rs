@@ -455,9 +455,10 @@ pub async fn get_from_root(
     let mut last_need_publish = tokio::time::Instant::now();
     let need_publish_interval = Duration::from_secs(20);
 
-    // Sliding no-progress window: updated on every successful index/data
-    // decode. The drain loop aborts only if this stops moving forward for
-    // `chunk_timeout` seconds.
+    // Sliding no-progress window: restarted by every successful index/data
+    // decode and by every need-list round (`last_round_at`). The drain loop
+    // aborts only when the later of the two is `chunk_timeout` plus
+    // `NO_PROGRESS_GRACE` old, and never while a need-list round is due.
     let mut last_progress_at = tokio::time::Instant::now();
 
     // Index chunks and data positions whose fetch failed; retried by the
@@ -697,7 +698,7 @@ pub async fn get_from_root(
         {
             eprintln!(
                 "error: no progress for {}s; aborting",
-                chunk_timeout.as_secs()
+                (chunk_timeout + NO_PROGRESS_GRACE).as_secs()
             );
             had_error = true;
             break;

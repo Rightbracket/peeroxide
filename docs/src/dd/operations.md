@@ -31,7 +31,7 @@ In addition to the dd-specific flags shown below, both `dd put` and `dd get` acc
 | `--no-progress` | `false` | Suppress progress UI. |
 | `--output <PATH>` | `stdout` | Write payload to file instead of stdout. |
 | `--json` | `false` | Emit JSON-Lines progress. **Requires** `--output`. |
-| `--timeout <secs>` | `1200` | Sliding no-progress timeout in seconds (must be > 0). Each need-list round for a failed chunk restarts it, up to 3 rounds in a row with no chunk received. |
+| `--timeout <secs>` | `1200` | Sliding no-progress timeout in seconds (must be > 0); a get with no progress ends after this plus a 30 s grace. Each need-list round for a failed chunk restarts it, up to 3 rounds in a row with no chunk received. |
 | `--no-ack` | `false` | Suppress pickup acknowledgement announce. |
 
 *\*Key is required unless a passphrase flag is provided.*
