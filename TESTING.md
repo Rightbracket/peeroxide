@@ -185,7 +185,7 @@ Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and 
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (protomux) | `cargo test -p peeroxide-dht --lib protomux` | Unit | 37 |
+| Unit tests (protomux) | `cargo test -p peeroxide-dht --lib protomux` | Unit | 46 |
 | Unit tests (blind_relay) | `cargo test -p peeroxide-dht --lib blind_relay` | Unit | 34 |
 | Unit tests (establish_stream)| `cargo test -p peeroxide-dht --lib establish_stream` | Unit | 3 |
 | Golden fixtures (protomux) | `cargo test -p peeroxide-dht --test protomux_golden_interop` | Golden | 7 |
@@ -196,7 +196,7 @@ Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and 
 **Generator**: `node tests/node/generate-protomux-golden.js`, `node tests/node/generate-blind-relay-golden.js`
 **Node helper**: `tests/node/protomux-interop-peer.js` (spawned automatically)
 
-Passing result: Protomux framing and blind-relay control messages are byte-identical to Node.js. Protomux actor correctly handles channel multiplexing, pairing, and unpairing. Live interop confirms Rust and Node.js can multiplex data over a SecretStream using Protomux.
+Passing result: Protomux framing and blind-relay control messages are byte-identical to Node.js. Protomux actor correctly handles channel multiplexing, pairing, and unpairing. Live interop confirms Rust and Node.js can multiplex data over a SecretStream using Protomux. A channel whose app leaves more than its budget (32 MiB by default, `MuxOptions::channel_budget`) unread is closed alone, over a split stream and an unsplit one, while another channel keeps working; an app that reads keeps its channel.
 
 ### Hyperswarm
 
