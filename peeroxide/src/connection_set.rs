@@ -36,6 +36,11 @@ pub(crate) struct ConnectionSlot {
 }
 
 impl ConnectionSlot {
+    /// The key and id of the slot, as its release will report them.
+    pub fn release_key(&self) -> SlotRelease {
+        (self.public_key, self.id)
+    }
+
     /// Tie the slot to the stream of the connection that took it, so that a
     /// newer connection with the same peer can close it. Returns `false` if
     /// one already has: the caller destroys the stream instead of delivering
