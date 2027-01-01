@@ -91,15 +91,14 @@ const MAX_PASSIVE_PUNCHERS: usize = 32;
 
 /// The most punches [`run_server`] runs at once for any one host. A punch
 /// counts against both addresses the round that started it gives: the host
-/// that sent the round, and the client host the round names. The sender
-/// writes the client's address itself, and any node passes a client's
-/// round on to the address the client names, so neither address alone
-/// stands for the client; run_server names no relays whose word for a
-/// client's address it could take instead. A round asking to punch past
-/// this is answered `ERROR_TRY_LATER`, as one refused the node's
-/// randomized-punch slot is, and its puncher closes; a running punch is
-/// never closed for it. A client's own punches to one server rarely overlap,
-/// and this leaves room for a few clients behind one NAT.
+/// that sent the round, and the client host the round names. Counting the
+/// sending host fits only while run_server names no relays for its clients
+/// to punch through: every client punching through a named relay would have
+/// its rounds arrive from that relay's host, and share its count. A round
+/// asking to punch past this is answered `ERROR_TRY_LATER`, as one refused
+/// the node's randomized-punch slot is, and its puncher closes; a running
+/// punch is never closed for it. A client's own punches to one server rarely
+/// overlap, and this leaves room for a few clients behind one NAT.
 const MAX_PUNCHES_PER_HOST: usize = 4;
 
 /// The most requests [`run_server`] holds while it stages a puncher. It
@@ -6118,16 +6117,15 @@ mod server_session_tests {
     /// A round asking to punch, as a client behind a consistent NAT sends it.
     const PUNCH: Round = Round { punching: true, ..PROBE };
 
-    /// A peer that completes handshake after handshake and asks each to
-    /// punch, from a consistent NAT, runs no more than one host's share of
-    /// punches at once: each round past it is answered try-later, in the
-    /// mode a relay passes on, and closes its puncher, while the punches the
-    /// peer already runs keep running. So with every other place under the
-    /// cap taken, another client is still answered, and punches.
+    /// A peer whose handshakes each ask to punch runs no more than one host's
+    /// share of punches at once: each round past it is answered try-later,
+    /// in the mode a relay passes on, and closes its puncher, while the
+    /// punches the peer already runs keep running. So with every other place
+    /// under the cap taken, another client is still answered, and punches.
     #[tokio::test]
     async fn a_client_punches_while_another_peer_floods_the_server_with_punches() {
-        // The held places stand for other hosts' punches: past its share, the
-        // flood's rounds would take every place left.
+        // The held places stand for other hosts' punches, and leave exactly
+        // the places the peer's rounds ask for.
         let flood_rounds = 2 * MAX_PUNCHES_PER_HOST;
         let held = MAX_PASSIVE_PUNCHERS - flood_rounds;
         let window = Duration::from_secs(60 * 60);
