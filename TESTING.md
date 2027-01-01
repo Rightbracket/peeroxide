@@ -302,7 +302,7 @@ Pure Rust UDX protocol implementation replacing C FFI bindings. All tests now ru
 | MTU probing | `cargo test -p libudx --test mtu_probing` | Integration | 5 |
 | Network simulation | `cargo test -p libudx --test network_sim` | Integration | 15 |
 
-**Total**: 346 tests (234 unit + 112 integration)
+**Total**: 346 tests (233 unit + 113 integration)
 
 **Shared utilities**: `libudx/tests/common/mod.rs` — `create_runtime()`, `create_bound_socket()`, `create_connected_pair()`, `random_payload()`, `verify_payload()`, `with_timeout()`
 
