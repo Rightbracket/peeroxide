@@ -170,7 +170,7 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 | Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 22 |
 | Unit tests (noise_wrap) | `cargo test -p peeroxide-dht --lib noise_wrap` | Unit | 6 |
 | Unit tests (secure_payload) | `cargo test -p peeroxide-dht --lib secure_payload` | Unit | 11 |
-| Unit tests (run_server handshake state) | `cargo test -p peeroxide-dht --lib server_session` | Unit | 17 |
+| Unit tests (run_server handshake state) | `cargo test -p peeroxide-dht --lib server_session` | Unit | 21 |
 | Golden fixtures (IK) | `cargo test -p peeroxide-dht --test noise_ik_golden_interop` | Golden | 3 |
 | Golden fixtures (secure_payload) | `cargo test -p peeroxide-dht --test secure_payload_golden_interop` | Golden | 3 |
 | Integration (2-node handshake) | `cargo test -p peeroxide-dht --test hyperdht_connect_interop` | Live | 1 |
@@ -180,7 +180,7 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 **Fixtures**: `tests/interop/noise-ik-fixtures.json`, `tests/interop/secure-payload-fixtures.json`
 **Generator**: `node tests/node/generate-noise-ik-golden.js` (secure-payload fixtures are pre-generated)
 
-Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and secure payload encrypt/decrypt all produce byte-identical output to Node.js. Two Rust HyperDHT nodes complete a full Noise IK handshake via PEER_HANDSHAKE command. `run_server` holds a handshake's state for 10 s and at most 1024 handshakes at once, the oldest dropped first, and answers a PEER_HOLEPUNCH round only for a held handshake, named by the id its reply gave, and only within its window, a puncher's staging included. A handshake's rounds share one puncher, at most 32 are open at once, punches that outlive their handshake included, and a randomized punch refused while another holds the node's slot, or until 20 s after the last ended, is answered `ERROR_TRY_LATER`, which reaches a client through a relay; once a punch has ended or could not start, its handshake gets no answer. NAT simulation tests require Docker with Linux containers.
+Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and secure payload encrypt/decrypt all produce byte-identical output to Node.js. Two Rust HyperDHT nodes complete a full Noise IK handshake via PEER_HANDSHAKE command. `run_server` holds a handshake's state for 10 s and at most 1024 handshakes at once, the oldest dropped first, and answers a PEER_HOLEPUNCH round only for a held handshake, named by the id its reply gave, and only within its window, a puncher's staging included. A handshake's rounds share one puncher, at most 32 are open at once, punches that outlive their handshake included, and when all are open a new handshake's round closes the puncher staged longest ago that is not punching; while a puncher is being staged, up to 1024 requests wait and one past that is answered at once with no reply; a randomized punch refused while another holds the node's slot, or until 20 s after the last ended, is answered `ERROR_TRY_LATER`, which reaches a client through a relay; once a punch has ended or could not start, its handshake gets no answer. NAT simulation tests require Docker with Linux containers.
 
 ### Relay
 

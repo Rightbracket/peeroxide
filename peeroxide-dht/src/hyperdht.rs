@@ -79,9 +79,21 @@ const MAX_SERVER_HANDSHAKES: usize = 1024;
 /// The most punchers [`run_server`] keeps open at once, staged or punching,
 /// each with at least one socket. Node opens one for every handshake, but a
 /// remote peer can start handshakes as fast as it likes, and sockets run out
-/// long before memory does. Past this a new handshake's PEER_HOLEPUNCH round
-/// is not answered and opens nothing until one closes.
+/// long before memory does. When this many are open, a new handshake's first
+/// PEER_HOLEPUNCH round closes the puncher staged longest ago that is not yet
+/// punching, and that puncher's handshake is answered no more, so punchers
+/// staged earlier never keep a new client waiting. A client slow to ask for
+/// its punch can lose its puncher this way. A running punch is never closed
+/// to make room: while every open puncher is punching, the round is not
+/// answered and opens nothing.
 const MAX_PASSIVE_PUNCHERS: usize = 32;
+
+/// The most requests [`run_server`] holds while it stages a puncher. It
+/// stages one at a time and answers nothing else meanwhile, which can take
+/// seconds, while remote peers send as fast as they like. A request past
+/// this is answered at once with no reply. Legitimate traffic stays far
+/// below it.
+const MAX_WAITING_REQUESTS: usize = 1024;
 
 /// How long a connection through a relay has from the start of its
 /// connection to the relay to the relay's pairing, as Node's `relayTimeout`.
@@ -2723,6 +2735,8 @@ pub struct ServerSession {
     running: Vec<PunchTask>,
     /// How many punchers are open, each counted by its [`OpenPuncher`].
     open_punchers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How many punchers the session has staged, numbering each in turn.
+    stagings: u64,
 }
 
 impl ServerSession {
@@ -2734,6 +2748,7 @@ impl ServerSession {
             capacity,
             running: Vec::new(),
             open_punchers: Default::default(),
+            stagings: 0,
         }
     }
 
@@ -2758,12 +2773,12 @@ impl ServerSession {
         self.handshakes.push_back((ends, state));
     }
 
-    /// The handshake `id` names, with the time its window ends, while its
-    /// window lasts.
-    fn get_mut(&mut self, id: u64) -> Option<(tokio::time::Instant, &mut ServerPeerState)> {
+    /// Where in `handshakes` the handshake `id` names is held, with the time
+    /// its window ends, while its window lasts.
+    fn find(&self, id: u64) -> Option<(tokio::time::Instant, usize)> {
         let index = usize::try_from(id.checked_sub(self.first_id)?).ok()?;
-        let (ends, state) = self.handshakes.get_mut(index)?;
-        (tokio::time::Instant::now() < *ends).then_some((*ends, state))
+        let (ends, _) = self.handshakes.get(index)?;
+        (tokio::time::Instant::now() < *ends).then_some((*ends, index))
     }
 
     /// Drop every handshake whose window has ended.
@@ -2800,6 +2815,20 @@ impl ServerSession {
     fn next_end(&self) -> Option<tokio::time::Instant> {
         self.handshakes.front().map(|(ends, _)| *ends)
     }
+
+    /// Close the puncher staged longest ago that is not yet punching, if any
+    /// is, giving up its socket and its place under the cap. Its handshake
+    /// is answered no more. Every staged puncher belongs to a held
+    /// handshake, since one closes when its handshake is let go.
+    fn close_oldest_staged(&mut self) -> bool {
+        let oldest = self
+            .handshakes
+            .iter_mut()
+            .filter_map(|(_, state)| state.passive.as_mut())
+            .filter(|passive| passive.puncher.is_some())
+            .min_by_key(|passive| passive.staged);
+        oldest.and_then(|passive| passive.puncher.take()).is_some()
+    }
 }
 
 #[allow(dead_code)]
@@ -2817,8 +2846,11 @@ struct ServerPeerState {
 /// this one, as Node's server keeps one per handshake, so repeating rounds
 /// opens no more sockets.
 struct PassivePunch {
-    /// The staged puncher; `None` once a punching round has taken it.
+    /// The staged puncher; `None` once a punching round has taken it, or
+    /// once it was closed to make room under the cap.
     puncher: Option<StagedPuncher>,
+    /// The puncher's place in the order the session staged its punchers.
+    staged: u64,
     /// The addresses every reply for the handshake advertises.
     local_addrs: Vec<Ipv4Peer>,
     /// The task running the taken puncher.
@@ -2883,7 +2915,12 @@ impl Drop for PunchTask {
 /// is still being staged when its handshake's window ends.
 ///
 /// A handshake's first round opens its one puncher, which every later round
-/// uses, and at most 32 punchers are open at once. A round asking the server
+/// uses, and at most 32 punchers are open at once. When all 32 are open, a
+/// first round closes the puncher staged longest ago that is not yet
+/// punching, whose handshake is answered no more, and gets no reply only
+/// while every open puncher is punching. While a puncher is being staged, up
+/// to 1024 requests that come meanwhile wait, in order, and one past that is
+/// answered at once with no reply. A round asking the server
 /// to punch that would be a randomized punch while another holds the node's
 /// slot, or within 20 s of the last one, is answered `ERROR_TRY_LATER` and
 /// ends its handshake, as Node `hyperdht` 6.37 answers it when it offers no
@@ -2908,20 +2945,33 @@ async fn serve(
     session: &mut ServerSession,
 ) {
     let pool = SocketPool::new("0.0.0.0".into());
+    // Requests that came while a puncher was being staged, in the order they
+    // came, all handled before any later one.
+    let mut waiting = std::collections::VecDeque::new();
 
     loop {
-        // A handshake's state is dropped when its window ends, not only when
-        // the next event comes, so its secret does not outlive the window.
-        let event = match session.next_end() {
-            Some(ends) => tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(ends) => {
-                    session.retire();
-                    continue;
-                }
-                event = event_rx.recv() => event,
+        let event = match waiting.pop_front() {
+            Some(event) => {
+                // Held requests are handled without waiting on the channel,
+                // so nothing else here gives way to other tasks: this yields
+                // once the task has used its share of the scheduler.
+                tokio::task::consume_budget().await;
+                Some(event)
+            }
+            // A handshake's state is dropped when its window ends, not only
+            // when the next event comes, so its secret does not outlive the
+            // window.
+            None => match session.next_end() {
+                Some(ends) => tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(ends) => {
+                        session.retire();
+                        continue;
+                    }
+                    event = event_rx.recv() => event,
+                },
+                None => event_rx.recv().await,
             },
-            None => event_rx.recv().await,
         };
         let Some(event) = event else { break };
         match event {
@@ -2948,7 +2998,7 @@ async fn serve(
                 target: _,
                 reply_tx,
             } => {
-                let reply = handle_server_holepunch(
+                let handling = handle_server_holepunch(
                     &config,
                     &pool,
                     &runtime,
@@ -2956,10 +3006,39 @@ async fn serve(
                     session,
                     &msg,
                     &peer_address,
-                )
-                .await;
+                );
+                let reply = hold_requests_while(handling, &mut event_rx, &mut waiting).await;
                 let _ = reply_tx.send(reply);
             }
+        }
+    }
+}
+
+/// `handling`'s result, taking the requests that come while it runs into
+/// `waiting` until it holds [`MAX_WAITING_REQUESTS`]; each past that is
+/// answered at once with no reply.
+async fn hold_requests_while<T>(
+    handling: impl std::future::Future<Output = T>,
+    event_rx: &mut mpsc::UnboundedReceiver<ServerEvent>,
+    waiting: &mut std::collections::VecDeque<ServerEvent>,
+) -> T {
+    let mut handling = std::pin::pin!(handling);
+    // A closed channel yields `None` at once on every poll.
+    let mut open = true;
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut handling => return done,
+            event = event_rx.recv(), if open => match event {
+                Some(event) if waiting.len() < MAX_WAITING_REQUESTS => waiting.push_back(event),
+                Some(
+                    ServerEvent::PeerHandshake { reply_tx, .. }
+                    | ServerEvent::PeerHolepunch { reply_tx, .. },
+                ) => {
+                    let _ = reply_tx.send(None);
+                }
+                None => open = false,
+            },
         }
     }
 }
@@ -2975,9 +3054,10 @@ async fn handle_server_holepunch(
     peer_address: &Ipv4Peer,
 ) -> Option<Vec<u8>> {
     session.retire();
-    let punchers_open = session.punchers_open();
-    let open_punchers = session.open_punchers.clone();
-    let (ends, state) = session.get_mut(msg.id)?;
+    // The handshake keeps this place while the round is handled: only this
+    // function touches the session meanwhile, and it adds or drops none.
+    let (ends, index) = session.find(msg.id)?;
+    let state = &mut session.handshakes.get_mut(index)?.1;
     let sp = SecurePayload::new(state.holepunch_secret);
     let remote_hp = sp.decrypt(&msg.payload).ok()?;
 
@@ -2991,10 +3071,13 @@ async fn handle_server_holepunch(
             );
         }
     } else {
-        if punchers_open >= MAX_PASSIVE_PUNCHERS {
+        // Authenticated by its decrypt, the round may close another
+        // handshake's puncher. Room is made before staging, so no more than
+        // the cap are ever open, this staging included.
+        if session.punchers_open() >= MAX_PASSIVE_PUNCHERS && !session.close_oldest_staged() {
             return None;
         }
-        let open = OpenPuncher::new(&open_punchers);
+        let open = OpenPuncher::new(&session.open_punchers);
         // Only a dialling client reads a puncher's events.
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         // The handshake's deadline holds while its puncher is staged: NAT
@@ -3005,9 +3088,12 @@ async fn handle_server_holepunch(
             stage_passive_puncher(pool, runtime, peer_address, &remote_hp, event_tx, Some(dht));
         let (puncher, local_addrs) = staged_before(ends, staging).await?.ok()?;
         let puncher = StagedPuncher { puncher, _open: open };
-        state.passive = Some(PassivePunch { puncher: Some(puncher), local_addrs, task: None });
+        let staged = session.stagings;
+        session.stagings += 1;
+        session.handshakes.get_mut(index)?.1.passive =
+            Some(PassivePunch { puncher: Some(puncher), staged, local_addrs, task: None });
     }
-    let passive = state.passive.as_mut()?;
+    let passive = session.handshakes.get_mut(index)?.1.passive.as_mut()?;
     // A punch that ran has destroyed its puncher: the addresses a reply would
     // give are of closed sockets.
     if !passive.is_open() {
@@ -4748,6 +4834,13 @@ mod server_session_tests {
         client_finish(nw, &reply)
     }
 
+    /// The holepunch secret the session holds for handshake `id`, while its
+    /// window lasts.
+    fn held_secret(session: &ServerSession, id: u64) -> Option<[u8; 32]> {
+        let (_, index) = session.find(id)?;
+        Some(session.handshakes[index].1.holepunch_secret)
+    }
+
     /// The window is Node's: its server gives a handshake's puncher 10 s
     /// (`HANDSHAKE_INITIAL_TIMEOUT`) to start punching, and a Node client
     /// starts within it.
@@ -4757,13 +4850,13 @@ mod server_session_tests {
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
         let (first, first_secret) = handshake(&config, &mut session);
         let (second, second_secret) = handshake(&config, &mut session);
-        assert_eq!(session.get_mut(first).map(|(_, s)| s.holepunch_secret), Some(first_secret));
-        assert_eq!(session.get_mut(second).map(|(_, s)| s.holepunch_secret), Some(second_secret));
+        assert_eq!(held_secret(&session, first), Some(first_secret));
+        assert_eq!(held_secret(&session, second), Some(second_secret));
 
         tokio::time::advance(Duration::from_millis(9_999)).await;
-        assert!(session.get_mut(first).is_some(), "held until 10 s have passed");
+        assert!(session.find(first).is_some(), "held until 10 s have passed");
         tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(session.get_mut(first).is_none(), "not held once 10 s have passed");
+        assert!(session.find(first).is_none(), "not held once 10 s have passed");
         session.retire();
         assert!(session.handshakes.is_empty(), "and its state is dropped");
     }
@@ -4776,9 +4869,9 @@ mod server_session_tests {
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, 3);
         let held: Vec<u64> = (0..3).map(|_| handshake(&config, &mut session).0).collect();
         let (newest, _) = handshake(&config, &mut session);
-        assert!(session.get_mut(held[0]).is_none(), "the oldest is dropped");
+        assert!(session.find(held[0]).is_none(), "the oldest is dropped");
         for id in [held[1], held[2], newest] {
-            assert!(session.get_mut(id).is_some(), "the others are held");
+            assert!(session.find(id).is_some(), "the others are held");
         }
 
         for _ in 0..50 {
@@ -4820,6 +4913,10 @@ mod server_session_tests {
     /// randomized punch.
     const RANDOM_PUNCH: Round =
         Round { mode: MODE_FROM_RELAY, firewall: FIREWALL_RANDOM, punching: true };
+
+    /// The token a test client's round carries, which the server's reply
+    /// gives back as its remote token.
+    const ROUND_TOKEN: [u8; 32] = [9u8; 32];
 
     impl Server {
         async fn start(window: Duration, capacity: usize) -> Self {
@@ -4879,8 +4976,9 @@ mod server_session_tests {
             Self { key, events, task, dht, _dht_task: dht_task, samplers, _runtime: runtime }
         }
 
-        async fn handshake(&self) -> (u64, [u8; 32]) {
-            let (nw, msg) = client_hello(self.key);
+        /// Send the server a client's first handshake message, `msg`, as a
+        /// relay hands it on, and the channel its answer comes on.
+        fn send_hello(&self, msg: HandshakeMessage) -> oneshot::Receiver<Option<Vec<u8>>> {
             let (reply_tx, reply_rx) = oneshot::channel();
             self.events
                 .send(ServerEvent::PeerHandshake {
@@ -4891,7 +4989,13 @@ mod server_session_tests {
                     reply_tx,
                 })
                 .expect("server running");
-            let reply = reply_rx
+            reply_rx
+        }
+
+        async fn handshake(&self) -> (u64, [u8; 32]) {
+            let (nw, msg) = client_hello(self.key);
+            let reply = self
+                .send_hello(msg)
                 .await
                 .expect("server answers")
                 .expect("the server replies to the handshake");
@@ -4913,7 +5017,24 @@ mod server_session_tests {
             secret: [u8; 32],
             round: Round,
         ) -> Option<(u64, HolepunchPayload)> {
-            let token = [9u8; 32];
+            let reply = self.send_round_request(id, secret, round).await.expect("server answers")?;
+            let reply = decode_holepunch_msg_from_bytes(&reply).expect("decode round reply");
+            let mode = reply.mode;
+            let reply = SecurePayload::new(secret)
+                .decrypt(&reply.payload)
+                .expect("the reply is encrypted for this handshake");
+            assert_eq!(reply.remote_token, Some(ROUND_TOKEN), "the reply answers this round");
+            Some((mode, reply))
+        }
+
+        /// Send the server a round as `send_round` does, and the channel its
+        /// answer comes on.
+        fn send_round_request(
+            &self,
+            id: u64,
+            secret: [u8; 32],
+            round: Round,
+        ) -> oneshot::Receiver<Option<Vec<u8>>> {
             let payload = SecurePayload::new(secret)
                 .encrypt(&HolepunchPayload {
                     error: ERROR_NONE,
@@ -4923,7 +5044,7 @@ mod server_session_tests {
                     punching: round.punching,
                     addresses: Some(vec![client_address()]),
                     remote_address: None,
-                    token: Some(token),
+                    token: Some(ROUND_TOKEN),
                     remote_token: None,
                 })
                 .expect("encrypt round");
@@ -4942,14 +5063,7 @@ mod server_session_tests {
                     reply_tx,
                 })
                 .expect("server running");
-            let reply = reply_rx.await.expect("server answers")?;
-            let reply = decode_holepunch_msg_from_bytes(&reply).expect("decode round reply");
-            let mode = reply.mode;
-            let reply = SecurePayload::new(secret)
-                .decrypt(&reply.payload)
-                .expect("the reply is encrypted for this handshake");
-            assert_eq!(reply.remote_token, Some(token), "the reply answers this round");
-            Some((mode, reply))
+            reply_rx
         }
 
         /// Close the server's events and return its session once it ends.
@@ -5156,6 +5270,57 @@ mod server_session_tests {
         assert_eq!(session.punchers_open(), 0, "and gives up its place under the cap");
     }
 
+    /// While a puncher is being staged, the requests that come meanwhile
+    /// wait, up to the bound, and are answered once it ends, in the order
+    /// they came and before any that comes later, the server giving way to
+    /// other tasks as it goes; one past the bound is answered at once with no
+    /// reply.
+    #[tokio::test]
+    async fn a_request_past_the_bound_is_refused_while_a_puncher_is_staged() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        // A node that never answers holds the puncher's staging until the
+        // ping to it times out.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        add_node(&server.dht, silent.local_addr().expect("silent address").port());
+        // Built before the handshake whose window the staging runs in: this
+        // many Noise messages take about a second in a debug build.
+        let (clients, hellos): (Vec<_>, Vec<_>) =
+            (0..=MAX_WAITING_REQUESTS).map(|_| client_hello(server.key)).unzip();
+        let (later_client, later_hello) = client_hello(server.key);
+        let (id, secret) = server.handshake().await;
+
+        let mut staging = server.send_round_request(id, secret, PROBE);
+        let mut held: Vec<_> = hellos.into_iter().map(|msg| server.send_hello(msg)).collect();
+        let refused = held.pop().expect("one past the bound");
+        assert_eq!(refused.await.expect("server answers"), None, "past the bound, no reply");
+        assert!(
+            matches!(staging.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "given while the puncher is still being staged"
+        );
+        assert!(staging.await.expect("server answers").is_some(), "the staging round is answered");
+
+        // This test runs on one thread, so it sends again only once the
+        // server gives way.
+        let later = server.send_hello(later_hello);
+        let last = held.last_mut().expect("held requests");
+        assert!(
+            matches!(last.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the server gives way before it has answered every held request"
+        );
+        let mut ids = Vec::new();
+        for (client, answer) in clients.into_iter().zip(held) {
+            let reply = answer.await.expect("server answers").expect("each held request replied");
+            ids.push(client_finish(client, &reply).0);
+        }
+        let reply = later.await.expect("server answers").expect("the later request replied");
+        ids.push(client_finish(later_client, &reply).0);
+        assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "held requests are answered in the order they came, and before a later one"
+        );
+        server.stop().await;
+    }
+
     /// Staging whose last poll runs on past the handshake's deadline, as when
     /// other work holds up the server's thread, ends inside the poll that
     /// `timeout_at` gives it before checking its deadline. The window's end
@@ -5196,22 +5361,23 @@ mod server_session_tests {
     }
 
     /// A punch that runs on past its handshake's window keeps its place under
-    /// the cap until it ends, beside a puncher staged for a held handshake.
+    /// the cap until it ends, and is not closed to make room: with every
+    /// other place taken and none staged, a new handshake's round gets no
+    /// reply and opens nothing.
     #[tokio::test]
     async fn a_punch_past_its_window_keeps_its_place_under_the_cap() {
-        // With all but two places held, the punch and one staged puncher fill
-        // the cap, so after the punch's window only two handshakes are made:
-        // both must fit in one window, and come before the 11 s punch ends
-        // (`a_handshake_whose_punch_ended_is_not_answered`). A 5 s window
-        // leaves about 5 s for them under each bound.
+        // The held places stand for other punches. The rounds after the
+        // punch's 5 s window come before the 11 s punch ends
+        // (`a_handshake_whose_punch_ended_is_not_answered`).
         let window = Duration::from_secs(5);
-        let held = MAX_PASSIVE_PUNCHERS - 2;
+        let held = MAX_PASSIVE_PUNCHERS - 1;
         let server = Server::start_with(window, MAX_SERVER_HANDSHAKES, true, held).await;
         let (punched, punched_secret) = server.handshake().await;
         server.round(punched, punched_secret).await.expect("answered");
         let punch = Round { punching: true, ..PROBE };
         let (_, reply) = server.send_round(punched, punched_secret, punch).await.expect("answered");
         assert!(reply.punching, "the server punches");
+        let port = puncher_port(&reply);
 
         tokio::time::sleep(window).await;
         assert!(
@@ -5219,10 +5385,11 @@ mod server_session_tests {
             "the punch's handshake has ended"
         );
         let (id, secret) = server.handshake().await;
-        assert!(server.round(id, secret).await.is_some(), "staged beside the punch");
-        let (id, secret) = server.handshake().await;
         assert!(server.round(id, secret).await.is_none(), "the punch still holds its place");
-        server.stop().await;
+        assert!(port_in_use(port), "and it still runs");
+        // The held places are given up as the server stops; the punch's is not.
+        let session = server.stop().await;
+        assert_eq!(session.punchers_open(), 1, "only the punch is open: the round opened nothing");
     }
 
     /// Node's server keeps one puncher per handshake, so a client repeating
@@ -5287,21 +5454,136 @@ mod server_session_tests {
     }
 
     /// Every open puncher holds a socket, and a remote peer can start
-    /// handshakes as fast as it likes: past the cap, a new handshake's round
-    /// gets no reply and opens nothing.
+    /// handshakes as fast as it likes: however many handshakes stage a
+    /// puncher, no more than the cap are open, each new one past it taking
+    /// the place of one it closes.
     #[tokio::test]
     async fn open_punchers_are_capped() {
         // 33 handshakes and their rounds have outlasted a 10 s window on a
         // Windows runner. Under a window no run outlasts, no handshake ends,
-        // so only the cap can refuse the last round.
+        // so no puncher closes but to make room.
         let window = Duration::from_secs(60 * 60);
         let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
-        for _ in 0..MAX_PASSIVE_PUNCHERS {
+        for _ in 0..MAX_PASSIVE_PUNCHERS + 8 {
             let (id, secret) = server.handshake().await;
-            assert!(server.round(id, secret).await.is_some(), "answered below the cap");
+            assert!(server.round(id, secret).await.is_some(), "answered, at the cap or below it");
         }
+        let session = server.stop().await;
+        assert_eq!(session.punchers_open(), MAX_PASSIVE_PUNCHERS);
+    }
+
+    /// Whether the puncher that held `port` has closed, once another has
+    /// been staged after it: the new one, `staged_after`, can only have been
+    /// given the same port once the old one let go of it.
+    async fn closed_before(port: u16, staged_after: &HolepunchPayload) -> bool {
+        puncher_port(staged_after) == port || port_freed_within(port, Duration::from_secs(2)).await
+    }
+
+    /// With the cap full, a new handshake's round closes the puncher staged
+    /// longest ago, whatever the age of its handshake, and that one alone:
+    /// its handshake is answered no more, and every other staged puncher
+    /// stays open.
+    #[tokio::test]
+    async fn past_the_cap_the_puncher_staged_first_is_closed() {
+        let window = Duration::from_secs(60 * 60);
+        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
+        let mut handshakes = Vec::new();
+        for _ in 0..MAX_PASSIVE_PUNCHERS {
+            handshakes.push(server.handshake().await);
+        }
+        // Staged newest handshake first, so staging order and handshake
+        // order disagree.
+        let mut staged = Vec::new();
+        for &(id, secret) in handshakes.iter().rev() {
+            let port = puncher_port(&server.round(id, secret).await.expect("answered"));
+            staged.push((id, secret, port));
+        }
+
+        for (i, &(closed, closed_secret, closed_port)) in staged[..2].iter().enumerate() {
+            let (id, secret) = server.handshake().await;
+            let reply = server.round(id, secret).await.expect("answered past the cap");
+            assert!(closed_before(closed_port, &reply).await, "the puncher staged first closes");
+            assert!(server.round(closed, closed_secret).await.is_none(), "its handshake has ended");
+            let (next, next_secret, next_port) = staged[i + 1];
+            assert!(server.round(next, next_secret).await.is_some(), "the one staged next is kept");
+            assert!(port_in_use(next_port), "with its socket");
+        }
+        for &(id, secret, port) in &staged[2..] {
+            assert!(port_in_use(port), "the others stay open");
+            assert!(server.round(id, secret).await.is_some(), "and are answered");
+        }
+        let session = server.stop().await;
+        assert_eq!(session.punchers_open(), MAX_PASSIVE_PUNCHERS, "one closed for each staged");
+    }
+
+    /// A running punch is not closed to make room, though its puncher was
+    /// staged before every other: the puncher staged longest ago that is not
+    /// punching is closed instead.
+    #[tokio::test]
+    async fn a_punch_is_not_closed_to_make_room() {
+        let window = Duration::from_secs(60 * 60);
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
+        let (punched, punched_secret) = server.handshake().await;
+        server.round(punched, punched_secret).await.expect("answered");
+        let mut staged = Vec::new();
+        for _ in 1..MAX_PASSIVE_PUNCHERS {
+            let (id, secret) = server.handshake().await;
+            let reply = server.round(id, secret).await.expect("answered");
+            staged.push((id, secret, puncher_port(&reply)));
+        }
+        // The punch starts only now, with the cap full, so it runs through
+        // the next round whatever the staging took (11 s,
+        // `a_handshake_whose_punch_ended_is_not_answered`).
+        let punch = Round { punching: true, ..PROBE };
+        let (_, reply) = server.send_round(punched, punched_secret, punch).await.expect("answered");
+        assert!(reply.punching, "the server punches");
+        let punch_port = puncher_port(&reply);
+
         let (id, secret) = server.handshake().await;
-        assert!(server.round(id, secret).await.is_none(), "not answered past the cap");
+        let reply = server.round(id, secret).await.expect("answered past the cap");
+        let (oldest, oldest_secret, oldest_port) = staged[0];
+        assert!(closed_before(oldest_port, &reply).await, "the oldest staged puncher closes");
+        assert!(server.round(oldest, oldest_secret).await.is_none(), "its handshake has ended");
+        assert!(server.round(punched, punched_secret).await.is_some(), "the punch's is answered");
+        assert!(runs_on(punch_port).await, "and the punch runs on");
+        server.stop().await;
+    }
+
+    /// Whether the punch holding `port` is still running half a second on:
+    /// one that was closed, or could not start, lets go of its socket within
+    /// a runtime turn or two.
+    async fn runs_on(port: u16) -> bool {
+        !port_freed_within(port, Duration::from_millis(500)).await
+    }
+
+    /// While a peer keeps the cap full of staged punchers, handshake after
+    /// handshake, another client's round is still answered, and the client
+    /// can start its punch as long as fewer than the cap's worth of punchers
+    /// are staged after its own.
+    #[tokio::test]
+    async fn a_client_is_answered_and_punches_while_another_keeps_the_cap_full() {
+        let window = Duration::from_secs(60 * 60);
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
+        let flood = || async {
+            let (id, secret) = server.handshake().await;
+            server.round(id, secret).await.expect("the flood is answered too");
+        };
+        for _ in 0..MAX_PASSIVE_PUNCHERS {
+            flood().await;
+        }
+
+        let (client, client_secret) = server.handshake().await;
+        server.round(client, client_secret).await.expect("the client is answered");
+        // Each closes the oldest of the flood's punchers staged before the
+        // client's; one more would close the client's.
+        for _ in 1..MAX_PASSIVE_PUNCHERS {
+            flood().await;
+        }
+        let punch = Round { punching: true, ..PROBE };
+        let (_, reply) = server.send_round(client, client_secret, punch).await.expect("answered");
+        assert_eq!(reply.error, ERROR_NONE);
+        assert!(reply.punching, "the server punches");
+        assert!(runs_on(puncher_port(&reply)).await, "the client's punch runs");
         server.stop().await;
     }
 
