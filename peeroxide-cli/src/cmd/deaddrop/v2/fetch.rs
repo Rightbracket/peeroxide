@@ -965,6 +965,7 @@ mod tests {
 
     use super::super::build::build_tree_from_bytes;
     use super::super::need::decode_need_list;
+    use super::super::publish::start_sender_loop;
     use super::super::wire::DATA_PAYLOAD_MAX;
     use crate::cmd::deaddrop::progress::state::Phase;
 
@@ -1004,11 +1005,11 @@ mod tests {
     /// Runs one `get_from_root` of `file` (a drop of 70 data chunks or fewer)
     /// and returns its exit code and the output bytes, if any. The withheld
     /// record is published only once a need-list of seq >= `serve_from_seq`
-    /// covers it.
+    /// covers it, or, when that is `None`, by the real sender loop.
     async fn get_with_withheld(
         file: &[u8],
         withheld: Withheld,
-        serve_from_seq: u64,
+        serve_from_seq: Option<u64>,
         timeout: u64,
     ) -> (i32, Option<Vec<u8>>) {
         let boot = spawn_node(None).await;
@@ -1019,7 +1020,7 @@ mod tests {
         let receiver = spawn_node(Some(port)).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
 
-        let tree = build_tree_from_bytes(&[7u8; 32], file).unwrap();
+        let tree = Arc::new(build_tree_from_bytes(&[7u8; 32], file).unwrap());
         let root_pk = tree.root_keypair.public_key;
         sender
             .handle
@@ -1060,9 +1061,28 @@ mod tests {
         let restore_leaf = withheld_leaf.map(|i| {
             (tree.index_chunks[i].keypair.clone(), tree.index_chunks[i].encoded.clone())
         });
+        // With no `serve_from_seq` the sender is the real `dd put` loop
+        // (dispatcher and need-watcher) instead of the stand-in responder.
+        let sender_state = ProgressState::new_with_wire(
+            Phase::Put,
+            0x02,
+            Arc::from("out"),
+            sender.handle.wire_counters(),
+        );
+        let sender_reporter = ProgressReporter::from_args(sender_state, true, false);
+        let real_sender = serve_from_seq.is_none().then(|| {
+            start_sender_loop(
+                sender.handle.clone(),
+                tree.clone(),
+                sender_reporter.operation_factory(),
+            )
+        });
         let responder_handle = sender.handle.clone();
         let topic = need_topic(&root_pk);
         let responder = tokio::spawn(async move {
+            let Some(serve_from_seq) = serve_from_seq else {
+                return;
+            };
             loop {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let Ok(found) = responder_handle.lookup(topic).await else {
@@ -1122,6 +1142,9 @@ mod tests {
         .await
         .expect("get_from_root hung");
         responder.abort();
+        if let Some(shutdown) = real_sender {
+            shutdown.cancel();
+        }
         (code, std::fs::read(&out).ok())
     }
 
@@ -1134,7 +1157,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn last_data_chunk_failing_late_is_recovered_through_the_need_list() {
         let file = drop_of(5);
-        let (code, out) = get_with_withheld(&file, Withheld::Data(2), 1, 4).await;
+        let (code, out) = get_with_withheld(&file, Withheld::Data(2), Some(1), 4).await;
         assert_eq!(code, 0, "get should recover the missing chunk");
         assert_eq!(out.as_deref(), Some(file.as_slice()));
     }
@@ -1144,7 +1167,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn repeat_request_for_the_same_missing_set_is_published_with_a_new_seq() {
         let file = drop_of(5);
-        let (code, out) = get_with_withheld(&file, Withheld::Data(2), 2, 4).await;
+        let (code, out) = get_with_withheld(&file, Withheld::Data(2), Some(2), 4).await;
         assert_eq!(code, 0, "the second need-list should bring the chunk back");
         assert_eq!(out.as_deref(), Some(file.as_slice()));
     }
@@ -1156,7 +1179,7 @@ mod tests {
     async fn get_ends_with_an_error_when_nobody_answers_the_need_list() {
         let file = drop_of(5);
         let started = tokio::time::Instant::now();
-        let (code, out) = get_with_withheld(&file, Withheld::Data(2), u64::MAX, 2).await;
+        let (code, out) = get_with_withheld(&file, Withheld::Data(2), Some(u64::MAX), 2).await;
         assert_eq!(code, 1);
         assert_eq!(out, None, "an incomplete output must not be left behind");
         assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
@@ -1167,8 +1190,25 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn failed_index_chunk_is_recovered_through_the_need_list() {
         let file = drop_of(70);
-        let (code, out) = get_with_withheld(&file, Withheld::Leaf(1), 1, 4).await;
+        let (code, out) = get_with_withheld(&file, Withheld::Leaf(1), Some(1), 4).await;
         assert_eq!(code, 0, "get should recover the missing index chunk");
+        assert_eq!(out.as_deref(), Some(file.as_slice()));
+    }
+
+    /// Issue #76 with the real `dd put` sender loop (dispatcher and
+    /// `run_need_watcher`): it polls the need topic every few seconds and
+    /// republishes the chunk the receiver asked for, so the get recovers a
+    /// data chunk and a leaf index chunk that were missing at first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn real_sender_republishes_a_last_chunk_the_get_asked_for() {
+        let file = drop_of(5);
+        let (code, out) = get_with_withheld(&file, Withheld::Data(2), None, 8).await;
+        assert_eq!(code, 0, "the real sender should answer the need-list");
+        assert_eq!(out.as_deref(), Some(file.as_slice()));
+
+        let file = drop_of(70);
+        let (code, out) = get_with_withheld(&file, Withheld::Leaf(1), None, 8).await;
+        assert_eq!(code, 0, "the real sender should republish the leaf index chunk");
         assert_eq!(out.as_deref(), Some(file.as_slice()));
     }
 }

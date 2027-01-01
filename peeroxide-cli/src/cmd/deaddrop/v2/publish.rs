@@ -689,6 +689,35 @@ async fn run_need_watcher(
     }
 }
 
+/// Start the sender's dispatcher and need-watcher, as `run_put` does after
+/// its initial publish, so a test can answer a receiver through the real
+/// republish path. Cancel the returned `Shutdown` to stop both.
+#[cfg(test)]
+pub(super) fn start_sender_loop(
+    handle: HyperDhtHandle,
+    tree: Arc<BuiltTree>,
+    op_factory: OperationFactory,
+) -> Shutdown {
+    let shutdown = Shutdown::new();
+    let queue = WorkQueue::new();
+    tokio::spawn(dispatcher(
+        handle.clone(),
+        queue.clone(),
+        ConcurrencyState::new(16, None),
+        shutdown.clone(),
+    ));
+    let need_topic_key = need_topic(&tree.root_keypair.public_key);
+    tokio::spawn(run_need_watcher(
+        handle,
+        tree,
+        queue,
+        need_topic_key,
+        op_factory,
+        shutdown.clone(),
+    ));
+    shutdown
+}
+
 fn parse_max_speed(s: &str) -> Result<u64, String> {
     let s = s.trim().to_lowercase();
     if let Some(num) = s.strip_suffix('m') {
