@@ -116,3 +116,25 @@ async fn an_idle_stream_whose_remote_answers_stays_open() {
     b.write(b"me too").await.unwrap();
     assert_eq!(a.read().await.unwrap().as_deref(), Some(&b"me too"[..]));
 }
+
+/// Node clears the keep-alive when a stream ends, so a reply to a half-closed
+/// stream is read however late it comes: a keep-alive written to the ended
+/// UDX stream would fail the read instead.
+#[tokio::test]
+async fn a_half_closed_stream_reads_a_reply_that_comes_after_the_interval() {
+    let runtime = UdxRuntime::new().unwrap();
+    let Pair { mut a, a_handle, mut b, b_handle, _sockets } = connected_pair(&runtime).await;
+
+    a.write(b"request").await.unwrap();
+    a.shutdown().await.unwrap();
+    assert_eq!(b.read().await.unwrap().as_deref(), Some(&b"request"[..]));
+
+    let reply = tokio::spawn(async move {
+        tokio::time::sleep(DEFAULT_KEEP_ALIVE + Duration::from_secs(3)).await;
+        b.write(b"reply").await.unwrap();
+        b
+    });
+    assert_eq!(a.read().await.unwrap().as_deref(), Some(&b"reply"[..]));
+    assert!(!a_handle.is_closed() && !b_handle.is_closed());
+    drop(reply.await.unwrap());
+}
