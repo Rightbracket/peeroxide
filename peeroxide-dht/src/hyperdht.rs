@@ -917,8 +917,10 @@ impl HyperDhtHandle {
     /// Sends a put's writes at once and counts the nodes that stored it
     /// (replied without error) and the writes that failed in transit.
     ///
-    /// Fails as Node's `_endAfterCommit` does: when no closest node replied
-    /// to the query, and when no write was stored.
+    /// Fails when no closest node replied to the query, as Node's
+    /// `_endAfterCommit` does, and when no write was stored. Node fails only
+    /// when every write fails in transit and counts a node's error reply as
+    /// a success; a value every node refused is not stored (#78).
     async fn write_all_stored(
         &self,
         replies: &[QueryReply],
@@ -1033,7 +1035,9 @@ impl HyperDhtHandle {
             .write_all(writes.iter().map(|(r, p)| (r.from.clone(), p.clone())).collect())
             .await;
 
-        // Acks are taken in reply order, as Node's `Announcer` pushes them.
+        // Acks are taken in the order of the query's replies. Node's
+        // `Announcer` takes them in the order they arrive, which varies from
+        // run to run; the reply order is what this code did before.
         for ((reply, _), ack) in writes.iter().zip(acks) {
             // A node that did not take the announce is no relay for it, as
             // Node's `Announcer._commit` returns on `res.error !== 0`.

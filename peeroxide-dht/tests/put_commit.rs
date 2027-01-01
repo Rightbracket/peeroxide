@@ -95,15 +95,16 @@ async fn silent_request_time(client: &HyperDhtHandle, silent_port: u16) -> Durat
     started.elapsed()
 }
 
-/// One node of the closest set answers the query, then goes silent. The
-/// put must take the time that node's request takes to give up once, not
-/// that time twice (a commit round of the query, then the write).
+/// Two nodes of the closest set answer the query, then go silent. Each put
+/// must take the time one such request takes to give up, once: not twice
+/// (a commit round of the query, then the write), and not once for each
+/// silent node, as writes one after another would.
 #[tokio::test]
 async fn a_node_that_goes_silent_delays_a_put_by_one_timeout_at_most() {
     let runtime = UdxRuntime::new().expect("runtime");
     let (client, nodes) = testnet(
         &runtime,
-        &[Node::Stores, Node::Stores, Node::Stores, Node::DownAfterQuery],
+        &[Node::Stores, Node::Stores, Node::DownAfterQuery, Node::DownAfterQuery],
     )
     .await;
     let silent_port = nodes[3].local_port().await.expect("port");
@@ -113,7 +114,7 @@ async fn a_node_that_goes_silent_delays_a_put_by_one_timeout_at_most() {
     let started = Instant::now();
     let put = client.immutable_put(b"one node went down").await.expect("put");
     let took = started.elapsed();
-    assert_eq!(put.stored, 3, "the three live nodes store it");
+    assert_eq!(put.stored, 2, "the two live nodes store it");
     assert!(took < limit, "immutable_put took {took:?}, a timeout is {one_timeout:?}");
 
     let started = Instant::now();
@@ -122,8 +123,8 @@ async fn a_node_that_goes_silent_delays_a_put_by_one_timeout_at_most() {
         .await
         .expect("put");
     let took = started.elapsed();
-    assert_eq!(put.stored, 3);
-    assert_eq!(put.commit_timeouts, 1, "the silent node's write timed out");
+    assert_eq!(put.stored, 2);
+    assert_eq!(put.commit_timeouts, 2, "both silent nodes' writes timed out");
     assert!(took < limit, "mutable_put took {took:?}, a timeout is {one_timeout:?}");
 
     let started = Instant::now();
@@ -132,7 +133,7 @@ async fn a_node_that_goes_silent_delays_a_put_by_one_timeout_at_most() {
         .await
         .expect("announce");
     let took = started.elapsed();
-    assert_eq!(announced.acknowledged, 3, "only the live nodes acknowledge");
+    assert_eq!(announced.acknowledged, 2, "only the live nodes acknowledge");
     assert!(took < limit, "announce took {took:?}, a timeout is {one_timeout:?}");
 
     let _ = client.destroy().await;
