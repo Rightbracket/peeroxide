@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The swarm's holepunch server answers `ERROR_TRY_LATER` when the node's one randomized-punch slot is taken, instead of opening more sockets (see the `peeroxide-dht` changelog). Thanks to @ianfollett, whose pull request #82 first addressed the problem.
+- **The swarm's server accepts a client on whichever socket its punch landed on.** It listened on the puncher's primary socket alone, so behind a random-class NAT, where the client reaches one of the birthday sockets, the connection was lost; it now listens on each one. A punch is no longer given up 10 s after the handshake, when a randomized one can land until about 37 s. As in Node's `hyperdht`, a client has 10 s to begin punching, and from then on its place is held until the server's own punch ends. A server that cannot punch the pair of NATs answers `ERROR_ABORTED` and frees the place at once. A duplicate of a handshake is answered with the same reply for 60 s instead of 20 s, so that one relayed late does not replace a punch still running ([#80](https://github.com/Rightbracket/peeroxide/issues/80)).
 
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-v1.8.2...peeroxide-v1.8.3) - 2026-11-23
 

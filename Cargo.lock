@@ -772,6 +772,7 @@ dependencies = [
 name = "libudx"
 version = "1.8.3"
 dependencies = [
+ "libc",
  "rand",
  "rustix 1.1.4",
  "serde_json",

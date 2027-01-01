@@ -226,7 +226,8 @@ pub enum HyperDhtError {
     /// Hole punching did not succeed.
     #[error("holepunch failed")]
     HolepunchFailed,
-    /// Hole punching was aborted by the remote side.
+    /// Hole punching was given up: the remote side aborted it, or the punch
+    /// ran to its end without landing.
     #[error("holepunch aborted")]
     HolepunchAborted,
     /// The remote firewall rejected the connection.
@@ -448,12 +449,61 @@ pub struct ConnectResult {
     pub local_stream_id: u32,
     /// Remote UDX metadata advertised by the peer.
     pub remote_udx: Option<UdxInfo>,
-    /// Clone of the puncher's primary UDX socket when holepunching lands.
+    /// Clone of the puncher's UDX socket the punch landed on: behind a
+    /// random NAT, one of its birthday sockets.
     ///
     /// When set by `run_holepunch_rounds`' `Connected` arm in a follow-up
     /// commit, this is the socket whose punched 4-tuple is established.
     /// Consumers should prefer it over the DHT server socket when present.
     pub udx_socket: Option<UdxSocket>,
+}
+
+/// Run `puncher`'s punch until it lands, and return the peer's address with the
+/// socket the peer reached, which the stream must use: behind a random NAT it is
+/// one of the birthday sockets, and only its mapping lets the peer in.
+///
+/// A punch that has begun runs to its own end, as Node's does, past `deadline`
+/// too: a randomized one can land until about 37 s. One that cannot start
+/// fails at once, except while our NAT is not classified: the peer may still
+/// reach us then, so it is given until `deadline`.
+async fn punch_and_wait(
+    puncher: &mut Holepuncher,
+    pool: &SocketPool,
+    runtime: &UdxRuntime,
+    events: &mut mpsc::UnboundedReceiver<HolepunchEvent>,
+    deadline: tokio::time::Instant,
+) -> Result<(std::net::SocketAddr, UdxSocket), HyperDhtError> {
+    let nat_known = puncher.nat.firewall != FIREWALL_UNKNOWN;
+    let landed = puncher.landed_socket();
+    let punch = puncher.punch(pool, runtime);
+    tokio::pin!(punch);
+    let mut punch_done = false;
+    let mut started = true;
+
+    loop {
+        tokio::select! {
+            // A landing wins over a punch that ends at the same moment.
+            biased;
+            event = events.recv() => return match event {
+                Some(HolepunchEvent::Connected { addr }) => landed
+                    .get()
+                    .cloned()
+                    .map(|socket| (addr, socket))
+                    .ok_or(HyperDhtError::HolepunchFailed),
+                Some(HolepunchEvent::Aborted) | None => Err(HyperDhtError::HolepunchAborted),
+            },
+            ran = punch.as_mut(), if !punch_done => {
+                punch_done = true;
+                started = ran;
+                if !started && nat_known {
+                    return Err(HyperDhtError::HolepunchFailed);
+                }
+            }
+            _ = tokio::time::sleep_until(deadline), if !started => {
+                return Err(HyperDhtError::HolepunchFailed);
+            }
+        }
+    }
 }
 
 impl fmt::Debug for ConnectResult {
@@ -2062,8 +2112,8 @@ impl HyperDhtHandle {
         //      `analyze(false)` is true we send a single final
         //      `punching=true` round, then race the local `puncher.punch()`
         //      against incoming `HolepunchEvent::Connected`/`Aborted` events,
-        //      bounded by `HOLEPUNCH_TOTAL_DEADLINE`. The punch goes ahead
-        //      only on a final reply that arrives, decodes, decrypts, carries
+        //      until the punch's own end (see `punch_and_wait`). The punch
+        //      goes ahead only on a final reply that arrives, decodes, decrypts, carries
         //      `ERROR_NONE`, says the server is punching and gives an address
         //      to punch at; any other ends the dial and destroys the puncher
         //      (Node's `HOLEPUNCH_INVALID`, `REMOTE_ABORTED`,
@@ -2074,11 +2124,12 @@ impl HyperDhtHandle {
         //      returns `HolepunchFailed`.
         //   5. A randomized punch needs the node's one slot, taken before the
         //      final round: when it is busy, or the server answers the final
-        //      round with an error such as `ERROR_TRY_LATER`, the dial ends
-        //      with `HolepunchFailed` and opens nothing.
+        //      round with an error, the dial ends as in 4, but for
+        //      `ERROR_TRY_LATER` with `HolepunchFailed`, and opens nothing.
 
-        /// Maximum wall-clock time spent in the full holepunch flow (probes +
-        /// final punch + waiting for Connected).
+        /// How long after the first probe round a dial whose punch could not
+        /// start waits for the peer to reach it. A punch that has begun ends
+        /// by itself.
         const HOLEPUNCH_TOTAL_DEADLINE: std::time::Duration =
             std::time::Duration::from_secs(30);
         /// Maximum number of `punching=false` probe rounds before we either
@@ -2367,90 +2418,46 @@ impl HyperDhtHandle {
             verified_host,
         );
 
-        // Spawn the local punch loop and race it against Connected / Aborted
-        // events and the global deadline. The pinned `punch_fut` mutably
-        // borrows `puncher` for the duration of the inner scope; on timeout
-        // we exit the scope so the borrow is released before we call
-        // `puncher.destroy()`.
-
-        // Clone the puncher's primary UDX socket BEFORE punch_fut takes &mut
-        // puncher, so it is available inside the Connected arm below.
-        //
         // Per D8 (Node connect.js): the initiator's rawStream attaches to the
-        // SAME socket the puncher used — that is where the NAT mapping was
+        // SAME socket the punch landed on — that is where the NAT mapping was
         // opened by the probe exchange. Using the DHT server socket would send
         // the UDX SYN through an unrelated NAT path and never reach the peer.
         //
-        // The Arc-clone keeps the socket alive after the Holepuncher is
-        // dropped on the early-return; SocketPool::acquire's route_messages
-        // task continues running as long as one clone exists.
-        let puncher_udx: Option<UdxSocket> = puncher
-            .primary_socket()
-            .map(|sr| sr.socket.clone());
-        debug_assert!(
-            puncher_udx.is_some(),
-            "primary socket missing before punch loop — logic error"
-        );
-
-        let timed_out = {
-            let punch_fut = puncher.punch(&pool, runtime);
-            tokio::pin!(punch_fut);
-            let mut punch_done = false;
-            let deadline_sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(deadline_sleep);
-
-            loop {
-                tokio::select! {
-                    ev = event_rx.recv() => {
-                        match ev {
-                            Some(HolepunchEvent::Connected { addr }) => {
-                                tracing::info!(
-                                    target: "peeroxide::_events::holepunch::connected",
-                                    from = %addr,
-                                    "punch successful"
-                                );
-                                let connected_addr = Ipv4Peer {
-                                    host: addr.ip().to_string(),
-                                    port: addr.port(),
-                                };
-                                return Ok(ConnectResult {
-                                    remote_public_key: nw_result.remote_public_key,
-                                    server_address: connected_addr.clone(),
-                                    client_address: connected_addr,
-                                    is_relayed: true,
-                                    noise: nw_result.clone(),
-                                    local_stream_id,
-                                    remote_udx: remote_payload.udx.clone(),
-                                    udx_socket: puncher_udx,
-                                });
-                            }
-                            Some(HolepunchEvent::Aborted) | None => {
-                                tracing::info!(
-                                    target: "peeroxide::_events::holepunch::aborted",
-                                    "punch aborted"
-                                );
-                                return Err(HyperDhtError::HolepunchAborted);
-                            }
-                        }
-                    }
-                    _ = punch_fut.as_mut(), if !punch_done => {
-                        punch_done = true;
-                        tracing::debug!("local punch loop completed, awaiting Connected event");
-                    }
-                    _ = deadline_sleep.as_mut() => {
-                        break true;
-                    }
-                }
+        // The returned clone keeps the socket alive after the Holepuncher is
+        // dropped; SocketPool::acquire's route_messages task continues running
+        // as long as one clone exists.
+        match punch_and_wait(&mut puncher, &pool, runtime, &mut event_rx, deadline).await {
+            Ok((addr, socket)) => {
+                tracing::info!(
+                    target: "peeroxide::_events::holepunch::connected",
+                    from = %addr,
+                    "punch successful"
+                );
+                let connected_addr = Ipv4Peer {
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                };
+                Ok(ConnectResult {
+                    remote_public_key: nw_result.remote_public_key,
+                    server_address: connected_addr.clone(),
+                    client_address: connected_addr,
+                    is_relayed: true,
+                    noise: nw_result.clone(),
+                    local_stream_id,
+                    remote_udx: remote_payload.udx.clone(),
+                    udx_socket: Some(socket),
+                })
             }
-        };
-
-        if timed_out {
-            tracing::debug!("punch deadline elapsed");
-            puncher.destroy();
-            return Err(HyperDhtError::HolepunchFailed);
+            Err(e) => {
+                tracing::info!(
+                    target: "peeroxide::_events::holepunch::aborted",
+                    err = %e,
+                    "punch did not land"
+                );
+                puncher.destroy();
+                Err(e)
+            }
         }
-
-        unreachable!("holepunch select loop exited without return or timeout");
     }
 
     /// Establish an encrypted connection to a peer via a relay node.
@@ -2721,16 +2728,17 @@ async fn establish_stream_limited(
 }
 
 /// The server declined to punch (`ERROR_TRY_LATER` when its node's
-/// randomized-punch slot is taken), said it is not punching, or gave no
-/// address to punch at, where Node's `punch()` has nothing to probe and its
-/// dial ends (`REMOTE_NOT_HOLEPUNCHABLE`); punching alone would only open
-/// sockets for nothing.
+/// randomized-punch slot is taken, `ERROR_ABORTED` when it has no way to punch
+/// the pair of NATs), said it is not punching, or gave no address to punch at,
+/// where Node's `punch()` has nothing to probe and its dial ends
+/// (`REMOTE_NOT_HOLEPUNCHABLE`); punching alone would only open sockets for
+/// nothing.
 fn check_final_round_reply(reply: &HolepunchPayload) -> Result<(), HyperDhtError> {
     let has_addresses = reply.addresses.as_ref().is_some_and(|addrs| !addrs.is_empty());
-    if reply.error == ERROR_NONE && reply.punching && has_addresses {
-        Ok(())
-    } else {
-        Err(HyperDhtError::HolepunchFailed)
+    match reply.error {
+        ERROR_NONE if reply.punching && has_addresses => Ok(()),
+        ERROR_ABORTED => Err(HyperDhtError::HolepunchAborted),
+        _ => Err(HyperDhtError::HolepunchFailed),
     }
 }
 
@@ -4043,6 +4051,114 @@ mod tests {
         assert_ne!(kp1.public_key, kp2.public_key);
     }
 
+    /// A dialer's puncher behind a random NAT, and the socket of the peer it
+    /// punches towards.
+    async fn random_nat_dial(
+        runtime: &UdxRuntime,
+        pool: &SocketPool,
+    ) -> (Holepuncher, mpsc::UnboundedReceiver<HolepunchEvent>, crate::socket_pool::SocketRef) {
+        let peer = pool.acquire(runtime).await.expect("peer socket");
+        let peer_addr = peer.socket.local_addr().await.expect("peer addr");
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(pool, runtime, true, true, FIREWALL_CONSISTENT, event_tx)
+            .await
+            .expect("puncher");
+        puncher.nat.firewall = FIREWALL_RANDOM;
+        let host = peer_addr.ip().to_string();
+        puncher.update_remote(
+            true,
+            FIREWALL_CONSISTENT,
+            &[Ipv4Peer { host: host.clone(), port: peer_addr.port() }],
+            Some(&host),
+        );
+        (puncher, event_rx, peer)
+    }
+
+    /// Behind a random NAT the peer reaches one of the birthday sockets, and
+    /// the stream must use that one, not the primary.
+    #[tokio::test]
+    async fn a_punch_returns_the_birthday_socket_the_peer_reached() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".into());
+        let (mut puncher, mut events, mut peer) = random_nat_dial(&runtime, &pool).await;
+        let primary = puncher.primary_socket().expect("primary").socket.clone();
+        let primary_addr = primary.local_addr().await.expect("primary addr");
+        let mut probes = peer.take_holepunch_rx().expect("probes");
+
+        // The peer answers the third socket it hears from.
+        let answer = async {
+            let mut heard = Vec::new();
+            while heard.len() < 3 {
+                let addr = probes.recv().await.expect("probe").addr;
+                if addr != primary_addr && !heard.contains(&addr) {
+                    heard.push(addr);
+                }
+            }
+            peer.send_holepunch(heard[2], false).expect("answer");
+            heard[2]
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (landed, answered) = tokio::join!(
+            punch_and_wait(&mut puncher, &pool, &runtime, &mut events, deadline),
+            answer
+        );
+        let (addr, socket) = landed.expect("the punch lands");
+        assert_eq!(addr, peer.socket.local_addr().await.expect("peer addr"));
+        assert_eq!(socket.local_addr().await.expect("landed addr"), answered);
+    }
+
+    /// The deadline does not cut a punch that has begun.
+    #[tokio::test]
+    async fn a_punch_that_has_begun_outlasts_the_deadline() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".into());
+        let (mut puncher, mut events, mut peer) = random_nat_dial(&runtime, &pool).await;
+        let mut probes = peer.take_holepunch_rx().expect("probes");
+
+        let answer = async {
+            let addr = probes.recv().await.expect("probe").addr;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            peer.send_holepunch(addr, false).expect("answer");
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+        let (landed, ()) = tokio::join!(
+            punch_and_wait(&mut puncher, &pool, &runtime, &mut events, deadline),
+            answer
+        );
+        assert!(landed.is_ok(), "cut short: {:?}", landed.err());
+    }
+
+    /// With no way to punch (both NATs random) the dial fails at once; while
+    /// our own NAT is unknown, the peer has until the deadline to reach us.
+    #[tokio::test]
+    async fn a_punch_that_cannot_start_waits_only_while_our_nat_is_unknown() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".into());
+        for (firewall, waits) in [(FIREWALL_RANDOM, false), (FIREWALL_UNKNOWN, true)] {
+            let (mut puncher, mut events, _peer) = random_nat_dial(&runtime, &pool).await;
+            puncher.nat.firewall = firewall;
+            puncher.remote_firewall = FIREWALL_RANDOM;
+            let begun = tokio::time::Instant::now();
+            let deadline = begun + std::time::Duration::from_secs(1);
+            let result = punch_and_wait(&mut puncher, &pool, &runtime, &mut events, deadline).await;
+            assert!(matches!(result, Err(HyperDhtError::HolepunchFailed)));
+            assert_eq!(begun.elapsed() >= std::time::Duration::from_secs(1), waits);
+        }
+    }
+
+    /// A punch that runs out without landing always ends the same way.
+    #[tokio::test(start_paused = true)]
+    async fn a_punch_that_runs_out_is_aborted() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".into());
+        let (mut puncher, mut events, _peer) = random_nat_dial(&runtime, &pool).await;
+        puncher.nat.firewall = FIREWALL_CONSISTENT;
+        // Long past by the time the punch's 10 s are over.
+        let deadline = tokio::time::Instant::now();
+        let result = punch_and_wait(&mut puncher, &pool, &runtime, &mut events, deadline).await;
+        assert!(matches!(result, Err(HyperDhtError::HolepunchAborted)));
+    }
+
     #[test]
     fn keypair_from_seed_deterministic() {
         let seed = [0x42u8; 32];
@@ -4717,7 +4833,7 @@ mod dial_random_punch_tests {
 
     /// The dial ends on a final-round reply that declines the punch.
     #[test]
-    fn final_round_ends_on_try_later_and_goes_on_otherwise() {
+    fn final_round_ends_on_an_error_and_goes_on_otherwise() {
         assert!(check_final_round_reply(&final_reply(ERROR_NONE, true)).is_ok());
         // As the swarm server answers a round it refuses.
         assert!(matches!(
@@ -4728,6 +4844,10 @@ mod dial_random_punch_tests {
         assert!(matches!(
             check_final_round_reply(&final_reply(ERROR_TRY_LATER, true)),
             Err(HyperDhtError::HolepunchFailed)
+        ));
+        assert!(matches!(
+            check_final_round_reply(&final_reply(ERROR_ABORTED, false)),
+            Err(HyperDhtError::HolepunchAborted)
         ));
     }
 

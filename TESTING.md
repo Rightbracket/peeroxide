@@ -19,7 +19,7 @@ npm ci --prefix tests/node
 ## Quick Reference
 
 ```bash
-# Run all library unit tests (about 700: libudx, peeroxide-dht, peeroxide)
+# Run all library unit tests (about 780: libudx, peeroxide-dht, peeroxide)
 cargo test --workspace --lib
 
 # Run all golden fixture tests (no Node.js runtime needed)
@@ -167,7 +167,8 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 | Unit tests (nat) | `cargo test -p peeroxide-dht --lib nat` | Unit | 23 |
 | Unit tests (socket_pool) | `cargo test -p peeroxide-dht --lib socket_pool` | Unit | 8 |
 | Unit tests (router) | `cargo test -p peeroxide-dht --lib router` | Unit | 27 |
-| Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 23 |
+| Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 24 |
+| Unit tests (a dial's punch) | `cargo test -p peeroxide-dht --lib hyperdht::tests::a_punch` | Unit | 4 |
 | Unit tests (noise_wrap) | `cargo test -p peeroxide-dht --lib noise_wrap` | Unit | 6 |
 | Unit tests (secure_payload) | `cargo test -p peeroxide-dht --lib secure_payload` | Unit | 11 |
 | Unit tests (run_server handshake state) | `cargo test -p peeroxide-dht --lib server_session` | Unit | 21 |
@@ -177,11 +178,12 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 | Integration (2-node handshake) | `cargo test -p peeroxide-dht --test hyperdht_connect_interop` | Live | 1 |
 | Integration (try-later through a relay) | `cargo test -p peeroxide-dht --test run_server_relayed_try_later` | Live | 1 |
 | Docker NAT simulation | `bash tests/docker/run-nat-test.sh` | Docker | (manual) |
+| Docker random-NAT simulation | `bash tests/docker/run-nat-random-test.sh` | Docker | (manual) |
 
 **Fixtures**: `tests/interop/noise-ik-fixtures.json`, `tests/interop/secure-payload-fixtures.json`
 **Generator**: `node tests/node/generate-noise-ik-golden.js` (secure-payload fixtures are pre-generated)
 
-Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and secure payload encrypt/decrypt all produce byte-identical output to Node.js. Two Rust HyperDHT nodes complete a full Noise IK handshake via PEER_HANDSHAKE command. `run_server` holds a handshake's state for 10 s and at most 1024 handshakes at once, the oldest dropped first, and answers a PEER_HOLEPUNCH round only for a held handshake, named by the id its reply gave, and only within its window, a puncher's staging included. A handshake's rounds share one puncher, at most 32 are open at once, punches that outlive their handshake included, and when all are open a new handshake's round closes the puncher staged longest ago that is not punching; while a puncher is being staged, up to 1024 requests wait and one past that is answered at once with no reply; a randomized punch refused while another holds the node's slot, or until 20 s after the last ended, is answered `ERROR_TRY_LATER`, which reaches a client through a relay; once a punch has ended or could not start, its handshake gets no answer. Against a loopback server that answers its probe rounds, a dial punches only when the reply to its final round decodes, decrypts, carries no error, says the server is punching and gives an address to punch at; it ends at once, sending no probe and leaving the node's randomized-punch slot free, when that reply carries no value, does not decrypt, says the server is not punching or gives no address. NAT simulation tests require Docker with Linux containers.
+Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and secure payload encrypt/decrypt all produce byte-identical output to Node.js. Two Rust HyperDHT nodes complete a full Noise IK handshake via PEER_HANDSHAKE command. `run_server` holds a handshake's state for 10 s and at most 1024 handshakes at once, the oldest dropped first, and answers a PEER_HOLEPUNCH round only for a held handshake, named by the id its reply gave, and only within its window, a puncher's staging included. A handshake's rounds share one puncher, at most 32 are open at once, punches that outlive their handshake included, and when all are open a new handshake's round closes the puncher staged longest ago that is not punching; while a puncher is being staged, up to 1024 requests wait and one past that is answered at once with no reply; a randomized punch refused while another holds the node's slot, or until 20 s after the last ended, is answered `ERROR_TRY_LATER`, which reaches a client through a relay; once a punch has ended or could not start, its handshake gets no answer. Against a loopback server that answers its probe rounds, a dial punches only when the reply to its final round decodes, decrypts, carries no error, says the server is punching and gives an address to punch at; it ends at once, sending no probe and leaving the node's randomized-punch slot free, when that reply carries no value, does not decrypt, says the server is not punching or gives no address. A dial builds its stream on the socket its punch landed on, and the dial's deadline does not cut a punch that has begun. NAT simulation tests require Docker with Linux containers. The random-NAT one gives first one peer and then the other a NAT that takes a new port for each destination, and a file transfer has to holepunch and complete each time.
 
 ### Relay
 
@@ -204,9 +206,9 @@ Passing result: Protomux framing and blind-relay control messages are byte-ident
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 36 |
+| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 38 |
 | Live interop | `cargo test -p peeroxide --test hyperswarm_interop` | Live | 4 |
-| Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 6 |
+| Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 12 |
 | Connection dedup | `cargo test -p peeroxide --test dedup` | Integration | 1 |
 | Peer cap | `cargo test -p peeroxide --test max_peers` | Integration | 6 |
 | Join by key | `cargo test -p peeroxide --test join_peer` | Integration | 1 |
@@ -226,6 +228,12 @@ Passing result:
 - `server_handshake_dedup::handshake_at_max_peers_is_not_cached_or_staged`: a firewalled server with `max_peers = 0` answers each relayed copy with a fresh reply (nothing cached) and stages no holepunch.
 - `server_handshake_dedup::handshake_from_connected_peer_releases_its_staged_holepunch`: a new relayed handshake from an already-connected peer is staged (the server only learns the peer's key from Noise), then released: its reply is not cached and a PEER_HOLEPUNCH for its id gets no answer.
 - `server_handshake_dedup::swarm_server_answers_try_later_while_the_nodes_slot_is_taken`: through a real relay, a firewalled swarm server answers a punching round from a random-class client with `ERROR_TRY_LATER` while another punch holds its node's one randomized-punch slot, and admits the round once that punch is dropped.
+- `server_handshake_dedup::a_punch_can_land_more_than_10s_after_the_handshake`: a client that began punching within 10 s is accepted when its stream arrives after them, while the server's punch runs.
+- `server_handshake_dedup::a_punch_that_runs_out_frees_its_place`: with `max_peers = 1`, the place is taken while a punch runs and free once it has ended without landing.
+- `server_handshake_dedup::a_punch_that_cannot_start_is_aborted_and_frees_its_place`: a punching round that names no address gets `ERROR_ABORTED`, and the place is free at once.
+- `server_handshake_dedup::a_server_that_does_not_know_its_nat_still_takes_the_client`: a server whose puncher could not classify its NAT keeps listening for the client instead of giving up.
+- `server_handshake_dedup::a_server_behind_a_random_nat_takes_the_client_on_a_birthday_socket`: DHT nodes that report a different port each make the server find its NAT random; a client that answers a birthday socket is accepted there.
+- `server_handshake_dedup::a_dial_from_behind_a_random_nat_uses_the_socket_its_punch_landed_on`: the same for a dialer, whose connection comes from the birthday socket the server answered.
 - `dedup`: two swarms that dial each other at once end up with one live connection; the duplicate is destroyed on both sides, as Node's hyperswarm does (`ERR_DUPLICATE`).
 - `max_peers`: a swarm never holds more connections than `max_peers`, however many peers it dials at once, so a `memory_budget` shared out over `max_peers` holds.
 - `join_peer`: a peer joined by its key is connected to without a topic, and reconnected when the connection closes.
@@ -284,7 +292,7 @@ Pure Rust UDX protocol implementation replacing C FFI bindings. All tests now ru
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
 | Wire format | `cargo test -p libudx --test wire_format` | Unit | 8 |
-| Socket | `cargo test -p libudx --test socket` | Unit | 5 |
+| Socket | `cargo test -p libudx --test socket` | Unit | 8 |
 | Stream lifecycle | `cargo test -p libudx --test stream_lifecycle` | Integration | 23 |
 | Stream interop | `cargo test -p libudx --test stream_interop` | Live | 3 |
 | Async stream | `cargo test -p libudx --test async_stream` | Integration | 7 |

@@ -184,6 +184,9 @@ fn acknowledge(
 
 struct UdxSocketInner {
     udp: OnceLock<Arc<tokio::net::UdpSocket>>,
+    /// Held while the socket's TTL is set or lent to one datagram, so that
+    /// what is put back afterwards is what was set last.
+    ttl_lock: Mutex<()>,
     recv_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     streams: StreamMap,
     fallback_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Datagram>>>>,
@@ -193,6 +196,7 @@ impl UdxSocketInner {
     fn new() -> Self {
         Self {
             udp: OnceLock::new(),
+            ttl_lock: Mutex::new(()),
             recv_task: Mutex::new(None),
             streams: Arc::new(Mutex::new(HashMap::new())),
             fallback_tx: Arc::new(Mutex::new(None)),
@@ -395,12 +399,14 @@ impl UdxSocket {
     /// remote NAT), while the default TTL is used for regular traffic.
     pub fn set_ttl(&self, ttl: u32) -> Result<()> {
         let udp = self.inner.udp_arc()?;
+        let _held = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(udp.set_ttl(ttl)?)
     }
 
     /// Return the currently configured IP time-to-live for this socket.
     pub fn ttl(&self) -> Result<u32> {
         let udp = self.inner.udp_arc()?;
+        let _held = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(udp.ttl()?)
     }
 
@@ -453,6 +459,33 @@ impl UdxSocket {
             let _ = udp.send_to(&data, addr).await;
         });
         Ok(())
+    }
+
+    /// Send one unreliable datagram to `addr` with the IP time-to-live
+    /// `ttl`, leaving the socket's own TTL as it was. IPv4 only, as
+    /// [`set_ttl`](Self::set_ttl) is.
+    ///
+    /// Unlike `set_ttl` followed by [`send_to`](Self::send_to), which sends
+    /// from a task of its own, the datagram has been handed to the system with
+    /// that TTL when this returns. Another datagram that the socket sends at
+    /// that very moment, a stream's included, can go out with `ttl` too.
+    pub async fn send_to_with_ttl(&self, data: &[u8], addr: SocketAddr, ttl: u32) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        let try_send = || {
+            let _held = self.inner.ttl_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let usual = udp.ttl()?;
+            udp.set_ttl(ttl)?;
+            let sent = udp.try_send_to(data, addr);
+            udp.set_ttl(usual)?;
+            sent
+        };
+        loop {
+            udp.writable().await?;
+            match try_send() {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                other => return Ok(other.map(drop)?),
+            }
+        }
     }
 
     /// Begin receiving non-stream datagrams on this socket.
