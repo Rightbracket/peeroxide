@@ -699,7 +699,7 @@ async fn unread_events_are_refused_from_1024_and_dropped_from_4096() {
 
 /// With no puncher staged and the room held by setups that stalled, queued
 /// handshakes close the setups for room and are staged, and not held for
-/// stagings that end with no puncher to close (PEER-195's read of a2bd106).
+/// stagings that end with no puncher to close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_setups_do_not_keep_queued_handshakes_from_a_place() {
     with_timeout("stalled setups", 30, async {
@@ -742,7 +742,7 @@ async fn stalled_setups_do_not_keep_queued_handshakes_from_a_place() {
 
 /// A dial waiting for a slot takes one that a staging ends with no
 /// connection before a handshake queued behind that staging does, as the
-/// CHANGELOG says (PEER-195's read of a2bd106).
+/// CHANGELOG says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiting_dial_takes_a_freed_slot_before_a_queued_handshake() {
     with_timeout("dial before queued handshake", 60, async {
