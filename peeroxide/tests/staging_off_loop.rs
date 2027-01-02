@@ -607,20 +607,22 @@ fn prepared_handshake(
 /// Past the places to stage in and the queue for them, a handshake is
 /// answered at once with no reply, while those before it still wait.
 /// (Node has no such bound; it is the swarm's own.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+///
+/// The queue's waits are counted on tokio's clock, which the test stops once
+/// the testnet is up: a slow machine then cannot let a wait end, and make
+/// room in the queue, before the swarm has read the whole burst, and no
+/// staging ends until it has.
+#[tokio::test(flavor = "current_thread")]
 async fn a_handshake_past_the_queue_is_answered_at_once_with_no_reply() {
     with_timeout("queue bound", 120, async {
         let net = Net::start_with_quiet_sampling(1024).await?;
         let past = 64;
         let total = STAGING_PLACES + STAGING_QUEUE + past;
-        // Generating a handshake takes longer than the swarm takes to read
-        // one, so all are made before the first is sent: the first staging
-        // ends about 1 s after it is read, and a handshake read after that
-        // finds a place free and is queued, not refused.
         let mut prepared = Vec::new();
         for n in 0..total {
             prepared.push(prepared_handshake(&net, n)?);
         }
+        tokio::time::pause();
         let mut replies = Vec::new();
         for (event, reply_rx) in prepared {
             net.server.dht().server_sender().send(event).map_err(|_| "the swarm reads no events")?;
@@ -628,22 +630,19 @@ async fn a_handshake_past_the_queue_is_answered_at_once_with_no_reply() {
         }
         let waiting = replies.split_off(total - past);
         for (i, mut reply_rx) in waiting.into_iter().enumerate() {
-            let reply = tokio::time::timeout(Duration::from_secs(5), &mut reply_rx)
+            let reply = tokio::time::timeout(Duration::from_secs(1), &mut reply_rx)
                 .await
                 .map_err(|_| format!("handshake {i} past the queue was not answered"))??;
             assert!(reply.is_none(), "handshake {i} past the queue gets no reply");
         }
-        // How fast the debug build reads its events is not fixed, so "at
-        // once" is read from the order: a handshake refused when its wait
-        // ended would be answered after the one queued just before it, which
-        // waits the same 2 s. Stagings that end early let the handshakes
-        // before it go ahead, so only the last one in the queue is certain
-        // to still wait.
+        // Stagings that end early let the handshakes before it go ahead, so
+        // only the last one in the queue is certain to still wait.
         let last = replies.last_mut().ok_or("no handshake within the queue")?;
         assert!(
             matches!(last.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
             "the last handshake within the places and the queue is still waiting"
         );
+        tokio::time::resume();
         net.destroy().await
     })
     .await;
