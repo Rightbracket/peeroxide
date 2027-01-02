@@ -619,6 +619,15 @@ impl SwarmHandle {
     }
 
     /// Destroy the swarm, cancelling all discovery and closing connections.
+    ///
+    /// A connection the swarm accepted and is still setting up is closed,
+    /// and its peer's stream destroyed, as Node's hyperdht does when its
+    /// server closes. One already set up is still delivered to the
+    /// connection receiver.
+    ///
+    /// Returns once the swarm has shut down and its DHT node is destroyed,
+    /// as Node's `destroy()` resolves once its server and DHT node are
+    /// closed. A call after the swarm is destroyed returns at once.
     pub async fn destroy(&self) -> Result<(), SwarmError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(SwarmCommand::Destroy { reply_tx }).await;
@@ -710,6 +719,9 @@ struct SwarmActor {
 
     active_connects: usize,
     flush_waiters: Vec<oneshot::Sender<Result<(), SwarmError>>>,
+    /// The caller of the `destroy()` that ended the actor, answered once
+    /// the swarm has shut down.
+    destroy_reply: Option<oneshot::Sender<Result<(), SwarmError>>>,
 
     // Passive-holepunch state. When the server is firewalled, each accepted
     // handshake stages an InFlightHolepunch entry instead of immediately
@@ -868,6 +880,9 @@ struct InFlightHolepunch {
     /// the puncher keeps answering the client's probes after its own probe
     /// loop is over, as Node's does until it is destroyed.
     puncher_done: Option<oneshot::Sender<()>>,
+    /// The spawned `punch()` task, which owns the puncher, its sockets and
+    /// its randomized-punch slot until it has destroyed it.
+    punch_task: Option<JoinHandle<()>>,
     /// Listening-mode UDX stream whose `set_firewall_hook` will commit the
     /// 4-tuple when the first probe lands.
     udx_stream: UdxStream,
@@ -883,9 +898,10 @@ struct InFlightHolepunch {
     /// reordered PEER_HOLEPUNCH duplicates; replies always echo
     /// `remote_hp.round` to stay in lockstep with the client loop.
     round: u64,
-    /// 10s deadline. Cancelled when the firewall hook fires, when a new
-    /// handshake from the same remote_pk preempts this entry, or when the
-    /// entry is closed for room or for a host's share of the punches.
+    /// 10s deadline. Cancelled when the firewall hook fires, or when the
+    /// entry is closed: replaced by a new handshake from the same
+    /// remote_pk, for room, for a host's share of the punches, or as the
+    /// swarm shuts down.
     abort_task: Option<JoinHandle<()>>,
     /// Pre-computed addresses advertised in PEER_HOLEPUNCH reply
     /// `addresses`. MUST point at OUR puncher socket, not echo back the
@@ -893,12 +909,65 @@ struct InFlightHolepunch {
     local_punch_addrs: Vec<Ipv4Peer>,
 }
 
+impl InFlightHolepunch {
+    /// Give the holepunch up, as Node's hyperdht does one it aborts or
+    /// clears: its timer stops, its puncher closes, and its stream is
+    /// destroyed. A punch that landed had connected the stream to the
+    /// client, which the destroy tells; dropping the stream would end it
+    /// here only, and leave the client waiting.
+    ///
+    /// Returns the running punch's task, told to destroy its puncher, for a
+    /// caller that must know it has.
+    fn close(mut self) -> Option<JoinHandle<()>> {
+        if let Some(task) = self.abort_task.take() {
+            task.abort();
+        }
+        if let Some(mut puncher) = self.puncher.take() {
+            puncher.destroy();
+        }
+        self.puncher_done.take();
+        self.udx_stream.handle().destroy();
+        self.punch_task.take()
+    }
+}
+
+/// Run a passive holepunch's punch in a task that owns its puncher: send its
+/// probes, then go on answering the client's until `done` is dropped, as the
+/// punch lands or is given up, and destroy the puncher.
+fn spawn_punch(mut puncher: Holepuncher, done: oneshot::Receiver<()>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut done = done;
+        let pool = SocketPool::new("0.0.0.0".into());
+        if let Ok(rt) = UdxRuntime::new() {
+            tokio::select! {
+                _ = puncher.punch(&pool, &rt) => {
+                    let _ = (&mut done).await;
+                }
+                // Landed or given up first: the probes stop.
+                _ = &mut done => {}
+            }
+        }
+        puncher.destroy();
+    })
+}
+
+/// Close the holepunches staged or running as the swarm shuts down, as
+/// Node's `Server._clearAll` does when its server closes, and wait for their
+/// running punches to destroy their punchers.
+async fn close_holepunches(connects: HashMap<u64, InFlightHolepunch>) {
+    let punches: Vec<_> = connects.into_values().filter_map(InFlightHolepunch::close).collect();
+    for punch in punches {
+        let _ = punch.await;
+    }
+}
+
 /// A connection the server side accepted and is setting up, which holds a
 /// `max_peers` slot until it is set up.
 struct InboundSetup {
     /// Set by whichever of the setup's task and the actor gets there first:
     /// the task, when the connection is set up and goes on to the
-    /// application, or the actor, when it closes the setup to make room.
+    /// application, or the actor, when it closes the setup, to make room or
+    /// as the swarm shuts down.
     claimed: Arc<AtomicBool>,
     remote_pk: [u8; 32],
     slot: SlotRelease,
@@ -906,10 +975,43 @@ struct InboundSetup {
 }
 
 impl InboundSetup {
-    /// Whether the connection was set up, or closed for room, and the setup
+    /// Whether the connection was set up, or the setup closed, and the setup
     /// holds no slot of its own any more.
     fn is_claimed(&self) -> bool {
         self.claimed.load(Ordering::SeqCst)
+    }
+
+    /// Close the setup, unless its connection is set up already and goes on
+    /// to the application, which its task then delivers. Returns whether it
+    /// was closed: its slot is then the caller's to let go of.
+    fn close(&self) -> bool {
+        if self.claimed.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.task.abort();
+        true
+    }
+}
+
+/// Close the setups under way as the swarm shuts down, as Node's
+/// `Server._clearAll` destroys the streams of handshakes not yet connected
+/// when its server closes. Left alone, one would run on until it finished or
+/// gave up, holding its socket, and its client, for up to
+/// `SERVER_RELAY_SETUP_TIMEOUT`.
+///
+/// Returns once the tasks of those it closed have ended, so that each has
+/// destroyed its streams before the swarm's DHT node is destroyed, as Node's
+/// swarm closes its server before it destroys its DHT node. One whose
+/// connection is set up already is not waited for: it waits on the
+/// application to take its connection.
+async fn close_inbound_setups(setups: BTreeMap<u64, InboundSetup>) {
+    let closed: Vec<JoinHandle<()>> = setups
+        .into_values()
+        .filter(InboundSetup::close)
+        .map(|setup| setup.task)
+        .collect();
+    for task in closed {
+        let _ = task.await;
     }
 }
 
@@ -1013,6 +1115,7 @@ pub async fn spawn(
         }),
         active_connects: 0,
         flush_waiters: Vec::new(),
+        destroy_reply: None,
         connects: HashMap::new(),
         pending_handshakes: HashMap::new(),
         retry_tokens: HashMap::new(),
@@ -1035,11 +1138,14 @@ pub async fn spawn(
     // We must await dht_join AFTER actor.run() (which calls dht.destroy()),
     // so the DhtNode finishes closing its IO sockets before we drop the runtime.
     let join = tokio::spawn(async move {
-        actor
+        let destroy_reply = actor
             .run(cmd_rx, discovery_event_rx, server_rx, passive_hp_event_rx, slot_release_rx)
             .await;
         let _ = dht_join.await;
         drop(runtime);
+        if let Some(reply_tx) = destroy_reply {
+            let _ = reply_tx.send(Ok(()));
+        }
     });
 
     let handle = SwarmHandle {
@@ -1053,6 +1159,9 @@ pub async fn spawn(
 // ── Actor ────────────────────────────────────────────────────────────────────
 
 impl SwarmActor {
+    /// Run until the swarm is destroyed or its last handle dropped, then shut
+    /// it down. Returns the caller of the `destroy()` that ended it, if one
+    /// did, to be answered once the swarm is gone.
     async fn run(
         mut self,
         mut cmd_rx: mpsc::Receiver<SwarmCommand>,
@@ -1060,7 +1169,7 @@ impl SwarmActor {
         mut server_rx: mpsc::UnboundedReceiver<ServerEvent>,
         mut passive_hp_event_rx: mpsc::UnboundedReceiver<PassiveHolepunchEvent>,
         mut slot_release_rx: mpsc::UnboundedReceiver<SlotRelease>,
-    ) {
+    ) -> Option<oneshot::Sender<Result<(), SwarmError>>> {
         let (connect_result_tx, mut connect_result_rx) =
             mpsc::unbounded_channel::<ConnectAttemptResult>();
         self.connect_result_tx = Some(connect_result_tx.clone());
@@ -1128,7 +1237,11 @@ impl SwarmActor {
             self.server_registered = false;
         }
 
+        close_inbound_setups(std::mem::take(&mut self.inbound_setups)).await;
+        close_holepunches(std::mem::take(&mut self.connects)).await;
+
         let _ = self.dht.destroy().await;
+        self.destroy_reply.take()
     }
 
     /// Returns `true` when the actor should shut down.
@@ -1177,7 +1290,7 @@ impl SwarmActor {
                     self.dht.unregister_server(&target);
                     self.server_registered = false;
                 }
-                let _ = reply_tx.send(Ok(()));
+                self.destroy_reply = Some(reply_tx);
                 true
             }
         }
@@ -1553,11 +1666,10 @@ impl SwarmActor {
             return false;
         };
         // Set up as it is closed: the task frees the slot no more.
-        if setup.claimed.swap(true, Ordering::SeqCst) {
+        if !setup.close() {
             return true;
         }
         tracing::debug!("server: closing the oldest connection being set up to make room");
-        setup.task.abort();
         self.release_slot(setup.slot);
         true
     }
@@ -1565,16 +1677,11 @@ impl SwarmActor {
     /// Drop the staged or running holepunch `id`: its timer stops, its
     /// puncher closes, and its handshake is answered no more.
     fn drop_holepunch(&mut self, id: u64) {
-        let Some(mut entry) = self.connects.remove(&id) else {
+        let Some(entry) = self.connects.remove(&id) else {
             return;
         };
-        if let Some(task) = entry.abort_task.take() {
-            task.abort();
-        }
         self.pending_handshakes.remove(&entry.remote_pk);
-        if let Some(mut puncher) = entry.puncher.take() {
-            puncher.destroy();
-        }
+        entry.close();
         self.slots_freed = true;
     }
 
@@ -1588,7 +1695,7 @@ impl SwarmActor {
 
     /// Set up an accepted connection in a task, holding `slot` until it is
     /// set up and delivered, or fails. Until then the swarm may close it to
-    /// make room for a newer attempt.
+    /// make room for a newer attempt, or as it shuts down.
     fn start_inbound_setup(
         &mut self,
         remote_pk: [u8; 32],
@@ -1607,7 +1714,8 @@ impl SwarmActor {
             match setup.await {
                 Ok((conn, runtime)) => {
                     if task_claimed.swap(true, Ordering::SeqCst) {
-                        // Closed for room as it finished: its slot was let go of.
+                        // The actor closed it as it finished: to make room,
+                        // letting go of its slot, or as the swarm shut down.
                         conn.stream.get_ref().handle().destroy();
                         return;
                     }
@@ -2360,8 +2468,9 @@ impl SwarmActor {
 
     /// Move a successfully-staged setup into the `connects` map. Performs
     /// remote_pk dedup: if a previous handshake from this same peer is
-    /// still in-flight, its puncher/stream/timer are dropped here so the
-    /// new entry replaces them cleanly.
+    /// still in-flight, it is closed here (its timer stopped, its puncher
+    /// closed and its stream destroyed) so the new entry replaces it
+    /// cleanly.
     fn commit_passive_holepunch(
         &mut self,
         setup: HolepunchSetup,
@@ -2370,9 +2479,7 @@ impl SwarmActor {
     ) {
         if let Some(old_id) = self.pending_handshakes.insert(remote_pk, setup.id) {
             if let Some(old_entry) = self.connects.remove(&old_id) {
-                if let Some(task) = old_entry.abort_task {
-                    task.abort();
-                }
+                old_entry.close();
                 tracing::debug!(
                     pk = %short_hex(&remote_pk),
                     old_id,
@@ -2401,6 +2508,7 @@ impl SwarmActor {
                 payload,
                 puncher: Some(setup.puncher),
                 puncher_done: None,
+                punch_task: None,
                 udx_stream: setup.udx_stream,
                 udx_socket: setup.udx_socket,
                 noise_result,
@@ -2485,27 +2593,11 @@ impl SwarmActor {
                 past_share = true;
             } else if !entry.puncher.as_mut().is_some_and(Holepuncher::reserve_random_punch) {
                 try_later = true;
-            } else if let Some(mut puncher) = entry.puncher.take() {
+            } else if let Some(puncher) = entry.puncher.take() {
                 entry.punch_host = Some(peer_address.host.clone());
                 let (done_tx, done_rx) = oneshot::channel::<()>();
                 entry.puncher_done = Some(done_tx);
-                tokio::spawn(async move {
-                    let mut done_rx = done_rx;
-                    let pool = SocketPool::new("0.0.0.0".into());
-                    if let Ok(rt) = UdxRuntime::new() {
-                        tokio::select! {
-                            // Its probes sent, the puncher goes on answering
-                            // the client's until the punch lands or is given
-                            // up.
-                            _ = puncher.punch(&pool, &rt) => {
-                                let _ = (&mut done_rx).await;
-                            }
-                            // Landed or given up first: the probes stop.
-                            _ = &mut done_rx => {}
-                        }
-                    }
-                    puncher.destroy();
-                });
+                entry.punch_task = Some(spawn_punch(puncher, done_rx));
             }
         }
 
@@ -2572,10 +2664,12 @@ impl SwarmActor {
                         pk = %short_hex(&entry.remote_pk),
                         "passive holepunch landed but already connected; dropping"
                     );
+                    entry.close();
                     return;
                 }
                 if !self.has_room_for(&entry.remote_pk) {
                     tracing::debug!("passive holepunch landed but at max connections");
+                    entry.close();
                     return;
                 }
 
@@ -2591,44 +2685,19 @@ impl SwarmActor {
                 let runtime = UdxRuntime::shared(self.runtime_handle.clone());
                 let remote_pk = entry.remote_pk;
 
-                self.start_inbound_setup(remote_pk, slot, async move {
-                    let async_stream = entry.udx_stream.into_async_stream();
-                    let mut guard = DestroyOnDrop(Some(async_stream.handle()));
-                    let session = async {
-                        SecretStream::from_session(
-                            false,
-                            async_stream,
-                            entry.noise_result.tx,
-                            entry.noise_result.rx,
-                            entry.noise_result.handshake_hash,
-                            entry.noise_result.remote_public_key,
-                        )
-                        .await
-                        .map(|ss| ss.with_keep_alive(Some(DEFAULT_KEEP_ALIVE)))
-                        .map_err(|e| SwarmError::Dht(HyperDhtError::SecretStream(e)))
-                    };
-                    let ss = within(SERVER_SETUP_TIMEOUT, session).await?;
-                    guard.0 = None;
-                    let conn = PeerConnection::new(ss, remote_pk, entry.udx_socket, None);
-                    Ok((conn, runtime))
-                });
+                self.start_inbound_setup(remote_pk, slot, set_up_landed_punch(entry, runtime));
             }
             PassiveHolepunchEvent::Abort { id } => {
-                let Some(mut entry) = self.connects.remove(&id) else {
+                let Some(entry) = self.connects.remove(&id) else {
                     return;
                 };
-                if let Some(task) = entry.abort_task.take() {
-                    task.abort();
-                }
                 self.pending_handshakes.remove(&entry.remote_pk);
-                if let Some(mut puncher) = entry.puncher.take() {
-                    puncher.destroy();
-                }
                 tracing::warn!(
                     id,
                     pk = %short_hex(&entry.remote_pk),
                     "passive holepunch timed out"
                 );
+                entry.close();
             }
         }
     }
@@ -2749,6 +2818,43 @@ impl Drop for DestroyOnDrop {
         if let Some(stream) = self.0.take() {
             stream.destroy();
         }
+    }
+}
+
+/// The setup of the connection a landed punch made: a SecretStream over the
+/// stream the punch connected.
+fn set_up_landed_punch(
+    entry: InFlightHolepunch,
+    runtime: UdxRuntime,
+) -> impl std::future::Future<Output = Result<(PeerConnection, UdxRuntime), SwarmError>> + Send + 'static
+{
+    let remote_pk = entry.remote_pk;
+    let async_stream = entry.udx_stream.into_async_stream();
+    // Made before the setup runs: one closed before its first poll is
+    // dropped unpolled, its stream with it, and its client must still be
+    // told. A tuple drops in field order, so dropped unpolled the guard
+    // destroys the stream before the stream is let go of and handed to its
+    // task to end, which may then end it without telling the client.
+    let held = (DestroyOnDrop(Some(async_stream.handle())), async_stream);
+    async move {
+        let (mut guard, async_stream) = held;
+        let session = async {
+            SecretStream::from_session(
+                false,
+                async_stream,
+                entry.noise_result.tx,
+                entry.noise_result.rx,
+                entry.noise_result.handshake_hash,
+                entry.noise_result.remote_public_key,
+            )
+            .await
+            .map(|ss| ss.with_keep_alive(Some(DEFAULT_KEEP_ALIVE)))
+            .map_err(|e| SwarmError::Dht(HyperDhtError::SecretStream(e)))
+        };
+        let ss = within(SERVER_SETUP_TIMEOUT, session).await?;
+        guard.0 = None;
+        let conn = PeerConnection::new(ss, remote_pk, entry.udx_socket, None);
+        Ok((conn, runtime))
     }
 }
 
@@ -3218,6 +3324,218 @@ mod tests {
         assert_eq!(cache.entries.capacity(), 0, "an empty cache releases its storage");
     }
 
+    /// A connection set up before the swarm shuts down still goes on to the
+    /// application: closing the setups at shutdown leaves the task of one
+    /// that claimed its connection to deliver it.
+    #[tokio::test]
+    async fn shutdown_leaves_a_claimed_setup_to_deliver_its_connection() {
+        let (room_tx, room_rx) = oneshot::channel::<()>();
+        let (delivered_tx, delivered_rx) = oneshot::channel::<()>();
+        // Stands for a setup's task in `deliver`, waiting for room in the
+        // connection channel.
+        let task = tokio::spawn(async move {
+            let _ = room_rx.await;
+            let _ = delivered_tx.send(());
+        });
+        // On this one-thread runtime the task runs only when the test yields:
+        // once here, so that it waits as a task in `deliver` does.
+        tokio::task::yield_now().await;
+        let setup = InboundSetup {
+            claimed: Arc::new(AtomicBool::new(true)),
+            remote_pk: [1; 32],
+            slot: ([1; 32], 0),
+            task,
+        };
+
+        close_inbound_setups(BTreeMap::from([(0, setup)])).await;
+
+        room_tx.send(()).expect("the claimed setup's task is still running");
+        delivered_rx.await.expect("the connection is delivered");
+    }
+
+    /// Closing the setups at shutdown returns once the tasks of those it
+    /// closed have ended, so that each has destroyed its streams and let go
+    /// of its socket before the swarm's DHT node is destroyed.
+    #[tokio::test]
+    async fn shutdown_waits_for_the_setups_it_closes_to_end() {
+        let (held_tx, mut held_rx) = oneshot::channel::<()>();
+        // Stands for a setup's task waiting on its client, holding what it
+        // lets go of as it ends.
+        let task = tokio::spawn(async move {
+            let _held = held_tx;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        let setup = InboundSetup {
+            claimed: Arc::new(AtomicBool::new(false)),
+            remote_pk: [2; 32],
+            slot: ([2; 32], 0),
+            task,
+        };
+
+        close_inbound_setups(BTreeMap::from([(0, setup)])).await;
+
+        assert!(
+            matches!(held_rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
+            "the closed setup's task is still running"
+        );
+    }
+
+    /// A holepunch staged as the swarm stages one, with its real 10 s timer
+    /// and a running punch, whose client's punch has landed on its stream
+    /// behind the firewall hook the passive path sets.
+    struct LandedPunch {
+        entry: InFlightHolepunch,
+        client_stream: UdxStream,
+        timer: tokio::task::AbortHandle,
+        /// What the running punch's puncher reports.
+        punch_events: mpsc::UnboundedReceiver<HolepunchEvent>,
+        rt: UdxRuntime,
+    }
+
+    async fn landed_punch() -> LandedPunch {
+        let rt = UdxRuntime::new().unwrap();
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let server_socket = rt.create_socket().await.unwrap();
+        server_socket.bind(loopback).await.unwrap();
+        let client_socket = rt.create_socket().await.unwrap();
+        client_socket.bind(loopback).await.unwrap();
+        let (server_id, client_id) = (next_stream_id(), next_stream_id());
+
+        let server_stream = rt.create_stream(server_id).await.unwrap();
+        let (landed_tx, landed_rx) = oneshot::channel();
+        server_stream
+            .set_firewall_hook(&server_socket, client_id, move |_, _, _| {
+                let _ = landed_tx.send(());
+                true
+            })
+            .unwrap();
+        let client_stream = rt.create_stream(client_id).await.unwrap();
+        let server_addr = server_socket.local_addr().await.unwrap();
+        client_stream.connect(&client_socket, server_id, server_addr).await.unwrap();
+        client_stream.write(b"punch").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), landed_rx)
+            .await
+            .expect("the punch did not land")
+            .unwrap();
+
+        let client_keys = KeyPair::generate();
+        let server_keys = KeyPair::generate();
+        let mut client_noise = NoiseWrap::new_initiator(
+            NoiseKeypair { public_key: client_keys.public_key, secret_key: client_keys.secret_key },
+            server_keys.public_key,
+        );
+        let mut server_noise = NoiseWrap::new_responder(NoiseKeypair {
+            public_key: server_keys.public_key,
+            secret_key: server_keys.secret_key,
+        });
+        let payload = NoisePayload {
+            version: 1,
+            error: 0,
+            firewall: FIREWALL_CONSISTENT,
+            holepunch: None,
+            addresses4: vec![],
+            addresses6: vec![],
+            udx: Some(UdxInfo { version: 1, reusable_socket: false, id: u64::from(client_id), seq: 0 }),
+            secret_stream: Some(SecretStreamInfo { version: 1 }),
+            relay_through: None,
+            relay_addresses: None,
+        };
+        server_noise.recv(&client_noise.send(&payload).unwrap()).unwrap();
+        server_noise.send(&payload).unwrap();
+        let noise_result = server_noise.finalize().unwrap();
+
+        let (punch_events_tx, punch_events) = mpsc::unbounded_channel();
+        let puncher = Holepuncher::new(
+            &SocketPool::new("127.0.0.1".into()),
+            &rt,
+            true,
+            false,
+            FIREWALL_CONSISTENT,
+            punch_events_tx,
+        )
+        .await
+        .unwrap();
+        let timer = tokio::spawn(tokio::time::sleep(Duration::from_secs(10)));
+        let timer_watch = timer.abort_handle();
+        let (punch_done, punch_done_rx) = oneshot::channel();
+        let entry = InFlightHolepunch {
+            remote_pk: client_keys.public_key,
+            attempt: 0,
+            punch_host: Some("127.0.0.1".into()),
+            payload: SecurePayload::new(noise_result.holepunch_secret),
+            puncher: None,
+            puncher_done: Some(punch_done),
+            punch_task: Some(spawn_punch(puncher, punch_done_rx)),
+            udx_stream: server_stream,
+            udx_socket: server_socket,
+            noise_result,
+            round: 1,
+            abort_task: Some(timer),
+            local_punch_addrs: vec![],
+        };
+        LandedPunch { entry, client_stream, timer: timer_watch, punch_events, rt }
+    }
+
+    /// A staged holepunch the swarm gives up as it shuts down is closed as
+    /// Node's `Server._clearAll` closes one: its timer stops, and its stream
+    /// is destroyed, which tells a client whose punch landed on it already.
+    #[tokio::test]
+    async fn shutdown_destroys_a_landed_punch_for_its_client_and_stops_its_timer() {
+        let punch = landed_punch().await;
+
+        close_holepunches(HashMap::from([(0, punch.entry)])).await;
+
+        tokio::time::timeout(Duration::from_secs(5), punch.client_stream.handle().closed())
+            .await
+            .expect("the client's stream is still open 5 s after the swarm shut down");
+        assert!(punch.timer.is_finished(), "the holepunch's timer is still running");
+    }
+
+    /// The shutdown ends once a running punch has destroyed its puncher,
+    /// which holds its sockets and the node's randomized-punch slot until
+    /// then, as Node's `Server._clearAll` destroys the puncher before its
+    /// server has closed.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_running_punch_to_destroy_its_puncher() {
+        let mut punch = landed_punch().await;
+
+        close_holepunches(HashMap::from([(0, punch.entry)])).await;
+
+        assert!(
+            matches!(punch.punch_events.try_recv(), Ok(HolepunchEvent::Aborted)),
+            "the running punch's puncher was not destroyed when the shutdown finished"
+        );
+    }
+
+    /// The setup of a landed punch's connection that is closed before its
+    /// task first runs, as the shutdown or the room-making can close one the
+    /// runtime has not polled yet, still destroys the stream for its client.
+    #[tokio::test]
+    async fn a_landed_punch_setup_closed_before_it_runs_tells_the_client() {
+        let punch = landed_punch().await;
+        let remote_pk = punch.entry.remote_pk;
+        let setup = set_up_landed_punch(punch.entry, UdxRuntime::shared(punch.rt.handle()));
+        // Stands for the task `start_inbound_setup` spawns. On this one-thread
+        // runtime it runs only once the test yields, so the close aborts it
+        // before its first poll.
+        let task = tokio::spawn(async move {
+            let _ = setup.await;
+        });
+        let setup = InboundSetup {
+            claimed: Arc::new(AtomicBool::new(false)),
+            remote_pk,
+            slot: (remote_pk, 0),
+            task,
+        };
+
+        close_inbound_setups(BTreeMap::from([(0, setup)])).await;
+
+        tokio::time::timeout(Duration::from_secs(5), punch.client_stream.handle().closed())
+            .await
+            .expect("the client's stream is still open 5 s after its setup was closed");
+    }
+
     #[test]
     fn server_path_follows_node_server_add_handshake() {
         use ServerPath::*;
@@ -3369,5 +3687,31 @@ mod tests {
                 "server must be unregistered after implicit shutdown (handle drop)"
             );
         }
+    }
+
+    /// `destroy()` returns once the swarm has shut down, as Node's swarm
+    /// `destroy()` resolves once its server and DHT node are closed: nothing
+    /// of the swarm is left to send a connection, and its receiver has ended.
+    #[tokio::test]
+    async fn destroy_returns_once_the_swarm_has_shut_down() {
+        let mut config = SwarmConfig::default();
+        config.dht.dht.bootstrap = vec![];
+        config.dht.dht.host = "127.0.0.1".into();
+        config.dht.dht.port = 0;
+        let (_task, handle, mut conn_rx) = crate::spawn(config).await.unwrap();
+
+        // Destroyed from a task: this one-thread runtime runs its tasks in
+        // turn, so the task looks as soon as destroy() returns. The test's
+        // own body is polled only once the ready tasks have run, which would
+        // let the swarm finish shutting down whenever destroy() returned.
+        let destroyed = tokio::spawn(async move {
+            handle.destroy().await.unwrap();
+            conn_rx.try_recv()
+        });
+
+        assert!(
+            matches!(destroyed.await.unwrap(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "the swarm is still running when destroy() returns"
+        );
     }
 }
