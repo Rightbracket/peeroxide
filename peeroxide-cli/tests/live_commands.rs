@@ -316,8 +316,9 @@ async fn test_live_cp_send_recv() {
 /// destination a new port, as some VPN exits do, both are behind
 /// random-class NATs, a pair no holepunch can join: Node's `hyperdht` gives
 /// such a dial up with `HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`. There the test
-/// instead requires the receiver to give its punches up at once, as Node
-/// does, and passes with a notice that no holepunch was proven. It takes that
+/// instead requires each punch to be given up at once, by the receiver as
+/// Node does or by the sender first, and the receiver to end on its own
+/// timeout, and passes with a notice that no holepunch was proven. It takes that
 /// branch only when the relays reported the sender at more than one port,
 /// which the NAT classifier under test does not decide, so a classifier that
 /// wrongly finds a port-keeping NAT random still fails the test.
@@ -409,8 +410,11 @@ async fn test_live_cp_send_recv_no_lan() {
                 sender_ports.values().any(|ports| ports.len() > 1),
                 "live cp recv (no-LAN, Phase 3 holepunch) failed.\n--- stderr ---\n{recv_stderr}"
             );
+            // A server behind a random-class NAT may give the punch up first,
+            // as Node's `server.js` does when its own NAT will not settle.
             assert!(
-                recv_stderr.contains("double randomized NATs, giving up the holepunch"),
+                recv_stderr.contains("double randomized NATs, giving up the holepunch")
+                    || recv_stderr.contains("server aborted the holepunch"),
                 "the relays reported the sender at {sender_ports:?}, so both peers are behind \
                  this host's port-randomizing NAT, but the receiver did not give its punch up \
                  as Node does.\n--- stderr ---\n{recv_stderr}"
@@ -418,6 +422,12 @@ async fn test_live_cp_send_recv_no_lan() {
             assert!(
                 !recv_stderr.contains("punch deadline elapsed"),
                 "the receiver waited out its punch deadline on a pair that cannot punch.\n\
+                 --- stderr ---\n{recv_stderr}"
+            );
+            assert!(
+                recv_stderr.contains("error: sender not found within")
+                    && !recv_stderr.contains("panicked"),
+                "cp recv failed for another reason than finding no sender it could reach.\n\
                  --- stderr ---\n{recv_stderr}"
             );
             // The test harness holds back a passing test's printed output;
