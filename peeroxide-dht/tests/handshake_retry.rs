@@ -117,9 +117,10 @@ async fn client(
 }
 
 /// The server left the first handshake unanswered and answered the second,
-/// which was the same message sent again, well before the 10 s the dial used
-/// to wait, and both came `relayed` or straight from the dial. Node's client
-/// sends it again after 1 s.
+/// which was the same message sent again, and both came `relayed` or
+/// straight from the dial. The copy came within 3 s of the first: Node's
+/// client sends it again after 1 s, and 3 s leaves a loaded machine room
+/// while telling a resend apart from a dial that waits out one long try.
 async fn resent_and_answered(server: &mut NodeServer, relayed: bool) -> TestResult {
     let read = server.handshakes(2).await?;
     for handshake in &read {
