@@ -125,6 +125,21 @@ pub fn coalesce_missing_ranges(missing_positions: &[u32]) -> Vec<NeedEntry> {
     out
 }
 
+/// Sort ranges and merge those that overlap or touch, so a need-list built
+/// from failed data positions and failed index ranges carries each position
+/// once.
+pub fn merge_need_entries(mut entries: Vec<NeedEntry>) -> Vec<NeedEntry> {
+    entries.sort_by_key(|e| e.start);
+    let mut out: Vec<NeedEntry> = Vec::with_capacity(entries.len());
+    for e in entries {
+        match out.last_mut() {
+            Some(last) if e.start <= last.end => last.end = last.end.max(e.end),
+            _ => out.push(e),
+        }
+    }
+    out
+}
+
 /// Tree-position metadata for a non-root index chunk's *contribution* to a
 /// data chunk index range.
 ///
@@ -371,6 +386,24 @@ mod tests {
                 NeedEntry::new(5, 8),
                 NeedEntry::new(10, 11),
             ]
+        );
+    }
+
+    /// Issue #76: failed data positions and failed index ranges are
+    /// advertised together, each position once.
+    #[test]
+    fn merge_need_entries_joins_overlapping_and_touching_ranges() {
+        let merged = merge_need_entries(vec![
+            NeedEntry::new(40, 45),
+            NeedEntry::new(31, 62),
+            NeedEntry::new(2, 3),
+            NeedEntry::new(62, 70),
+            NeedEntry::new(3, 4),
+            NeedEntry::new(90, 91),
+        ]);
+        assert_eq!(
+            merged,
+            vec![NeedEntry::new(2, 4), NeedEntry::new(31, 70), NeedEntry::new(90, 91)]
         );
     }
 

@@ -96,8 +96,9 @@ pub struct GetArgs {
     #[arg(long, requires = "output")]
     pub json: bool,
 
-    /// Abort if no progress is made for this duration (sliding window, default: 1200s).
-    /// Steady-progressing downloads have no hard wall-clock limit.
+    /// Abort if no progress is made for this duration plus a 30s grace (sliding window, default: 1200s).
+    /// Steady-progressing downloads have no hard wall-clock limit. Each need-list round
+    /// for a failed chunk restarts the window, up to 3 rounds in a row with no chunk received.
     #[arg(long, default_value_t = 1200)]
     timeout: u64,
 
