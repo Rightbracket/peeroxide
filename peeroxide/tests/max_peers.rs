@@ -154,6 +154,13 @@ async fn found_while_full() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(held.remote_public_key(), &first_pk);
     client.join(second_topic, client_only()).await?;
     client.flush().await?;
+    // A dial of the second server would connect within milliseconds here.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), conn_rx.recv())
+            .await
+            .is_err(),
+        "the peer found while the slot was taken was dialled past max_peers"
+    );
 
     held.peer.stream.get_ref().handle().destroy();
     let found = tokio::time::timeout(Duration::from_secs(20), conn_rx.recv())

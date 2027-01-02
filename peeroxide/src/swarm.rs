@@ -116,6 +116,39 @@ fn retry_delay(info: &PeerInfo) -> Duration {
     Duration::from_millis(tier[0] + jitter)
 }
 
+/// Where a peer in the dial queue is placed: peers joined by hand first,
+/// then by priority.
+fn dial_order(peers: &HashMap<[u8; 32], PeerInfo>, pk: &[u8; 32]) -> (bool, Priority) {
+    peers
+        .get(pk)
+        .map_or((false, Priority::VeryLow), |info| (info.explicit, info.priority))
+}
+
+/// The place in `queue`, sorted by `order` descending, of the next peer to
+/// dial among those `dialable`. Of the peers found on topics, one is taken at
+/// random among those that share the highest order, as Node's queue
+/// (`shuffled-priority-queue`) takes one at random from its highest priority.
+/// Peers joined by hand, which Node dials from a set of their own in the order
+/// they were joined, are taken in queue order.
+fn next_dial(
+    queue: &[[u8; 32]],
+    order: impl Fn(&[u8; 32]) -> (bool, Priority),
+    dialable: impl Fn(&[u8; 32]) -> bool,
+    rng: &mut impl Rng,
+) -> Option<usize> {
+    let first = queue.iter().position(&dialable)?;
+    let top = order(&queue[first]);
+    let (explicit, _) = top;
+    if explicit {
+        return Some(first);
+    }
+    let ties: Vec<usize> = (first..queue.len())
+        .take_while(|&i| order(&queue[i]) == top)
+        .filter(|&i| dialable(&queue[i]))
+        .collect();
+    Some(ties[rng.random_range(0..ties.len())])
+}
+
 fn short_hex(bytes: &[u8]) -> String {
     bytes.iter().take(4).fold(String::new(), |mut s, b| {
         use fmt::Write;
@@ -1651,14 +1684,9 @@ impl SwarmActor {
         while self.active_connects < self.config.max_parallel && !self.queue.is_empty() {
             // Peers joined by hand first, as Node dials them ahead of its
             // queue; then by priority, descending.
-            self.queue.sort_by(|a, b| {
-                let order = |pk| {
-                    self.peers
-                        .get(pk)
-                        .map_or((false, Priority::VeryLow), |i| (i.explicit, i.priority))
-                };
-                order(b).cmp(&order(a))
-            });
+            let peers = &self.peers;
+            self.queue
+                .sort_by_key(|pk| std::cmp::Reverse(dial_order(peers, pk)));
 
             // A peer that has since connected, been banned, or lost the last
             // topic it was found on is not dialled.
@@ -1684,20 +1712,21 @@ impl SwarmActor {
                 continue;
             }
 
-            // A dial takes its slot when it starts. The first in order that
-            // has room is dialled; a peer that has none (one joined by hand,
-            // or one found on a topic past its share) does not hold up one
-            // that has, such as a peer with a slot staged for it already.
+            // A dial takes its slot when it starts. A peer that has no room
+            // (one joined by hand, or one found on a topic past its share)
+            // does not hold up one that has, such as a peer with a slot
+            // staged for it already.
             let occupancy = self.occupancy();
             let room = |pk: &[u8; 32]| {
                 let explicit = self.peers.get(pk).is_some_and(|info| info.explicit);
                 self.dial_has_room(&occupancy, pk, explicit)
             };
-            let Some(next) = self
-                .queue
-                .iter()
-                .position(|pk| Some(pk) != self.admitting.as_ref() && room(pk))
-            else {
+            let Some(next) = next_dial(
+                &self.queue,
+                |pk| dial_order(&self.peers, pk),
+                |pk| Some(pk) != self.admitting.as_ref() && room(pk),
+                &mut rand::rng(),
+            ) else {
                 break;
             };
             let pk = self.queue.remove(next);
@@ -2985,6 +3014,39 @@ mod tests {
         // Tier X: 600_000..705_000 ms (idx capped at 3)
         assert!(d.as_millis() >= 600_000);
         assert!(d.as_millis() < 710_000);
+    }
+
+    /// Node's queue (`shuffled-priority-queue`) takes a peer found on a topic
+    /// at random from its highest priority, and dials peers joined by hand in
+    /// the order they were joined.
+    #[test]
+    fn the_next_dial_is_a_random_one_of_the_highest_priority() {
+        use rand::SeedableRng;
+        // As `attempt_connections` sorts it: two peers joined by hand, three
+        // found at normal priority, one found at low priority.
+        let queue: Vec<[u8; 32]> = (0..6u8).map(|i| [i; 32]).collect();
+        let order = |pk: &[u8; 32]| match pk[0] {
+            0 | 1 => (true, Priority::Normal),
+            2..=4 => (false, Priority::Normal),
+            _ => (false, Priority::Low),
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let mut picks = |dialable: &dyn Fn(&[u8; 32]) -> bool| -> HashSet<usize> {
+            (0..64)
+                .filter_map(|_| next_dial(&queue, order, dialable, &mut rng))
+                .collect()
+        };
+
+        assert_eq!(picks(&|_| true), HashSet::from([0]), "joined by hand: in queue order");
+        assert_eq!(picks(&|pk| pk[0] != 0), HashSet::from([1]));
+        assert_eq!(
+            picks(&|pk| pk[0] >= 2),
+            HashSet::from([2, 3, 4]),
+            "found on topics: any of the highest priority, and none lower"
+        );
+        assert_eq!(picks(&|pk| pk[0] >= 2 && pk[0] != 3), HashSet::from([2, 4]));
+        assert_eq!(picks(&|pk| pk[0] == 5), HashSet::from([5]));
+        assert_eq!(picks(&|_| false), HashSet::new());
     }
 
     #[test]
