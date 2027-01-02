@@ -116,12 +116,22 @@ fn retry_delay(info: &PeerInfo) -> Duration {
     Duration::from_millis(tier[0] + jitter)
 }
 
-/// Where a peer in the dial queue is placed: peers joined by hand first,
-/// then by priority.
-fn dial_order(peers: &HashMap<[u8; 32], PeerInfo>, pk: &[u8; 32]) -> (bool, Priority) {
-    peers
+/// Where a peer in the dial queue is placed, highest first: peers joined by
+/// hand first, then by priority, and of the peers joined by hand at one
+/// priority the one joined first, whatever its place in the queue.
+type DialOrder = (bool, Priority, std::cmp::Reverse<u64>);
+
+/// See [`DialOrder`]. `joined` numbers the peers joined by hand in the order
+/// they were joined.
+fn dial_order(
+    peers: &HashMap<[u8; 32], PeerInfo>,
+    joined: &HashMap<[u8; 32], u64>,
+    pk: &[u8; 32],
+) -> DialOrder {
+    let (explicit, priority) = peers
         .get(pk)
-        .map_or((false, Priority::VeryLow), |info| (info.explicit, info.priority))
+        .map_or((false, Priority::VeryLow), |info| (info.explicit, info.priority));
+    (explicit, priority, std::cmp::Reverse(joined.get(pk).copied().unwrap_or(0)))
 }
 
 /// The place in `queue`, sorted by `order` descending, of the next peer to
@@ -132,13 +142,13 @@ fn dial_order(peers: &HashMap<[u8; 32], PeerInfo>, pk: &[u8; 32]) -> (bool, Prio
 /// they were joined, are taken in queue order.
 fn next_dial(
     queue: &[[u8; 32]],
-    order: impl Fn(&[u8; 32]) -> (bool, Priority),
+    order: impl Fn(&[u8; 32]) -> DialOrder,
     dialable: impl Fn(&[u8; 32]) -> bool,
     rng: &mut impl Rng,
 ) -> Option<usize> {
     let first = queue.iter().position(&dialable)?;
     let top = order(&queue[first]);
-    let (explicit, _) = top;
+    let (explicit, ..) = top;
     if explicit {
         return Some(first);
     }
@@ -723,8 +733,12 @@ struct SwarmActor {
     /// peer known, so that counting costs the same however many peers were
     /// found.
     dialing: HashSet<[u8; 32]>,
-    /// The peers joined with `join_peer`.
-    joined: HashSet<[u8; 32]>,
+    /// The peers joined with `join_peer`, each numbered from `next_joined`
+    /// when it was joined: they are dialled in that order, as Node dials its
+    /// `explicitPeers`, though a pass that can start no dial does not sort
+    /// the queue.
+    joined: HashMap<[u8; 32], u64>,
+    next_joined: u64,
     flush_waiters: Vec<oneshot::Sender<Result<(), SwarmError>>>,
     /// The caller of the `destroy()` that ended the actor, answered once
     /// the swarm has shut down.
@@ -1166,7 +1180,8 @@ async fn build(config: SwarmConfig) -> Result<Built, SwarmError> {
             port: addr.port(),
         }),
         dialing: HashSet::new(),
-        joined: HashSet::new(),
+        joined: HashMap::new(),
+        next_joined: 0,
         flush_waiters: Vec::new(),
         destroy_reply: None,
         connects: HashMap::new(),
@@ -1452,7 +1467,12 @@ impl SwarmActor {
             return;
         }
         let connected = self.connections.has(&public_key);
-        self.joined.insert(public_key);
+        // Joined again, a peer keeps its place, as in Node's `explicitPeers`.
+        let next = &mut self.next_joined;
+        self.joined.entry(public_key).or_insert_with(|| {
+            *next += 1;
+            *next
+        });
         let info = self
             .peers
             .entry(public_key)
@@ -1467,8 +1487,8 @@ impl SwarmActor {
             info.priority = info.get_priority();
             self.queue.push(public_key);
         }
-        // Being joined by hand moves the peer ahead in the queue, and holds
-        // the others to their share.
+        // A peer joined by hand is dialled ahead of the peers found, and
+        // holds them to their share.
         self.attempt_connections(connect_result_tx);
     }
 
@@ -1826,7 +1846,7 @@ impl SwarmActor {
         for entry in self.connects.values() {
             promise(entry.remote_pk);
         }
-        for pk in &self.joined {
+        for pk in self.joined.keys() {
             if !occupancy.promised_to.contains_key(pk) && !self.connections.has(pk) {
                 occupancy.unconnected_joined += 1;
             }
@@ -1876,7 +1896,7 @@ impl SwarmActor {
         };
         if self
             .joined
-            .iter()
+            .keys()
             .any(|pk| candidate(pk) && self.dial_has_room(occupancy, pk, true))
         {
             return true;
@@ -1884,7 +1904,7 @@ impl SwarmActor {
         let own = occupancy
             .promised_to
             .iter()
-            .filter(|(pk, _)| candidate(pk) && !self.joined.contains(*pk))
+            .filter(|(pk, _)| candidate(pk) && !self.joined.contains_key(*pk))
             .map(|(_, promised)| *promised)
             .max()
             .unwrap_or(0);
@@ -1938,9 +1958,9 @@ impl SwarmActor {
 
             // Peers joined by hand first, as Node dials them ahead of its
             // queue; then by priority, descending.
-            let peers = &self.peers;
+            let (peers, joined) = (&self.peers, &self.joined);
             self.queue
-                .sort_by_key(|pk| std::cmp::Reverse(dial_order(peers, pk)));
+                .sort_by_key(|pk| std::cmp::Reverse(dial_order(peers, joined, pk)));
 
             if self.prune_queue() {
                 continue;
@@ -1956,7 +1976,7 @@ impl SwarmActor {
             };
             let Some(next) = next_dial(
                 &self.queue,
-                |pk| dial_order(&self.peers, pk),
+                |pk| dial_order(&self.peers, &self.joined, pk),
                 |pk| Some(pk) != self.admitting.as_ref() && room(pk),
                 &mut rand::rng(),
             ) else {
@@ -3253,13 +3273,14 @@ mod tests {
     #[test]
     fn the_next_dial_is_a_random_one_of_the_highest_priority() {
         use rand::SeedableRng;
+        use std::cmp::Reverse;
         // As `attempt_connections` sorts it: two peers joined by hand, three
         // found at normal priority, one found at low priority.
         let queue: Vec<[u8; 32]> = (0..6u8).map(|i| [i; 32]).collect();
         let order = |pk: &[u8; 32]| match pk[0] {
-            0 | 1 => (true, Priority::Normal),
-            2..=4 => (false, Priority::Normal),
-            _ => (false, Priority::Low),
+            i @ (0 | 1) => (true, Priority::Normal, Reverse(u64::from(i) + 1)),
+            2..=4 => (false, Priority::Normal, Reverse(0)),
+            _ => (false, Priority::Low, Reverse(0)),
         };
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
         let mut picks = |dialable: &dyn Fn(&[u8; 32]) -> bool| -> HashSet<usize> {
@@ -3409,13 +3430,13 @@ mod tests {
     struct Actor {
         actor: SwarmActor,
         connect_result_tx: mpsc::UnboundedSender<ConnectAttemptResult>,
-        _held: Vec<ConnectionSlot>,
+        held: Vec<ConnectionSlot>,
         _runtime: UdxRuntime,
         _server_rx: mpsc::UnboundedReceiver<ServerEvent>,
         _conn_rx: mpsc::Receiver<SwarmConnection>,
         _discovery_rx: mpsc::UnboundedReceiver<DiscoveryEvent>,
         _passive_hp_rx: mpsc::UnboundedReceiver<PassiveHolepunchEvent>,
-        _slot_release_rx: mpsc::UnboundedReceiver<SlotRelease>,
+        slot_release_rx: mpsc::UnboundedReceiver<SlotRelease>,
         _connect_result_rx: mpsc::UnboundedReceiver<ConnectAttemptResult>,
     }
 
@@ -3457,7 +3478,8 @@ mod tests {
                 server_registered: false,
                 relay_address: None,
                 dialing: HashSet::new(),
-                joined: HashSet::new(),
+                joined: HashMap::new(),
+                next_joined: 0,
                 flush_waiters: Vec::new(),
                 connects: HashMap::new(),
                 pending_handshakes: HashMap::new(),
@@ -3482,13 +3504,13 @@ mod tests {
             Self {
                 actor,
                 connect_result_tx,
-                _held: held,
+                held,
                 _runtime: runtime,
                 _server_rx: server_rx,
                 _conn_rx: conn_rx,
                 _discovery_rx: discovery_rx,
                 _passive_hp_rx: passive_hp_rx,
-                _slot_release_rx: slot_release_rx,
+                slot_release_rx,
                 _connect_result_rx: connect_result_rx,
             }
         }
@@ -3513,6 +3535,15 @@ mod tests {
         fn join_peer(&mut self, public_key: [u8; 32]) {
             let tx = self.connect_result_tx.clone();
             self.actor.do_join_peer(public_key, &tx);
+        }
+
+        /// One of the connections held closes, and the actor handles the
+        /// release of its slot.
+        fn close_held(&mut self) {
+            drop(self.held.pop().expect("a connection held"));
+            let released = self.slot_release_rx.try_recv().expect("its slot released");
+            let tx = self.connect_result_tx.clone();
+            self.actor.handle_slot_released(released, &tx);
         }
 
         fn queued(&self) -> HashSet<[u8; 32]> {
@@ -3630,6 +3661,28 @@ mod tests {
             swarm.actor.queue_may_have_room(&punch_from(joined)),
             "the peer joined by hand holds the last slot: it has room"
         );
+    }
+
+    /// Peers joined by hand are dialled in the order they were joined, as
+    /// Node dials its `explicitPeers`, though the passes while every slot
+    /// was taken did not sort the queue: here the one joined second was found
+    /// on a topic and queued before the first was joined, and the first,
+    /// joined again, keeps its place.
+    #[tokio::test]
+    async fn peers_joined_by_hand_are_dialled_in_the_order_they_were_joined() {
+        let mut swarm = Actor::start(2, 2).await;
+        let topic = [0x75; 32];
+        swarm.join(topic);
+        let (first, second) = (rand::random(), rand::random());
+        swarm.find(topic, &[second]);
+        swarm.join_peer(first);
+        swarm.join_peer(second);
+        swarm.join_peer(first);
+        assert_eq!(swarm.queued(), HashSet::from([first, second]), "no slot: both wait");
+
+        swarm.close_held();
+        assert_eq!(swarm.actor.dialing, HashSet::from([first]), "the one joined first is dialled");
+        assert_eq!(swarm.queued(), HashSet::from([second]), "no slot left: the second waits");
     }
 
     #[test]
