@@ -195,12 +195,16 @@ Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and 
 | Golden fixtures (protomux) | `cargo test -p peeroxide-dht --test protomux_golden_interop` | Golden | 7 |
 | Golden fixtures (blind-relay)| `cargo test -p peeroxide-dht --test blind_relay_golden_interop`| Golden | 3 |
 | Live interop (protomux) | `cargo test -p peeroxide-dht --test protomux_interop` | Live | 1 |
+| Unit tests (relay_service) | `cargo test -p peeroxide-dht --lib relay_service` | Unit | 2 |
+| Integration (copies of a relay handshake) | `cargo test -p peeroxide-dht --test relay_handshake_copies` | Integration | 2 |
 
 **Fixtures**: `tests/interop/protomux-fixtures.json`, `tests/interop/blind-relay-fixtures.json`
 **Generator**: `node tests/node/generate-protomux-golden.js`, `node tests/node/generate-blind-relay-golden.js`
 **Node helper**: `tests/node/protomux-interop-peer.js` (spawned automatically)
 
 Passing result: Protomux framing and blind-relay control messages are byte-identical to Node.js. Protomux actor correctly handles channel multiplexing, pairing, and unpairing. Live interop confirms Rust and Node.js can multiplex data over a SecretStream using Protomux. A channel whose app leaves more than its budget (32 MiB by default, `MuxOptions::channel_budget`) unread is closed alone, over a split stream and an unsplit one, while another channel keeps working; an app that reads keeps its channel.
+
+- `relay_handshake_copies`: the relay service answers a copy of a handshake, sent again straight to it or through two DHT nodes at once as a Node client sends one, with the reply the first got, in the envelope for the way it came; the copy takes none of the relay's `max_sessions` places, and is answered when none is left. The `relay_service` unit tests cover how long a reply is held for copies (20 s) and the bound on how many are held.
 
 ### Hyperswarm
 
