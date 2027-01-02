@@ -19,13 +19,14 @@ fn bin_path() -> std::path::PathBuf {
 
 /// Limit for a test whose command exits within milliseconds.
 ///
-/// It only has to catch a hang: if `dd get --json` lost its `--output`
-/// requirement, for example, it would start a DHT fetch that waits up to 1200 s.
-/// It sits far above the commands' own run time because a loaded machine can
-/// delay their end by many seconds, and so can another test's child that
-/// inherited one of their output pipes: on macOS, std marks a new pipe
-/// close-on-exec in a separate step, so a child spawned by another test
-/// thread in that gap holds the pipe open until it exits.
+/// A command still running when the limit passes fails its test as timed out,
+/// but the test ends only once the command exits: `#[tokio::test]` waits for
+/// `spawn_blocking` work when its runtime drops, so the limit cannot stop a
+/// command that hangs. It sits far above the commands' own run time because a
+/// loaded machine can delay their end by many seconds, and so can another
+/// test's child that inherited one of their output pipes: on macOS, std marks a
+/// new pipe close-on-exec in a separate step, so a child spawned by another
+/// test thread in that gap holds the pipe open until it exits.
 const QUICK_COMMAND_LIMIT: Duration = Duration::from_secs(60);
 
 async fn spawn_bootstrap() -> (u16, BootstrapNode) {
@@ -115,14 +116,16 @@ async fn test_node_starts_and_binds() {
         let found = tokio::time::timeout(Duration::from_secs(10), handle).await;
         kill_child(&mut child);
 
-        match found {
-            Ok(Ok(Some(line))) => {
-                assert!(line.contains("127.0.0.1:"), "expected address in: {line}");
-            }
-            _ => {
-                // Node ran without crashing — acceptable even if it didn't print to stdout
-            }
-        }
+        let line = match found {
+            Ok(Ok(Some(line))) => line,
+            other => panic!("node printed no 127.0.0.1:<port> line: {other:?}"),
+        };
+        let port: u16 = line
+            .trim()
+            .strip_prefix("127.0.0.1:")
+            .and_then(|p| p.parse().ok())
+            .unwrap_or_else(|| panic!("expected 127.0.0.1:<port>, got: {line}"));
+        assert_ne!(port, 0, "node reported port 0: {line}");
     })
     .await;
 
@@ -311,14 +314,15 @@ async fn test_config_file_loading() {
 
         let mut f = std::fs::File::create(&config_path).unwrap();
         writeln!(f, "[network]").unwrap();
-        writeln!(f, "bootstrap = [\"127.0.0.1:19999\"]").unwrap();
+        writeln!(f, "bootstrap = \"127.0.0.1:19999\"").unwrap();
 
         let config_str = config_path.to_str().unwrap().to_string();
         let output = tokio::task::spawn_blocking(move || {
             Command::new(bin_path())
                 .args([
                     "--config", &config_str,
-                    "lookup", "--help",
+                    "--no-public",
+                    "lookup", "config-loading-topic",
                 ])
                 .output()
                 .expect("failed to run with --config")
@@ -326,10 +330,11 @@ async fn test_config_file_loading() {
         .await
         .unwrap();
 
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "a bootstrap string instead of a list was accepted");
         assert!(
-            output.status.success(),
-            "config loading failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            stderr.contains("invalid config file"),
+            "expected the config file to be rejected, got: {stderr}"
         );
     })
     .await;
@@ -1897,13 +1902,13 @@ async fn test_dd_wrong_passphrase_fails() {
 
         tokio::time::sleep(Duration::from_secs(3)).await;
 
-        let wrong_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let bs_addr_clone2 = bs_addr.clone();
         let pickup_output = tokio::task::spawn_blocking(move || {
             Command::new(bin_path())
                 .args([
                     "--no-default-config", "--no-public",
-                    "dd", "get", wrong_key,
+                    "dd", "get",
+                    "--passphrase", "wrong-secret-passphrase",
                     "--bootstrap", &bs_addr_clone2,
                     "--timeout", "8",
                     "--no-ack",
@@ -1918,7 +1923,12 @@ async fn test_dd_wrong_passphrase_fails() {
 
         assert!(
             !pickup_output.status.success(),
-            "get with wrong key should fail, but succeeded"
+            "get with the wrong passphrase found the drop"
+        );
+        let stderr = String::from_utf8_lossy(&pickup_output.stderr);
+        assert!(
+            stderr.contains("timeout") || stderr.contains("not found"),
+            "expected timeout/not-found in stderr, got: {stderr}"
         );
     })
     .await;
