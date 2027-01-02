@@ -719,6 +719,12 @@ impl Default for StreamLimits {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ConnectOpts {
+    /// Follow the server's request to connect through a blind relay
+    /// (`relay_through` in its handshake reply). Default `true`. When
+    /// `false`, such a dial fails with [`HyperDhtError::FirewallRejected`]
+    /// before anything is sent to the relay. Forwarded handshakes and hole
+    /// punching are unaffected.
+    pub allow_relay: bool,
     /// Allow the same-NAT LAN-shortcut. When `false`, the receiver
     /// ignores any loopback/private addresses the server advertised in
     /// its `addresses4` and dials only the public address. Set this to
@@ -794,6 +800,7 @@ impl ConnectOpts {
 impl Default for ConnectOpts {
     fn default() -> Self {
         Self {
+            allow_relay: true,
             local_connection: true,
             read_buffer_limit: Some(DEFAULT_READ_BUFFER_LIMIT),
             write_buffer_limit: Some(DEFAULT_WRITE_BUFFER_LIMIT),
@@ -1894,6 +1901,9 @@ impl HyperDhtHandle {
 
         // Check if the remote peer wants us to relay through a third node.
         if let Some(ref relay_through) = remote_payload.relay_through {
+            if !opts.allow_relay {
+                return Err(HyperDhtError::FirewallRejected);
+            }
             let relay_addrs = remote_payload.relay_addresses.clone().unwrap_or_default();
             tracing::debug!(
                 relay_pk = ?&relay_through.public_key[..8],
@@ -4674,6 +4684,52 @@ mod tests {
         };
         let err = establish_stream(&result, &runtime).await.unwrap_err();
         assert!(matches!(err, HyperDhtError::StreamEstablishment(_)));
+    }
+
+    #[tokio::test]
+    async fn direct_only_rejects_relay_before_dial() {
+        use crate::hyperdht_messages::{decode_handshake_from_bytes, encode_handshake_to_bytes, MODE_REPLY};
+        use std::net::Ipv4Addr;
+        use tokio::time::{timeout, Duration};
+
+        let runtime = UdxRuntime::new().unwrap();
+        let mut config = HyperDhtConfig::default();
+        config.dht.host = Ipv4Addr::LOCALHOST.to_string();
+        let (_, host) = crate::rpc::spawn(&runtime, config.dht.clone()).await.unwrap();
+        let mut requests = host.subscribe_requests().await.unwrap();
+        let addr = Ipv4Peer {
+            host: config.dht.host.clone(),
+            port: host.local_port().await.unwrap(),
+        };
+        let (_, client, _events) = spawn(&runtime, config).await.unwrap();
+        let server = KeyPair::generate();
+        let key = KeyPair::generate();
+        let mut opts = ConnectOpts::default();
+        assert!(opts.allow_relay);
+        opts.allow_relay = false;
+        let dial = client.connect_through_node(&key, &server.public_key, &addr, &runtime, &opts);
+        let reply = async {
+            let mut req = requests.recv().await.unwrap();
+            assert_eq!(req.command, PEER_HANDSHAKE);
+            let mut msg = decode_handshake_from_bytes(req.value.as_ref().unwrap()).unwrap();
+            let mut noise = NoiseWrap::new_responder(server.to_noise_keypair());
+            let mut payload = noise.recv(&msg.noise).unwrap();
+            payload.relay_through = Some(RelayThroughInfo {
+                version: 1,
+                public_key: KeyPair::generate().public_key,
+                token: [1; 32],
+            });
+            // Point the relay back here so we observe any second handshake.
+            payload.relay_addresses = Some(vec![addr.clone()]);
+            msg.noise = noise.send(&payload).unwrap();
+            msg.mode = MODE_REPLY;
+            req.reply(Some(encode_handshake_to_bytes(&msg).unwrap()));
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(dial, reply) })
+            .await
+            .expect("direct-only dial waited for a relay");
+        assert!(matches!(result, Err(HyperDhtError::FirewallRejected)));
+        assert!(timeout(Duration::from_millis(100), requests.recv()).await.is_err());
     }
 
     #[test]
