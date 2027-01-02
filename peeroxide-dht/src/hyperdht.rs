@@ -1856,6 +1856,11 @@ impl HyperDhtHandle {
         let handshake_value =
             Router::encode_client_handshake(noise_bytes, None, None)?;
 
+        // dht-rpc's defaults, 1 s a try and 3 resends of the same message, as
+        // Node's `router.peerHandshake` sends it. A server that sheds a
+        // handshake under load sends nothing back, so one long try would cost
+        // the dial its whole wait; a resend is answered once the burst passes,
+        // and servers answer a resend with the reply they gave the first.
         let resp = self
             .dht
             .request(
@@ -1864,8 +1869,8 @@ impl HyperDhtHandle {
                     command: PEER_HANDSHAKE,
                     target: Some(target),
                     value: Some(handshake_value),
-                    timeout_ms: Some(10000),
-                    retries: Some(0),
+                    timeout_ms: None,
+                    retries: None,
                 },
                 &relay.host,
                 relay.port,
@@ -3004,6 +3009,19 @@ impl ServerSession {
         (tokio::time::Instant::now() < *ends).then_some((*ends, index))
     }
 
+    /// The Noise reply given to the held handshake whose client message
+    /// hashes to `hello`, while its window lasts. At most one is held for a
+    /// message: a copy is answered from it, and one past its window comes
+    /// after it is dropped, since every handshake is held for one window and
+    /// [`insert`](Self::insert) drops those ended first.
+    fn reply_to(&self, hello: &[u8; 32]) -> Option<&[u8]> {
+        let now = tokio::time::Instant::now();
+        self.handshakes
+            .iter()
+            .find(|(ends, state)| now < *ends && state.hello == *hello)
+            .map(|(_, state)| state.noise_reply.as_slice())
+    }
+
     /// Drop every handshake whose window has ended.
     fn retire(&mut self) {
         let now = tokio::time::Instant::now();
@@ -3099,6 +3117,11 @@ impl ServerSession {
 
 #[allow(dead_code)]
 struct ServerPeerState {
+    /// The hash of the client's Noise message.
+    hello: [u8; 32],
+    /// The Noise reply the handshake was given, which every copy of the
+    /// client's message is given while the handshake is held.
+    noise_reply: Vec<u8>,
     holepunch_secret: [u8; 32],
     remote_public_key: [u8; 32],
     client_address: Ipv4Peer,
@@ -3249,10 +3272,14 @@ impl Drop for PunchTask {
 /// direct one in `MODE_REPLY`.
 ///
 /// A handshake's state is held for 10 s from the handshake, and at most 1024
-/// handshakes are held at once, the oldest dropped first. A PEER_HOLEPUNCH
-/// round names its handshake by the id the handshake's reply gave it; a round
-/// for a handshake no longer held gets no reply, nor does one whose puncher
-/// is still being staged when its handshake's window ends.
+/// handshakes are held at once, the oldest dropped first. A copy of a held
+/// handshake's client Noise message, as a client sends when it resends a
+/// handshake that went unanswered or sends one through two relays, gets the
+/// reply the first got, in the mode for the way it came, and holds nothing
+/// more; once the handshake is dropped, a copy is a new handshake. A
+/// PEER_HOLEPUNCH round names its handshake by the id the handshake's reply
+/// gave it; a round for a handshake no longer held gets no reply, nor does
+/// one whose puncher is still being staged when its handshake's window ends.
 ///
 /// A handshake's first round opens its one puncher, which every later round
 /// uses, and at most 32 punchers are open at once. Punchers are staged beside
@@ -3668,6 +3695,13 @@ fn handle_server_handshake(
     from: &Ipv4Peer,
     _target: Option<&NodeId>,
 ) -> Option<Vec<u8>> {
+    // Looked up before any Noise work, so a copy costs none, as Node's server
+    // keys a handshake on the client's Noise message.
+    let hello = hash(&msg.noise);
+    if let Some(noise_reply) = session.reply_to(&hello) {
+        return handshake_reply(&msg, from, noise_reply.to_vec());
+    }
+
     let mut nw = NoiseWrap::new_responder(config.key_pair.to_noise_keypair());
 
     let remote_payload = match nw.recv(&msg.noise) {
@@ -3716,18 +3750,11 @@ fn handle_server_handshake(
         Err(_) => return None,
     };
 
-    // The relay sends a relayed handshake's reply on to the client it names
-    // here, as Node's router answers one.
-    let peer_address = if is_relayed(msg.mode) { msg.peer_address } else { Some(from.clone()) };
-    let reply_msg = HandshakeMessage {
-        mode: server_reply_mode(msg.mode),
-        noise: noise_reply,
-        peer_address,
-        relay_address: None,
-    };
-    let reply = crate::hyperdht_messages::encode_handshake_to_bytes(&reply_msg).ok()?;
+    let reply = handshake_reply(&msg, from, noise_reply.clone())?;
 
     session.insert(ServerPeerState {
+        hello,
+        noise_reply,
         holepunch_secret: nw_result.holepunch_secret,
         remote_public_key: nw_result.remote_public_key,
         client_address: from.clone(),
@@ -3738,6 +3765,26 @@ fn handle_server_handshake(
     });
 
     Some(reply)
+}
+
+/// The server's Noise reply `noise_reply` to `msg`, which came from `from`,
+/// in the envelope for the path it came by.
+fn handshake_reply(
+    msg: &HandshakeMessage,
+    from: &Ipv4Peer,
+    noise_reply: Vec<u8>,
+) -> Option<Vec<u8>> {
+    // The relay sends a relayed handshake's reply on to the client it names
+    // here, as Node's router answers one.
+    let peer_address =
+        if is_relayed(msg.mode) { msg.peer_address.clone() } else { Some(from.clone()) };
+    let reply_msg = HandshakeMessage {
+        mode: server_reply_mode(msg.mode),
+        noise: noise_reply,
+        peer_address,
+        relay_address: None,
+    };
+    crate::hyperdht_messages::encode_handshake_to_bytes(&reply_msg).ok()
 }
 
 /// Result returned by [`build_passive_holepunch_reply`].
@@ -6178,6 +6225,61 @@ mod server_session_tests {
         assert!(session.find(first).is_none(), "not held once 10 s have passed");
         session.retire();
         assert!(session.handshakes.is_empty(), "and its state is dropped");
+    }
+
+    /// A client sends a handshake left unanswered again, as Node's client
+    /// and a dial do, and a Node client sends one through two relays. Every
+    /// copy of the client's message gets the reply the first got, in the mode
+    /// for the way it came, and holds no handshake of its own, as Node's
+    /// server keys a handshake on the client's Noise message. Once the
+    /// handshake's window has ended, a copy is a new handshake.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_of_a_held_handshake_gets_its_reply_and_holds_nothing_more() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let (nw, relayed) = client_hello(config.key_pair.public_key);
+        let first =
+            handle_server_handshake(&config, &mut session, relayed.clone(), &relay_address(), None)
+                .expect("the server answers the handshake");
+        let first_noise = decode_handshake_from_bytes(&first).expect("decode the reply").noise;
+
+        let resent =
+            handle_server_handshake(&config, &mut session, relayed.clone(), &relay_address(), None);
+        assert_eq!(
+            resent.as_ref(),
+            Some(&first),
+            "a copy through the same relay gets the same reply"
+        );
+        let other_relay = Ipv4Peer { host: "127.0.0.1".into(), port: 49738 };
+        let through_other =
+            handle_server_handshake(&config, &mut session, relayed.clone(), &other_relay, None);
+        assert_eq!(through_other.as_ref(), Some(&first), "and a copy through another relay");
+
+        let direct =
+            HandshakeMessage { mode: MODE_FROM_CLIENT, peer_address: None, ..relayed.clone() };
+        let direct_reply =
+            handle_server_handshake(&config, &mut session, direct, &client_address(), None)
+                .expect("a copy sent straight to the server is answered");
+        let direct_reply = decode_handshake_from_bytes(&direct_reply).expect("decode the reply");
+        assert_eq!(direct_reply.mode, MODE_REPLY, "in the mode for a request sent straight to it");
+        assert_eq!(direct_reply.noise, first_noise, "with the same Noise reply");
+
+        assert_eq!(session.handshakes.len(), 1, "the copies hold no handshake of their own");
+        let (id, secret) = client_finish(nw, &first);
+        assert_eq!(held_secret(&session, id), Some(secret), "the first handshake is held");
+        let (next, _) = handshake(&config, &mut session);
+        assert_eq!(next, id + 1, "and the copies took no id");
+
+        tokio::time::advance(SERVER_HANDSHAKE_WINDOW).await;
+        let late = handle_server_handshake(&config, &mut session, relayed, &relay_address(), None)
+            .expect("a copy past the window is answered");
+        let late_noise = decode_handshake_from_bytes(&late).expect("decode the reply").noise;
+        assert_ne!(late_noise, first_noise, "as a new handshake");
+        assert_eq!(
+            session.handshakes.len(),
+            1,
+            "held in place of the handshakes whose window ended"
+        );
     }
 
     /// Past its capacity the session drops the oldest handshake, so however
