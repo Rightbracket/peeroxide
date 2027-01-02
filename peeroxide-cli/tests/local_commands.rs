@@ -17,6 +17,17 @@ fn bin_path() -> std::path::PathBuf {
     assert_cmd::cargo::cargo_bin("peeroxide")
 }
 
+/// Limit for a test whose command exits within milliseconds.
+///
+/// It only has to catch a hang: if `dd get --json` lost its `--output`
+/// requirement, for example, it would start a DHT fetch that waits up to 1200 s.
+/// It sits far above the commands' own run time because a loaded machine can
+/// delay their end by many seconds, and so can another test's child that
+/// inherited one of their output pipes: on macOS, std marks a new pipe
+/// close-on-exec in a separate step, so a child spawned by another test
+/// thread in that gap holds the pipe open until it exits.
+const QUICK_COMMAND_LIMIT: Duration = Duration::from_secs(60);
+
 async fn spawn_bootstrap() -> (u16, BootstrapNode) {
     let rt = UdxRuntime::new().unwrap();
     let mut dht_cfg = DhtConfig::default();
@@ -294,7 +305,7 @@ async fn test_announce_then_lookup() {
 
 #[tokio::test]
 async fn test_config_file_loading() {
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = tokio::time::timeout(QUICK_COMMAND_LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("test-config.toml");
 
@@ -409,7 +420,7 @@ async fn test_dd_local_roundtrip() {
 
 #[tokio::test]
 async fn test_dd_get_json_requires_output() {
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = tokio::time::timeout(QUICK_COMMAND_LIMIT, async {
         let output = tokio::task::spawn_blocking(move || {
             Command::new(bin_path())
                 .args(["dd", "get", "--json", "--passphrase", "x"])
@@ -435,7 +446,7 @@ async fn test_dd_get_json_requires_output() {
 
 #[tokio::test]
 async fn test_help_all_subcommands() {
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = tokio::time::timeout(QUICK_COMMAND_LIMIT, async {
         let subcommands = ["init", "node", "lookup", "announce", "ping", "cp", "dd"];
 
         for subcmd in subcommands {
