@@ -67,11 +67,14 @@ fn next_relay_stream_id() -> u32 {
 }
 
 /// How long a copy of a handshake is answered with the reply the first got.
-/// A Node client sends every copy within its 4 s dial, and Node's server
-/// answers them until `HANDSHAKE_CLEAR_WAIT` (10 s) after the handshake
-/// settles (`lib/server.js`). This is as long as the connection set up for
-/// the reply has to finish its setup, so that a copy does not set up a second
-/// connection while the first is being set up.
+/// A Node client sends one message through every node its lookup finds, two
+/// or three at a time, each sent again for about 4 s, until an answer reaches
+/// it (`lib/connect.js`), so a copy can come long after the first when earlier
+/// answers are lost. Node's server answers copies until `HANDSHAKE_CLEAR_WAIT`
+/// (10 s) after the handshake settles (`lib/server.js`). This is as long as
+/// the connection set up for the reply has to finish its setup, so that a copy
+/// does not set up a second connection while the first is being set up; a
+/// copy after it is a new handshake, as that connection is gone by then.
 const HANDSHAKE_REPLY_WINDOW: Duration = STREAM_SETUP_TIMEOUT;
 
 /// Configuration for [`run_relay_server`].
