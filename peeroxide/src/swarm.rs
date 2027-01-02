@@ -2306,7 +2306,7 @@ impl SwarmActor {
     /// Handle one server event. `backlog` is how many more are waiting unread:
     /// past [`SHED_NEW_REQUESTS_AT`] a handshake, and a round for a session not
     /// staged, is answered with no reply without being looked at, and past
-    /// [`SHED_ALL_REQUESTS_AT`] an event is dropped unread.
+    /// [`SHED_ALL_REQUESTS_AT`] an event is dropped unread, with no response.
     async fn handle_server_event(&mut self, event: ServerEvent, backlog: usize) {
         let shed = Shed::at(backlog);
         if shed == Shed::Everything {
