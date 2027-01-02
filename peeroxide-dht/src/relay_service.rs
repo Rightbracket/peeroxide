@@ -74,7 +74,8 @@ fn next_relay_stream_id() -> u32 {
 /// (10 s) after the handshake settles (`lib/server.js`). This is as long as
 /// the connection set up for the reply has to finish its setup, so that a copy
 /// does not set up a second connection while the first is being set up; a
-/// copy after it is a new handshake, as that connection is gone by then.
+/// copy after it is a new handshake, as that connection has by then finished
+/// its setup or given up.
 const HANDSHAKE_REPLY_WINDOW: Duration = STREAM_SETUP_TIMEOUT;
 
 /// Configuration for [`run_relay_server`].
