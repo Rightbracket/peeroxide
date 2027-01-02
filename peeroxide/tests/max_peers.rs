@@ -1,6 +1,7 @@
 //! A swarm never holds more connections than `max_peers`, however many
 //! peers it dials at once, so that a `memory_budget` shared out over
-//! `max_peers` holds.
+//! `max_peers` holds; and a peer it finds while it has no slot free waits for
+//! one.
 
 use std::time::Duration;
 
@@ -83,6 +84,93 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     client.destroy().await?;
     for (_, server, _) in &servers {
+        server.destroy().await?;
+    }
+    for node in &nodes {
+        node.destroy().await?;
+    }
+    bs.destroy().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_peer_found_while_every_slot_is_taken_is_dialled_once_one_frees() {
+    let _ = tracing_subscriber::fmt::try_init();
+    tokio::time::timeout(Duration::from_secs(120), found_while_full())
+        .await
+        .expect("timed out")
+        .expect("failed");
+}
+
+/// A peer found on a topic while every slot is taken waits in the dial queue,
+/// and is dialled as soon as a slot frees rather than at the topic's next
+/// lookup, ten minutes or more later: Node's hyperswarm `_handlePeer` queues
+/// every peer it finds, and its dials wait for room.
+async fn found_while_full() -> Result<(), Box<dyn std::error::Error>> {
+    let rt = libudx::UdxRuntime::new()?;
+    let (_bs_join, bs, _bs_rx) = spawn(&rt, local_dht(vec![], false)).await?;
+    let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        let (_, node, _) = spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
+        node.bootstrapped().await?;
+        nodes.push(node);
+    }
+
+    // A server on each of two topics.
+    let (first_topic, second_topic) = ([0x78; 32], [0x79; 32]);
+    let mut servers = Vec::new();
+    for topic in [first_topic, second_topic] {
+        let mut config = SwarmConfig::default();
+        config.dht = local_dht(bootstrap.clone(), false);
+        let (_, server, accepted) = spawn_swarm(config).await?;
+        let mut opts = JoinOpts::default();
+        opts.client = false;
+        server.join(topic, opts).await?;
+        server.flush().await?;
+        servers.push((server, accepted));
+    }
+    let first_pk = servers[0].0.key_pair().public_key;
+    let second_pk = servers[1].0.key_pair().public_key;
+
+    // A client with room for one peer connects to the first server, and then
+    // finds the second with no slot free: `flush` returns once the lookup's
+    // peers have been handled.
+    let mut config = SwarmConfig::default();
+    config.dht = local_dht(bootstrap, false);
+    config.max_peers = 1;
+    let (_task, client, mut conn_rx) = spawn_swarm(config).await?;
+    let client_only = || {
+        let mut opts = JoinOpts::default();
+        opts.server = false;
+        opts
+    };
+    client.join(first_topic, client_only()).await?;
+    client.flush().await?;
+    let held = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
+        .await
+        .map_err(|_| "no connection with the first server")?
+        .ok_or("connection channel closed")?;
+    assert_eq!(held.remote_public_key(), &first_pk);
+    client.join(second_topic, client_only()).await?;
+    client.flush().await?;
+    // A dial of the second server would connect within milliseconds here.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), conn_rx.recv())
+            .await
+            .is_err(),
+        "the peer found while the slot was taken was dialled past max_peers"
+    );
+
+    held.peer.stream.get_ref().handle().destroy();
+    let found = tokio::time::timeout(Duration::from_secs(20), conn_rx.recv())
+        .await
+        .map_err(|_| "the peer found while the slot was taken was not dialled once it freed")?
+        .ok_or("connection channel closed")?;
+    assert_eq!(found.remote_public_key(), &second_pk);
+
+    client.destroy().await?;
+    for (server, _) in &servers {
         server.destroy().await?;
     }
     for node in &nodes {
