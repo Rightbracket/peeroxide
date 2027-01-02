@@ -3261,6 +3261,10 @@ mod tests {
             let _ = room_rx.await;
             let _ = delivered_tx.send(());
         });
+        // On this one-thread runtime the task runs only when the test yields:
+        // once, so that it waits as a task in `deliver` does, and once after
+        // the close, so that an abort would have dropped it.
+        tokio::task::yield_now().await;
         let setup = InboundSetup {
             claimed: Arc::new(AtomicBool::new(true)),
             remote_pk: [1; 32],
@@ -3269,6 +3273,7 @@ mod tests {
         };
 
         close_inbound_setups(BTreeMap::from([(0, setup)]));
+        tokio::task::yield_now().await;
 
         room_tx.send(()).expect("the claimed setup's task is still running");
         delivered_rx.await.expect("the connection is delivered");
