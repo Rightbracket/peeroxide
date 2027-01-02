@@ -5692,8 +5692,9 @@ mod dial_final_reply_tests {
         }
 
         /// A dialer whose nodes never answer, as nodes gone from the network
-        /// while still in its routing table, so its dial puncher gathers no
-        /// sample of its own address.
+        /// while still in its routing table: its dial puncher gets no sample
+        /// of its own address from them, and the one relay's probe replies
+        /// give it one, too few to classify its NAT.
         async fn with_silent_nodes() -> Self {
             let rt = UdxRuntime::new().expect("runtime");
             let mut silent = Vec::new();
@@ -5966,7 +5967,7 @@ mod dial_final_reply_tests {
         net.destroy(server).await;
     }
 
-    /// A dial whose nodes never answer its NAT sampling knows nothing of its
+    /// A dial whose nodes never answer its NAT sampling cannot classify its
     /// own NAT after its probe rounds, so it ends there, as Node's
     /// `probeRound` does with `HOLEPUNCH_PROBE_TIMEOUT`, rather than ask a
     /// server behind a consistent NAT to punch and wait out its deadline.
