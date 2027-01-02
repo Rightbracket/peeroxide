@@ -603,7 +603,9 @@ async fn a_request_the_server_drops_unanswered_gets_no_response() {
 /// Once nothing reads a node's server events, a request for its server is
 /// answered as by a node with no server for the target, as Node's router
 /// answers once a server is gone: a direct handshake gets closer nodes, and
-/// a relayed handshake or round no response.
+/// one with no noise, a relayed handshake or round no response. A direct
+/// handshake that names a relay, which Node's router would pass on to it,
+/// gets no response from this node either.
 #[tokio::test]
 async fn a_request_for_a_server_no_longer_read_is_answered_as_with_no_server() {
     within_30_s(async {
@@ -615,11 +617,21 @@ async fn a_request_for_a_server_no_longer_read_is_answered_as_with_no_server() {
         server.register_server(&hash(&server_key_pair.public_key));
         drop(server_events);
 
+        let target = hash(&server_key_pair.public_key);
         let (direct, relayed, round) = server_requests(server_key_pair.public_key, &client_address)?;
-        let (direct, relayed, round) = tokio::join!(
+        let no_noise = request(PEER_HANDSHAKE, target, Router::encode_client_handshake(vec![], None, None)?);
+        let (_, hello) = hello_to(server_key_pair.public_key)?;
+        let names_relay = request(
+            PEER_HANDSHAKE,
+            target,
+            Router::encode_client_handshake(hello, None, Some(client_address.clone()))?,
+        );
+        let (direct, relayed, round, no_noise, names_relay) = tokio::join!(
             response_to(&client, &server_address, direct),
             response_to(&client, &server_address, relayed),
             response_to(&client, &server_address, round),
+            response_to(&client, &server_address, no_noise),
+            response_to(&client, &server_address, names_relay),
         );
         let direct = direct?.ok_or("a direct handshake is answered")?;
         assert_eq!(direct.error, 0, "a direct handshake is answered without an error");
@@ -628,6 +640,10 @@ async fn a_request_for_a_server_no_longer_read_is_answered_as_with_no_server() {
         assert!(relayed.is_none(), "a relayed handshake gets no response: {relayed:?}");
         let round = round?;
         assert!(round.is_none(), "a relayed round gets no response: {round:?}");
+        let no_noise = no_noise?;
+        assert!(no_noise.is_none(), "a direct handshake with no noise gets no response: {no_noise:?}");
+        let names_relay = names_relay?;
+        assert!(names_relay.is_none(), "a direct handshake that names a relay gets no response: {names_relay:?}");
 
         client.destroy().await?;
         server.destroy().await?;

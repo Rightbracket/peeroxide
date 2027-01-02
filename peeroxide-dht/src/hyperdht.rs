@@ -4223,6 +4223,9 @@ fn handle_peer_handshake(
             // original client (see HandshakeAction::ReplyTo above).
             let inbound_mode = msg.mode;
             let inbound_tid = req.tid;
+            let closer_nodes_if_unread = inbound_mode == crate::hyperdht_messages::MODE_FROM_CLIENT
+                && !msg.noise.is_empty()
+                && msg.relay_address.is_none();
 
             let sent = server_tx
                 .send(ServerEvent::PeerHandshake {
@@ -4272,13 +4275,16 @@ fn handle_peer_handshake(
                         Ok(None) | Err(_) => req.release(),
                     }
                 });
-            } else if inbound_mode == crate::hyperdht_messages::MODE_FROM_CLIENT {
-                // No server reads the request. A direct client gets closer
-                // nodes, as from a Node router with no server for the
-                // target, and a relayed request nothing, as from one whose
-                // server is closing.
+            } else if closer_nodes_if_unread {
+                // No server reads the request, so it is answered as by a
+                // Node router with no server for the target: a client's
+                // handshake that names no relay gets closer nodes.
                 req.reply(None);
             } else {
+                // Such a router sends nothing for a relayed handshake or one
+                // with no noise. It would pass one that names a relay on to
+                // it; this node, whose route still names its own server,
+                // sends nothing for that either.
                 req.release();
             }
         }
