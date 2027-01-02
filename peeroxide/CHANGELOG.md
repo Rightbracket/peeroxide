@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/Rightbracket/peeroxide/compare/peeroxide-v1.8.3...peeroxide-v2.0.0) - 2027-01-02
+
+### Added
+
+- *(dht)* send a SecretStream keep-alive after 5 s of silence, as Node does
+
+### Fixed
+
+- *(dht)* send a dial's handshake again when it gets no answer
+- *(dht)* send nothing for a handshake or round that gets no answer
+- *(swarm)* forget peers nothing holds, on a joined topic or a left one
+- *(swarm)* stop inbound setups and holepunches when the swarm is destroyed
+- *(swarm)* queue a peer found while every slot is taken, as Node does
+- *(swarm)* close the oldest unconnected inbound attempt when the swarm server has no free slot
+- *(dht)* limit randomized holepunches to one at a time per node
+
+### Other
+
+- *(swarm)* read no dial queue while no queued peer can have a slot
+
 ### Added
 
 - A swarm connection sends a keep-alive 5 s after its last write, as Node's Hyperswarm does, so one whose remote vanished while idle ends and frees its `max_peers` slot. It is sent while the application waits in `peer.stream.read()` or runs a `Mux` over the stream, and after `into_split` only when the application calls `write_keep_alive_when_idle`; a connection held without either keeps its slot (see the `peeroxide-dht` changelog). `peer.stream.set_keep_alive(..)` changes the interval or turns it off. Item 2 of issue #62.
