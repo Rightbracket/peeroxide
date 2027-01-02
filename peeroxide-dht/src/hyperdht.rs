@@ -318,7 +318,9 @@ pub enum ServerEvent {
         peer_address: Option<Ipv4Peer>,
         /// Optional DHT target associated with the request.
         target: Option<NodeId>,
-        /// Reply channel for the generated response.
+        /// Reply channel for the generated response. `None`, or dropping
+        /// the sender, leaves the request unanswered: nothing is sent back,
+        /// as Node's router does when its server has no reply.
         reply_tx: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// A peer holepunch request that may need local server handling.
@@ -331,7 +333,8 @@ pub enum ServerEvent {
         peer_address: Ipv4Peer,
         /// Optional DHT target associated with the request.
         target: Option<NodeId>,
-        /// Reply channel for the generated response.
+        /// Reply channel for the generated response. `None`, or dropping
+        /// the sender, leaves the request unanswered, as for a handshake.
         reply_tx: oneshot::Sender<Option<Vec<u8>>>,
     },
 }
@@ -3153,9 +3156,8 @@ impl Answer {
 }
 
 impl Drop for Answer {
-    /// A request dropped unanswered is answered with no reply, as one past a
-    /// bound is, rather than ending its reply task with the error a dropped
-    /// channel gives.
+    /// A request dropped unanswered is answered `None`, as one past a bound
+    /// is, whatever the request's handler makes of a dropped channel.
     fn drop(&mut self) {
         if let Some(reply_tx) = self.0.take() {
             let _ = reply_tx.send(None);
@@ -4107,8 +4109,10 @@ fn handle_peer_handshake(
     router: &Arc<Mutex<Router>>,
     server_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
+    // With no value there is nothing to route, and Node's router sends
+    // nothing, as for a value that does not decode.
     let Some(value) = &req.value else {
-        req.error(1);
+        req.release();
         return;
     };
 
@@ -4219,6 +4223,9 @@ fn handle_peer_handshake(
             // original client (see HandshakeAction::ReplyTo above).
             let inbound_mode = msg.mode;
             let inbound_tid = req.tid;
+            let closer_nodes_if_unread = inbound_mode == crate::hyperdht_messages::MODE_FROM_CLIENT
+                && !msg.noise.is_empty()
+                && msg.relay_address.is_none();
 
             let sent = server_tx
                 .send(ServerEvent::PeerHandshake {
@@ -4258,12 +4265,27 @@ fn handle_peer_handshake(
                             }
                             _ => req.reply(Some(value)),
                         },
-                        Ok(None) => req.reply(None),
-                        Err(_) => req.error(1),
+                        // The server has no answer, as for a handshake it
+                        // could not read or one shed under load, or it
+                        // dropped the request, as when it stops with
+                        // requests unread. Node's router then sends
+                        // nothing: a direct client takes it as a lost
+                        // packet, and a relay is sent no response it did
+                        // not ask for.
+                        Ok(None) | Err(_) => req.release(),
                     }
                 });
-            } else {
+            } else if closer_nodes_if_unread {
+                // No server reads the request, so it is answered as by a
+                // Node router with no server for the target: a client's
+                // handshake that names no relay gets closer nodes.
                 req.reply(None);
+            } else {
+                // Such a router sends nothing for a relayed handshake or one
+                // with no noise. It would pass one that names a relay on to
+                // it; this node, whose route still names its own server,
+                // sends nothing for that either.
+                req.release();
             }
         }
         HandshakeAction::CloserNodes => {
@@ -4272,7 +4294,9 @@ fn handle_peer_handshake(
         }
         HandshakeAction::Drop => {
             tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "handshake DROP");
-            drop(req);
+            // Dropped unanswered, the request would be answered
+            // ERR_UNKNOWN_COMMAND; Node's router sends nothing.
+            req.release();
         }
     }
 }
@@ -4283,8 +4307,10 @@ fn handle_peer_holepunch(
     router: &Arc<Mutex<Router>>,
     server_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
+    // With no value there is nothing to route, and Node's router sends
+    // nothing, as for a value that does not decode.
     let Some(value) = &req.value else {
-        req.error(1);
+        req.release();
         return;
     };
 
@@ -4448,17 +4474,21 @@ fn handle_peer_holepunch(
                             }
                             _ => req.reply(Some(value)),
                         },
-                        Ok(None) => req.reply(None),
-                        Err(_) => req.error(1),
+                        // As for a handshake: with no answer from the
+                        // server, Node's router sends nothing.
+                        Ok(None) | Err(_) => req.release(),
                     }
                 });
             } else {
-                req.reply(None);
+                // Only a relayed round is handled locally, and a node with
+                // no server sends nothing for one.
+                req.release();
             }
         }
         HolepunchAction::Drop => {
             tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "holepunch DROP");
-            drop(req);
+            // As for a handshake, Node's router sends nothing.
+            req.release();
         }
     }
 }

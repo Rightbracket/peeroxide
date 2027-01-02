@@ -45,7 +45,7 @@ const ERR_UNKNOWN_COMMAND: u64 = 1;
 /// to instruct the deferred-reply pipeline to suppress the auto-emitted REPLY
 /// packet (the relay-forwarding paths consume the inbound REQUEST without
 /// responding; the original requester's REPLY arrives via the tid-preserved
-/// chain instead).
+/// chain instead; and a request left unanswered gets no response at all).
 const SUPPRESS_REPLY_SENTINEL: u64 = u64::MAX;
 
 // ── Error ─────────────────────────────────────────────────────────────────────
@@ -294,6 +294,10 @@ impl UserRequest {
     /// REPLY using the preserved tid (= original client's tid), racing
     /// against the genuine REPLY arriving via the chain's tail and causing
     /// the client to match on the first arrival (typically an error).
+    ///
+    /// Also used for a request that is to get no response at all, as Node's
+    /// router sends none for a `PEER_HANDSHAKE` or `PEER_HOLEPUNCH` it drops
+    /// or its server has no answer for.
     pub fn release(&mut self) {
         if let Some(tx) = self.reply_tx.take() {
             let _ = tx.send((SUPPRESS_REPLY_SENTINEL, None));

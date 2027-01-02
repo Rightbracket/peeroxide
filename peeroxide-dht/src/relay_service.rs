@@ -214,7 +214,7 @@ pub fn run_relay_server(
                     .await;
                 }
                 ServerEvent::PeerHolepunch { reply_tx, .. } => {
-                    // Not supported in v1 — see module docs. Politely decline.
+                    // Not supported in v1 — see module docs. Left unanswered.
                     let _ = reply_tx.send(None);
                 }
             }
