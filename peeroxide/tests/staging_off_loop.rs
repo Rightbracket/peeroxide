@@ -635,8 +635,8 @@ async fn a_handshake_past_the_queue_is_answered_at_once_with_no_reply() {
                 .map_err(|_| format!("handshake {i} past the queue was not answered"))??;
             assert!(reply.is_none(), "handshake {i} past the queue gets no reply");
         }
-        // Stagings that end early let the handshakes before it go ahead, so
-        // only the last one in the queue is certain to still wait.
+        // The last handshake within the queue is the one checked: a queue
+        // bound one too tight refuses it first.
         let last = replies.last_mut().ok_or("no handshake within the queue")?;
         assert!(
             matches!(last.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),

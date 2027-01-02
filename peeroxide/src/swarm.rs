@@ -126,8 +126,8 @@ impl Shed {
 /// frees a place held by a socket that will not bind.
 const STAGING_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The most copies of one handshake, sent through different relays, that wait
-/// for the same staging. A Node client sends at most two.
+/// The most copies of one handshake that wait for the same staging. A client
+/// sends a handshake up to 4 times, 1 s apart, through each relay it uses.
 const MAX_STAGING_WAITERS: usize = 8;
 
 /// How long a staged puncher waits for its client's first probe before it is
@@ -2359,7 +2359,8 @@ impl SwarmActor {
             );
         }
 
-        // The same request relayed by another node: answer with the same reply.
+        // A copy of the same request, sent again by its client or through
+        // another relay: answer with the same reply.
         if let Some(noise_reply) = self.handshake_replies.get(&msg.noise) {
             tracing::debug!(
                 relay = %format!("{}:{}", from.host, from.port),
@@ -2370,8 +2371,9 @@ impl SwarmActor {
             return;
         }
 
-        // The same request relayed by another node while its puncher is
-        // being staged, or waits to be: it gets the reply its staging gives.
+        // A copy of the same request, sent again by its client or through
+        // another relay, while its puncher is being staged or waits to be: it
+        // gets the reply its staging gives.
         if !self.staging.is_empty() {
             let key = hash(&msg.noise);
             if let Some(copy) = self.staging.find_mut(|waiting| waiting.noise_key == key) {
