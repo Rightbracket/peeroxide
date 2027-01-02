@@ -100,6 +100,12 @@ These live in `BlindRelayServerConfig`.
 
 Node's reference `blind-relay` package does **not** have equivalents for those limits or timeouts. Peeroxide adds them as hardening measures with generous defaults so a default deployment still behaves much like the unthrottled reference implementation.
 
+## Copies of a handshake
+
+A client can send the relay the same `PEER_HANDSHAKE` more than once: a Node client sends it through two DHT nodes at once, and Node's client, like peeroxide's, sends it again when no answer comes within a second. As Node's HyperDHT server does, the relay recognizes a copy by the client's Noise message and answers it with the reply the first got, in the envelope for the way the copy came, and sets up no connection of its own for it. The client connects once, whichever answer it reads first.
+
+The relay answers copies for 20 s after the first reply, as long as the connection set up for that reply has to finish its setup, where Node's server keeps a handshake for 10 s after it settles. It holds at most `max_sessions` replies, letting the oldest go first; a copy that comes after its reply was let go is answered as a new handshake.
+
 ## Teardown behavior
 
 Once a pairing is active, peeroxide tracks the bridged stream pair by token.
