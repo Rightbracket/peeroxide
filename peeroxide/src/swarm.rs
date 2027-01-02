@@ -895,9 +895,10 @@ struct InFlightHolepunch {
     /// reordered PEER_HOLEPUNCH duplicates; replies always echo
     /// `remote_hp.round` to stay in lockstep with the client loop.
     round: u64,
-    /// 10s deadline. Cancelled when the firewall hook fires, when a new
-    /// handshake from the same remote_pk preempts this entry, or when the
-    /// entry is closed for room or for a host's share of the punches.
+    /// 10s deadline. Cancelled when the firewall hook fires, or when the
+    /// entry is closed: replaced by a new handshake from the same
+    /// remote_pk, for room, for a host's share of the punches, or as the
+    /// swarm shuts down.
     abort_task: Option<JoinHandle<()>>,
     /// Pre-computed addresses advertised in PEER_HOLEPUNCH reply
     /// `addresses`. MUST point at OUR puncher socket, not echo back the
@@ -2437,8 +2438,9 @@ impl SwarmActor {
 
     /// Move a successfully-staged setup into the `connects` map. Performs
     /// remote_pk dedup: if a previous handshake from this same peer is
-    /// still in-flight, its puncher/stream/timer are dropped here so the
-    /// new entry replaces them cleanly.
+    /// still in-flight, it is closed here (its timer stopped, its puncher
+    /// closed and its stream destroyed) so the new entry replaces it
+    /// cleanly.
     fn commit_passive_holepunch(
         &mut self,
         setup: HolepunchSetup,
@@ -2668,27 +2670,7 @@ impl SwarmActor {
                 let runtime = UdxRuntime::shared(self.runtime_handle.clone());
                 let remote_pk = entry.remote_pk;
 
-                self.start_inbound_setup(remote_pk, slot, async move {
-                    let async_stream = entry.udx_stream.into_async_stream();
-                    let mut guard = DestroyOnDrop(Some(async_stream.handle()));
-                    let session = async {
-                        SecretStream::from_session(
-                            false,
-                            async_stream,
-                            entry.noise_result.tx,
-                            entry.noise_result.rx,
-                            entry.noise_result.handshake_hash,
-                            entry.noise_result.remote_public_key,
-                        )
-                        .await
-                        .map(|ss| ss.with_keep_alive(Some(DEFAULT_KEEP_ALIVE)))
-                        .map_err(|e| SwarmError::Dht(HyperDhtError::SecretStream(e)))
-                    };
-                    let ss = within(SERVER_SETUP_TIMEOUT, session).await?;
-                    guard.0 = None;
-                    let conn = PeerConnection::new(ss, remote_pk, entry.udx_socket, None);
-                    Ok((conn, runtime))
-                });
+                self.start_inbound_setup(remote_pk, slot, set_up_landed_punch(entry, runtime));
             }
             PassiveHolepunchEvent::Abort { id } => {
                 let Some(entry) = self.connects.remove(&id) else {
@@ -2821,6 +2803,43 @@ impl Drop for DestroyOnDrop {
         if let Some(stream) = self.0.take() {
             stream.destroy();
         }
+    }
+}
+
+/// The setup of the connection a landed punch made: a SecretStream over the
+/// stream the punch connected.
+fn set_up_landed_punch(
+    entry: InFlightHolepunch,
+    runtime: UdxRuntime,
+) -> impl std::future::Future<Output = Result<(PeerConnection, UdxRuntime), SwarmError>> + Send + 'static
+{
+    let remote_pk = entry.remote_pk;
+    let async_stream = entry.udx_stream.into_async_stream();
+    // Made before the setup runs: one closed before its first poll is
+    // dropped unpolled, its stream with it, and its client must still be
+    // told. A tuple drops in field order, so dropped unpolled the guard
+    // destroys the stream before the stream is let go of and handed to its
+    // task to end, which may then end it without telling the client.
+    let held = (DestroyOnDrop(Some(async_stream.handle())), async_stream);
+    async move {
+        let (mut guard, async_stream) = held;
+        let session = async {
+            SecretStream::from_session(
+                false,
+                async_stream,
+                entry.noise_result.tx,
+                entry.noise_result.rx,
+                entry.noise_result.handshake_hash,
+                entry.noise_result.remote_public_key,
+            )
+            .await
+            .map(|ss| ss.with_keep_alive(Some(DEFAULT_KEEP_ALIVE)))
+            .map_err(|e| SwarmError::Dht(HyperDhtError::SecretStream(e)))
+        };
+        let ss = within(SERVER_SETUP_TIMEOUT, session).await?;
+        guard.0 = None;
+        let conn = PeerConnection::new(ss, remote_pk, entry.udx_socket, None);
+        Ok((conn, runtime))
     }
 }
 
@@ -3347,11 +3366,18 @@ mod tests {
         );
     }
 
-    /// A staged holepunch the swarm gives up as it shuts down is closed as
-    /// Node's `Server._clearAll` closes one: its timer stops, and its stream
-    /// is destroyed, which tells a client whose punch landed on it already.
-    #[tokio::test]
-    async fn shutdown_destroys_a_landed_punch_for_its_client_and_stops_its_timer() {
+    /// A holepunch staged as the swarm stages one, with its real 10 s timer
+    /// and a running punch, whose client's punch has landed on its stream
+    /// behind the firewall hook the passive path sets.
+    struct LandedPunch {
+        entry: InFlightHolepunch,
+        client_stream: UdxStream,
+        timer: tokio::task::AbortHandle,
+        _punch_task: oneshot::Receiver<()>,
+        rt: UdxRuntime,
+    }
+
+    async fn landed_punch() -> LandedPunch {
         let rt = UdxRuntime::new().unwrap();
         let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
         let server_socket = rt.create_socket().await.unwrap();
@@ -3360,8 +3386,6 @@ mod tests {
         client_socket.bind(loopback).await.unwrap();
         let (server_id, client_id) = (next_stream_id(), next_stream_id());
 
-        // The server's stream listens for the client's punch, as a staged
-        // holepunch's does, and the punch lands on it.
         let server_stream = rt.create_stream(server_id).await.unwrap();
         let (landed_tx, landed_rx) = oneshot::channel();
         server_stream
@@ -3407,7 +3431,7 @@ mod tests {
 
         let timer = tokio::spawn(tokio::time::sleep(Duration::from_secs(10)));
         let timer_watch = timer.abort_handle();
-        let (punch_done, _punch_task) = oneshot::channel();
+        let (punch_done, punch_task) = oneshot::channel();
         let entry = InFlightHolepunch {
             remote_pk: client_keys.public_key,
             attempt: 0,
@@ -3422,13 +3446,50 @@ mod tests {
             abort_task: Some(timer),
             local_punch_addrs: vec![],
         };
+        LandedPunch { entry, client_stream, timer: timer_watch, _punch_task: punch_task, rt }
+    }
 
-        close_holepunches(HashMap::from([(0, entry)]));
+    /// A staged holepunch the swarm gives up as it shuts down is closed as
+    /// Node's `Server._clearAll` closes one: its timer stops, and its stream
+    /// is destroyed, which tells a client whose punch landed on it already.
+    #[tokio::test]
+    async fn shutdown_destroys_a_landed_punch_for_its_client_and_stops_its_timer() {
+        let punch = landed_punch().await;
 
-        tokio::time::timeout(Duration::from_secs(5), client_stream.handle().closed())
+        close_holepunches(HashMap::from([(0, punch.entry)]));
+
+        tokio::time::timeout(Duration::from_secs(5), punch.client_stream.handle().closed())
             .await
             .expect("the client's stream is still open 5 s after the swarm shut down");
-        assert!(timer_watch.is_finished(), "the holepunch's timer is still running");
+        assert!(punch.timer.is_finished(), "the holepunch's timer is still running");
+    }
+
+    /// The setup of a landed punch's connection that is closed before its
+    /// task first runs, as the shutdown or the room-making can close one the
+    /// runtime has not polled yet, still destroys the stream for its client.
+    #[tokio::test]
+    async fn a_landed_punch_setup_closed_before_it_runs_tells_the_client() {
+        let punch = landed_punch().await;
+        let remote_pk = punch.entry.remote_pk;
+        let setup = set_up_landed_punch(punch.entry, UdxRuntime::shared(punch.rt.handle()));
+        // Stands for the task `start_inbound_setup` spawns. On this one-thread
+        // runtime it runs only once the test yields, so the close aborts it
+        // before its first poll.
+        let task = tokio::spawn(async move {
+            let _ = setup.await;
+        });
+        let setup = InboundSetup {
+            claimed: Arc::new(AtomicBool::new(false)),
+            remote_pk,
+            slot: (remote_pk, 0),
+            task,
+        };
+
+        close_inbound_setups(BTreeMap::from([(0, setup)])).await;
+
+        tokio::time::timeout(Duration::from_secs(5), punch.client_stream.handle().closed())
+            .await
+            .expect("the client's stream is still open 5 s after its setup was closed");
     }
 
     #[test]
