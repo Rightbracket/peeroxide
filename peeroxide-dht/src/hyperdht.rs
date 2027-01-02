@@ -3162,18 +3162,21 @@ impl Drop for Answer {
 /// opens no more sockets.
 struct PassivePunch {
     /// The staged puncher; `None` once a punching round has taken it, once
-    /// it was closed to make room under the cap, or when the handshake's
-    /// first round was refused before one was staged.
+    /// it was closed to make room under the cap or when a probe was aborted
+    /// because no punch could join the pair, or when the handshake's first
+    /// round was refused before one was staged.
     puncher: Option<StagedPuncher>,
     /// The puncher's place in the order the session staged its punchers,
     /// read only while it is staged.
     staged: u64,
-    /// The addresses every reply for the handshake advertises.
+    /// The addresses the handshake's replies advertise. An aborted probe's
+    /// reply advertises none.
     local_addrs: Vec<Ipv4Peer>,
-    /// The NAT class every reply for the handshake gives: its puncher's,
-    /// read once staging's sampling has ended. Nothing samples a passive
-    /// puncher's NAT after that, so it still holds once a punching round has
-    /// taken the puncher.
+    /// The NAT class the handshake's replies give: its puncher's, read once
+    /// staging's sampling has ended. An aborted probe's reply gives
+    /// `FIREWALL_UNKNOWN` instead. Nothing samples a passive puncher's NAT
+    /// after that, so it still holds once a punching round has taken the
+    /// puncher.
     firewall: u64,
     /// The task running the taken puncher.
     task: Option<PunchTask>,

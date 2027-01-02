@@ -922,18 +922,20 @@ struct InFlightHolepunch {
     round: u64,
     /// 10s deadline. Cancelled when the firewall hook fires, or when the
     /// entry is closed: replaced by a new handshake from the same
-    /// remote_pk, for room, for a host's share of the punches, or as the
-    /// swarm shuts down.
+    /// remote_pk, for room, for a host's share of the punches, when a probe
+    /// is aborted because no punch could join the pair, or as the swarm
+    /// shuts down.
     abort_task: Option<JoinHandle<()>>,
     /// Pre-computed addresses advertised in PEER_HOLEPUNCH reply
     /// `addresses`. MUST point at OUR puncher socket, not echo back the
     /// initiator's reflexive address (Phase 3 MVP: loopback only).
     local_punch_addrs: Vec<Ipv4Peer>,
-    /// The NAT class every PEER_HOLEPUNCH reply gives, as Node's server
+    /// The NAT class the PEER_HOLEPUNCH replies give, as Node's server
     /// answers with its puncher's: the puncher's, read as it was staged,
-    /// once `auto_sample` had run to its end. Nothing samples a passive
-    /// puncher's NAT after that, so it still holds once a punch's task has
-    /// taken the puncher.
+    /// once `auto_sample` had run to its end. An aborted probe's reply gives
+    /// `FIREWALL_UNKNOWN` instead. Nothing samples a passive puncher's NAT
+    /// after that, so it still holds once a punch's task has taken the
+    /// puncher.
     firewall: u64,
 }
 
