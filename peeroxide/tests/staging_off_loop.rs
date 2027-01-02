@@ -295,7 +295,7 @@ async fn the_server_serves_while_a_burst_of_handshakes_is_staged() {
         let command_took = started.elapsed();
         assert!(
             command_took < Duration::from_millis(800),
-            "a swarm command waited {command_took:?} behind stagings that sample for 2 s"
+            "a swarm command waited {command_took:?} behind stagings that sample for about 1 s"
         );
 
         let started = Instant::now();
@@ -303,7 +303,7 @@ async fn the_server_serves_while_a_burst_of_handshakes_is_staged() {
         assert!(answered.is_some(), "the round of a client staged earlier is answered");
         assert!(
             started.elapsed() < Duration::from_millis(900),
-            "the round waited {:?} behind stagings that sample for 2 s",
+            "the round waited {:?} behind stagings that sample for about 1 s",
             started.elapsed()
         );
 
@@ -436,8 +436,9 @@ async fn a_staging_that_is_running_is_not_closed_by_the_handshakes_after_it() {
             answered_first.push(staged);
         }
         // The handshakes that waited must not have closed the punchers just
-        // staged for these clients: most of them still answer a round. The
-        // rounds go out together, since one for a closed puncher is not
+        // staged for these clients: at least half of them still answer a
+        // round, since the puncher of each staging that ends is kept and
+        // closes one of the earlier ones. The rounds go out together, since one for a closed puncher is not
         // answered and its request waits out the DHT's timeout.
         let probe = |i: usize| {
             let net = &net;
@@ -564,7 +565,7 @@ async fn a_dial_waits_for_a_running_staging_and_goes_ahead_when_it_ends_with_no_
         let started = |log: &std::sync::Mutex<Vec<String>>| log.lock().unwrap().iter().any(|l| l.contains(&dialled_line));
 
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!started(&log), "the dial started while a staging held the last slot");
+        assert!(!started(&log), "the dial started while a staging held the last slot: {:?}", log.lock().unwrap().clone());
         staging.await??;
         // The slot is free when the staging's handshake is answered; the dial
         // follows at once, not at the next event that happens to wake the loop.
@@ -610,21 +611,32 @@ async fn a_handshake_past_the_queue_is_answered_at_once_with_no_reply() {
         let net = Net::start_with_quiet_sampling(1024).await?;
         let past = 64;
         let total = STAGING_PLACES + STAGING_QUEUE + past;
-        let mut replies = Vec::new();
+        // Generating a handshake takes longer than the swarm takes to read
+        // one, so all are made before the first is sent: the first staging
+        // ends about 1 s after it is read, and a handshake read after that
+        // finds a place free and is queued, not refused.
+        let mut prepared = Vec::new();
         for n in 0..total {
-            let (event, reply_rx) = prepared_handshake(&net, n)?;
+            prepared.push(prepared_handshake(&net, n)?);
+        }
+        let mut replies = Vec::new();
+        for (event, reply_rx) in prepared {
             net.server.dht().server_sender().send(event).map_err(|_| "the swarm reads no events")?;
             replies.push(reply_rx);
         }
         let waiting = replies.split_off(total - past);
         for (i, mut reply_rx) in waiting.into_iter().enumerate() {
-            let reply = tokio::time::timeout(Duration::from_millis(1900), &mut reply_rx)
+            let reply = tokio::time::timeout(Duration::from_secs(5), &mut reply_rx)
                 .await
-                .map_err(|_| format!("handshake {i} past the queue was not answered at once"))??;
+                .map_err(|_| format!("handshake {i} past the queue was not answered"))??;
             assert!(reply.is_none(), "handshake {i} past the queue gets no reply");
         }
-        // Stagings that end early let the handshakes before it go ahead, so
-        // only the last one in the queue is certain to still wait.
+        // How fast the debug build reads its events is not fixed, so "at
+        // once" is read from the order: a handshake refused when its wait
+        // ended would be answered after the one queued just before it, which
+        // waits the same 2 s. Stagings that end early let the handshakes
+        // before it go ahead, so only the last one in the queue is certain
+        // to still wait.
         let last = replies.last_mut().ok_or("no handshake within the queue")?;
         assert!(
             matches!(last.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),

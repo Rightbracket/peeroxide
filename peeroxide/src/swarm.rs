@@ -262,8 +262,11 @@ pub struct SwarmConfig {
     /// starts to be staged, which the swarm does in tasks, a bounded number at
     /// once, while it goes on with its other work. A puncher being staged is
     /// not closed for another handshake that needs a puncher: that handshake
-    /// waits its turn, for a short time, for one to end. It is closed, the
-    /// oldest first, for a new peer that needs none.
+    /// waits its turn, for a short time, for one to end. Nor does it close a
+    /// puncher already staged while as many punchers are being staged as are
+    /// staged, so at least half of the punchers staged are kept for the
+    /// clients answered. A puncher being staged is closed, the oldest first,
+    /// for a new peer that needs none.
     pub max_peers: usize,
     /// Maximum concurrent outgoing connection attempts (default 3).
     pub max_parallel: usize,
