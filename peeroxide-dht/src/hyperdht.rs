@@ -7038,6 +7038,34 @@ mod server_session_tests {
         assert_eq!(past[0].try_recv(), Ok(None), "one past the host's share gets no reply");
     }
 
+    /// A handshake sent straight to the server comes from its client, so a
+    /// client address its message names is not counted: first rounds of such
+    /// handshakes from more hosts than a share, each naming one other host,
+    /// are all held.
+    #[tokio::test]
+    async fn a_first_round_of_a_direct_handshake_is_not_counted_by_the_client_it_names() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let named = Ipv4Peer { host: "203.0.113.20".into(), port: 49737 };
+        let mut answers: Vec<_> = (0..2 * MAX_FIRST_ROUNDS_PER_HOST)
+            .map(|i| {
+                let (nw, msg) = client_hello(config.key_pair.public_key);
+                let msg = HandshakeMessage {
+                    mode: MODE_FROM_CLIENT,
+                    peer_address: Some(named.clone()),
+                    ..msg
+                };
+                let host = format!("198.51.100.{}", 10 + i);
+                let from = Ipv4Peer { host: host.clone(), port: 49737 };
+                let reply = handle_server_handshake(&config, &mut session, msg, &from, None)
+                    .expect("the server answers the handshake");
+                let (id, secret) = client_finish(nw, &reply);
+                hold_round(&config, &mut session, id, secret, &Source::new(&host, &host))
+            })
+            .collect();
+        assert!(answers.iter_mut().all(unanswered), "every first round is held");
+    }
+
     /// However the rounds are spread over handshakes and hosts, at most the
     /// bound's worth wait for their punchers, and one past it gets no reply.
     #[tokio::test]
