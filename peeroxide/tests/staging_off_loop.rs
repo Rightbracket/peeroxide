@@ -435,11 +435,13 @@ async fn a_staging_that_is_running_is_not_closed_by_the_handshakes_after_it() {
             assert!(staged.hp_id.is_some(), "handshake {i} was answered with its puncher");
             answered_first.push(staged);
         }
-        // The handshakes that waited must not have closed the punchers just
-        // staged for these clients: at least half of them still answer a
-        // round, since the puncher of each staging that ends is kept and
-        // closes one of the earlier ones. The rounds go out together, since one for a closed puncher is not
-        // answered and its request waits out the DHT's timeout.
+        // The handshakes that waited close no puncher while as many
+        // stagings run as punchers are staged, so the punchers of the first
+        // stagings to end are kept; the handshakes started when the third and
+        // fourth stagings end then close the first and second punchers, and
+        // the third and fourth answer a round. The rounds go out together,
+        // since one for a closed puncher is not answered and its request
+        // waits out the DHT's timeout.
         let probe = |i: usize| {
             let net = &net;
             let staged = &answered_first[i];
