@@ -2337,8 +2337,13 @@ impl HyperDhtHandle {
                 }
             }
 
-            // Mirror Node `connect.js:612-616`: feed NAT sampler.
-            puncher.nat.add(&hp_result.peer_address, &hp_resp.from);
+            // As Node's `probeRound` (`nat.add(reply.to, reply.from)`), the
+            // sample is this node's own address as the relay saw it. The
+            // rounds leave the DHT socket, where Node sends them from the
+            // puncher's, so the relay sees that socket's NAT mapping.
+            if let Some(seen_at) = &hp_resp.to {
+                puncher.nat.add(seen_at, &hp_resp.from);
+            }
 
             // Token-echo verification: only consider the host verified if
             // the reply echoes back our outbound token in `remote_token`.
@@ -2355,6 +2360,7 @@ impl HyperDhtHandle {
                 firewall = reply_hp.firewall,
                 addresses = reply_hp.addresses.as_ref().map_or(0, |a| a.len()),
                 verified = token_matches,
+                seen_at = ?hp_resp.to.as_ref().map(|a| format!("{}:{}", a.host, a.port)),
                 "probe reply"
             );
 
@@ -5232,7 +5238,8 @@ mod dial_random_punch_tests {
 /// final reply that decodes, decrypts, carries no error, says the server is
 /// punching and gives an address to punch at, as in Node's `connect.js`, and
 /// never sends that round when both it and the server are behind NATs that
-/// give each destination a new port.
+/// give each destination a new port. What the probe rounds tell the dial
+/// about its own NAT decides what that round says.
 #[cfg(test)]
 mod dial_final_reply_tests {
     use super::*;
@@ -5317,14 +5324,31 @@ mod dial_final_reply_tests {
     struct Server {
         addr: SocketAddr,
         public_key: [u8; 32],
-        dht: DhtHandle,
+        node: ServerNode,
         /// Each holepunch round the dial sent, as the server decrypted it.
         rounds: Arc<Mutex<Vec<HolepunchPayload>>>,
+    }
+
+    /// What answers the dial for a [`Server`].
+    enum ServerNode {
+        Dht(DhtHandle),
+        /// A socket task that answers as a DHT node, with replies of its own
+        /// making.
+        StandIn(JoinHandle<()>),
     }
 
     impl Server {
         fn rounds(&self) -> Vec<HolepunchPayload> {
             self.rounds.lock().expect("rounds lock").clone()
+        }
+
+        async fn destroy(&self) {
+            match &self.node {
+                ServerNode::Dht(dht) => {
+                    let _ = dht.destroy().await;
+                }
+                ServerNode::StandIn(task) => task.abort(),
+            }
         }
     }
 
@@ -5384,7 +5408,61 @@ mod dial_final_reply_tests {
                 req.reply(reply);
             }
         });
-        Server { addr, public_key, dht, rounds }
+        Server { addr, public_key, node: ServerNode::Dht(dht), rounds }
+    }
+
+    /// A [`server_answering`] whose replies say the dial was seen at
+    /// `seen_at`, as a relay on the far side of the dial's NAT reports it.
+    /// It answers only the dial's handshake and holepunch rounds, and gives
+    /// no node id, so the dial never samples its NAT from this node.
+    async fn server_seeing_dial_at(
+        seen_at: Ipv4Peer,
+        probes: Probes,
+        punch_at: Ipv4Peer,
+        last: FinalReply,
+    ) -> Server {
+        use crate::messages::{decode_message, encode_response_to_bytes, Message, Response};
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("server socket");
+        let addr = socket.local_addr().expect("server address");
+        let key_pair = KeyPair::generate();
+        let public_key = key_pair.public_key;
+        let rounds = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&rounds);
+        let task = tokio::spawn(async move {
+            let mut secret = None;
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let Ok(Message::Request(req)) = decode_message(&buf[..len]) else {
+                    continue;
+                };
+                let value = req.value.unwrap_or_default();
+                let reply = match (req.internal, req.command) {
+                    (false, PEER_HANDSHAKE) => {
+                        let (reply, holepunch_secret) = answer_handshake(&key_pair, &value, addr);
+                        secret = Some(holepunch_secret);
+                        Some(reply)
+                    }
+                    (false, PEER_HOLEPUNCH) => secret.and_then(|s| {
+                        seen.lock().expect("rounds lock").push(read_round(s, &value));
+                        answer_round(s, &value, probes, &punch_at, last)
+                    }),
+                    _ => continue,
+                };
+                let response = Response {
+                    tid: req.tid,
+                    to: seen_at.clone(),
+                    id: None,
+                    token: None,
+                    closer_nodes: vec![],
+                    error: 0,
+                    value: reply,
+                };
+                let bytes = encode_response_to_bytes(&response).expect("encode response");
+                let _ = socket.send_to(&bytes, from).await;
+            }
+        });
+        Server { addr, public_key, node: ServerNode::StandIn(task), rounds }
     }
 
     /// The reply to the dial's handshake, and the holepunch secret it shares
@@ -5495,10 +5573,20 @@ mod dial_final_reply_tests {
     const SEEN_AT_PORTS: [u16; crate::nat::NAT_MIN_SAMPLES as usize] =
         [56994, 62589, 17911, 19597];
 
+    /// The port a NAT that keeps one public port for a socket, whatever the
+    /// destination, shows the dialer's packets at.
+    const CONSISTENT_NAT_PORT: u16 = 37214;
+
+    /// Where a node on the far side of the dialer's NAT sees a packet the
+    /// NAT sent from `port`: its public host is a documentation address
+    /// (RFC 5737).
+    fn behind_nat_at(port: u16) -> Ipv4Peer {
+        Ipv4Peer { host: "203.0.113.7".into(), port }
+    }
+
     /// A DHT node that answers every request as a node sees one sent through
-    /// a port-randomizing NAT: from its public host (a documentation address,
-    /// RFC 5737), at a port of its own.
-    async fn node_behind_random_nat(seen_at_port: u16) -> (u16, JoinHandle<()>) {
+    /// the dialer's NAT, at `seen_at_port`.
+    async fn node_seeing_dialer_at(seen_at_port: u16) -> (u16, JoinHandle<()>) {
         use crate::messages::{decode_message, encode_response_to_bytes, Message, Response};
 
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("node socket");
@@ -5511,7 +5599,7 @@ mod dial_final_reply_tests {
                 };
                 let reply = Response {
                     tid: req.tid,
-                    to: Ipv4Peer { host: "203.0.113.7".into(), port: seen_at_port },
+                    to: behind_nat_at(seen_at_port),
                     id: None,
                     token: None,
                     closer_nodes: vec![],
@@ -5545,7 +5633,22 @@ mod dial_final_reply_tests {
             let mut nat_nodes = Vec::new();
             let mut ports = Vec::new();
             for seen_at in SEEN_AT_PORTS {
-                let (port, task) = node_behind_random_nat(seen_at).await;
+                let (port, task) = node_seeing_dialer_at(seen_at).await;
+                ports.push(port);
+                nat_nodes.push(task);
+            }
+            Self::knowing(rt, Vec::new(), nat_nodes, &ports).await
+        }
+
+        /// A dialer behind a NAT that keeps one public port for its socket,
+        /// known to two nodes: one sample short of the three its NAT is
+        /// classified from.
+        async fn behind_consistent_nat_with_two_nodes() -> Self {
+            let rt = UdxRuntime::new().expect("runtime");
+            let mut nat_nodes = Vec::new();
+            let mut ports = Vec::new();
+            for _ in 0..2 {
+                let (port, task) = node_seeing_dialer_at(CONSISTENT_NAT_PORT).await;
                 ports.push(port);
                 nat_nodes.push(task);
             }
@@ -5594,7 +5697,7 @@ mod dial_final_reply_tests {
 
         async fn destroy(self, server: Server) {
             let _ = self.dialer.destroy().await;
-            let _ = server.dht.destroy().await;
+            server.destroy().await;
             for node in &self.samplers {
                 let _ = node.destroy().await;
             }
@@ -5808,6 +5911,37 @@ mod dial_final_reply_tests {
                 ),
             }
         }
+        net.destroy(server).await;
+    }
+
+    /// A probe reply's `to`, the dialer's own address as the relay saw it, is
+    /// one of the dial's NAT samples, as in Node's `probeRound`
+    /// (`nat.add(reply.to, reply.from)`); the server's address is not. Two
+    /// nodes and the relay see the dialer at one public
+    /// port, so the relay's reading is the third sample, which finds the
+    /// dial's NAT consistent: the dial stops probing after one round and
+    /// tells the server so when it asks it to punch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_probe_replys_reading_of_the_dialer_is_a_nat_sample() {
+        let net = Net::behind_consistent_nat_with_two_nodes().await;
+        let probes = Probes { firewall: FIREWALL_CONSISTENT, addressed: true };
+        let server = server_seeing_dial_at(
+            behind_nat_at(CONSISTENT_NAT_PORT),
+            probes,
+            unroutable(),
+            FinalReply::Withheld,
+        )
+        .await;
+
+        let dialed = timeout(QUICK, net.dial(&server)).await.expect("the dial ends without punching");
+        assert!(matches!(dialed, Err(HyperDhtError::HolepunchFailed)));
+        let sent: Vec<_> = server.rounds().iter().map(|r| (r.punching, r.firewall)).collect();
+        assert_eq!(
+            sent,
+            [(false, FIREWALL_UNKNOWN), (true, FIREWALL_CONSISTENT)],
+            "the dial's rounds (punching, its firewall) are not one probe before its NAT is \
+             classified, then the punching round saying it is consistent"
+        );
         net.destroy(server).await;
     }
 }

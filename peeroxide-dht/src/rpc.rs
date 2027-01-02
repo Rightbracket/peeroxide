@@ -205,6 +205,9 @@ pub struct ResponseData {
     pub value: Option<Vec<u8>>,
     /// Round-trip time for the request.
     pub rtt: Duration,
+    /// Reflexive address: our address as seen by the remote node, when its
+    /// reply gives a usable one.
+    pub(crate) to: Option<Ipv4Peer>,
 }
 
 #[derive(Debug, Clone)]
@@ -1084,6 +1087,7 @@ impl DhtNode {
                         }
                     }
                 } else if let Some(standalone) = self.standalone_tids.remove(&tid) {
+                    let to = (to.port != 0 && !to.host.is_empty()).then_some(to);
                     self.handle_standalone_response(standalone, ResponseData {
                         from,
                         id,
@@ -1092,7 +1096,8 @@ impl DhtNode {
                         error,
                         value,
                         rtt,
-                    }, to);
+                        to,
+                    });
                 }
             }
         }
@@ -1290,20 +1295,14 @@ impl DhtNode {
         &mut self,
         standalone: StandaloneRequest,
         resp: ResponseData,
-        reflexive_addr: Ipv4Peer,
     ) {
         match standalone {
             StandaloneRequest::Ping(reply_tx) => {
-                let to = if reflexive_addr.port != 0 && !reflexive_addr.host.is_empty() {
-                    Some(reflexive_addr)
-                } else {
-                    None
-                };
                 let _ = reply_tx.send(Ok(PingResponse {
                     from: resp.from,
                     id: resp.id,
                     rtt: resp.rtt,
-                    to,
+                    to: resp.to,
                     closer_nodes: resp.closer_nodes,
                 }));
             }
