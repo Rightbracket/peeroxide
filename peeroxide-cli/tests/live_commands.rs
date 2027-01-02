@@ -123,10 +123,11 @@ async fn test_live_announce_then_lookup() {
 /// allows itself plus 30 s for its DHT bootstrap, so a slow network passes
 /// and only a hang fails. The put gives each of its two puts, the data chunk
 /// and then the root, 30 s. The get runs with `--timeout 30`, which gives its
-/// root lookup and its data lookup 30 s each; its closing put, the empty need
-/// list that tells the sender it is done, shares the bootstrap's 30 s.
+/// root lookup and its data lookup 30 s each, and a data chunk that failed up to
+/// 3 need-list rounds of 30 s each before the get gives up; its closing put, the
+/// empty need list that tells the sender it is done, shares the bootstrap's 30 s.
 const DD_PUT_LIMIT: Duration = Duration::from_secs(90);
-const DD_GET_LIMIT: Duration = Duration::from_secs(90);
+const DD_GET_LIMIT: Duration = Duration::from_secs(180);
 
 #[tokio::test]
 #[ignore = "requires internet — dd roundtrip on public HyperDHT"]
