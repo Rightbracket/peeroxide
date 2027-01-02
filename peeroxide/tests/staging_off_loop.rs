@@ -78,7 +78,7 @@ struct Net {
     bs: peeroxide_dht::hyperdht::HyperDhtHandle,
     nodes: Vec<peeroxide_dht::hyperdht::HyperDhtHandle>,
     server: SwarmHandle,
-    _server_conns: tokio::sync::mpsc::Receiver<SwarmConnection>,
+    server_conns: tokio::sync::mpsc::Receiver<SwarmConnection>,
     client: peeroxide_dht::hyperdht::HyperDhtHandle,
     relays: Vec<RelayInfo>,
     server_pk: [u8; 32],
@@ -139,7 +139,7 @@ impl Net {
         let (_, client, _) = spawn(&rt, local_dht(bootstrap.clone(), true)).await?;
         client.bootstrapped().await?;
         let bootstrap_for_net = bootstrap;
-        Ok(Self { rt, bootstrap: bootstrap_for_net, bs, nodes, server, _server_conns: server_conns, client, relays, server_pk })
+        Ok(Self { rt, bootstrap: bootstrap_for_net, bs, nodes, server, server_conns, client, relays, server_pk })
     }
 
     /// Stop every node but the two relays.
@@ -321,6 +321,7 @@ async fn the_server_serves_while_a_burst_of_handshakes_is_staged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_of_a_handshake_being_staged_gets_the_same_reply() {
     with_timeout("copies", 60, async {
+        let log = event_log();
         let net = Net::start_with_quiet_sampling(64).await?;
         let (request, mut nw) = fresh_handshake(net.server_pk)?;
         // The copies arrive while the first is still sampling.
@@ -334,6 +335,20 @@ async fn a_copy_of_a_handshake_being_staged_gets_the_same_reply() {
         let first = decode_handshake_from_bytes(&first?.ok_or("the first copy got no reply")?)?;
         let second = decode_handshake_from_bytes(&second?.ok_or("the second copy got no reply")?)?;
         assert_eq!(first.noise, second.noise, "both copies get the same Noise reply");
+        // The reply cache also answers a copy that comes after the first is
+        // answered, so the copy's join of the running staging shows only in
+        // the log: without it the copy would stage a puncher of its own.
+        // The log is shared by the tests that run at once, so the copy is
+        // found by the relay it came through, and a client that hears
+        // nothing asks again, so the count is a floor.
+        let second_relay = format!("relay=127.0.0.1:{}", net.relays[1].relay_address.port);
+        let joined = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("duplicate of a handshake being staged") && l.contains(&second_relay))
+            .count();
+        assert!(joined >= 1, "the second copy joined the staging of the first");
 
         let payload = nw.recv(&first.noise)?;
         let secure = SecurePayload::new(nw.finalize()?.holepunch_secret);
@@ -345,7 +360,7 @@ async fn a_copy_of_a_handshake_being_staged_gets_the_same_reply() {
 }
 
 /// Records the swarm's debug events as text lines, to see which handshakes
-/// it refused: a refusal is an empty reply, which a relayed client sees only
+/// it refused: a refusal is no reply, which a relayed client sees only
 /// as a request that times out.
 struct EventLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -397,11 +412,14 @@ async fn more_clients(net: &Net, count: usize) -> R<Vec<peeroxide_dht::hyperdht:
     Ok(clients)
 }
 
-/// Handshakes past the places to stage in and the queue for them are
-/// refused as they arrive, not held until their clients give up.
+/// Handshakes that cannot be staged in time, for want of a place in the
+/// queue or because they waited too long in it, are refused by the server
+/// and not held. How many reach the queue at once depends on how fast the
+/// relays pass them on, so which of the two refuses them is not fixed; the
+/// queue's bound is owned by the `staging_lane_*` unit tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn handshakes_past_the_queue_are_refused_at_once() {
-    with_timeout("queue bound", 120, async {
+async fn handshakes_that_cannot_be_staged_in_time_are_refused_not_held() {
+    with_timeout("refusals", 120, async {
         let log = event_log();
         let net = Net::start_with_quiet_sampling(1024).await?;
         let total = STAGING_PLACES + STAGING_QUEUE + 64;
@@ -419,20 +437,16 @@ async fn handshakes_past_the_queue_are_refused_at_once() {
             })
             .collect();
         let expected = total - STAGING_PLACES - STAGING_QUEUE;
-        let count = async || log.lock().unwrap().iter().filter(|l| l.contains("too many waiting to stage")).count();
-        // Within the time a request waits for a place, so before any of those
-        // waiting has been refused for waiting too long. A client that hears
-        // nothing asks again, so a handshake may be refused more than once.
-        let started = Instant::now();
-        wait_for("the handshakes past the places and the queue to be refused", async || {
+        let count = async || {
+            let refused = |l: &String| l.contains("too many waiting to stage") || l.contains("waited too long to stage");
+            log.lock().unwrap().iter().filter(|l| refused(l)).count()
+        };
+        // A client that hears nothing asks again, so a handshake may be
+        // refused more than once and the count is a floor.
+        wait_for("the handshakes that cannot be staged to be refused", async || {
             (count().await >= expected).then_some(())
         })
         .await?;
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the refusals took {:?}, so they waited for a place",
-            started.elapsed()
-        );
         for task in sent {
             task.abort();
         }
@@ -443,7 +457,8 @@ async fn handshakes_past_the_queue_are_refused_at_once() {
 
 /// A handshake that cannot be staged for want of room waits for a staging
 /// that is running to end, and does not close it: the stagings that came first
-/// each finish and are answered.
+/// each finish and are answered, and those that waited are staged in their
+/// turn and answered too, before their clients give up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_staging_that_is_running_is_not_closed_by_the_handshakes_after_it() {
     with_timeout("running stagings", 120, async {
@@ -457,7 +472,10 @@ async fn a_staging_that_is_running_is_not_closed_by_the_handshakes_after_it() {
             first.push(tokio::spawn(async move { handshake_via(&client, server_pk, &addr).await }));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // More handshakes than there is room for, while the first are sampling.
+        // More handshakes than there is room for, while the first are
+        // sampling: they wait about 1 s, inside the time a handshake may
+        // wait, and their clients give up after 4 s.
+        tokio::time::sleep(Duration::from_millis(600)).await;
         let later: Vec<_> = (0..places)
             .map(|i| {
                 let client = net.client.clone();
@@ -470,8 +488,9 @@ async fn a_staging_that_is_running_is_not_closed_by_the_handshakes_after_it() {
             let staged = task.await?.map_err(|e| format!("handshake {i} was closed for a later one: {e}"))?;
             assert!(staged.hp_id.is_some(), "handshake {i} was answered with its puncher");
         }
-        for task in later {
-            task.abort();
+        for (i, task) in later.into_iter().enumerate() {
+            let staged = task.await?.map_err(|e| format!("the handshake that waited ({i}) got no answer: {e}"))?;
+            assert!(staged.hp_id.is_some(), "the handshake that waited ({i}) was staged in its turn");
         }
         net.destroy().await
     })
@@ -540,3 +559,60 @@ async fn a_client_admitted_on_a_full_server_closes_the_oldest_staging() {
     .await;
 }
 
+/// A peer joined by its key is dialled once a slot is free. A staging holds
+/// one while it runs, and gives it back, when its client turns out to be a
+/// peer already connected, without any connection to say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_waits_for_a_running_staging_and_goes_ahead_when_it_ends_with_no_connection() {
+    with_timeout("dial after staging", 120, async {
+        let log = event_log();
+        let mut net = Net::start(2).await?;
+        let mut peer_config = SwarmConfig::default();
+        peer_config.dht = local_dht(net.bootstrap.clone(), false);
+        let (_, peer, _peer_conns) = spawn_swarm(peer_config).await?;
+        let peer_keys = peer.key_pair().clone();
+        let peer_pk = peer_keys.public_key;
+        peer.join([0x5b; 32], {
+            let mut opts = JoinOpts::default();
+            opts.server = false;
+            opts
+        })
+        .await?;
+        peer.flush().await?;
+        let _held = wait_for("the peer's connection", async || {
+            match tokio::time::timeout(Duration::from_millis(500), net.server_conns.recv()).await {
+                Ok(Some(conn)) if conn.remote_public_key() == &peer_pk => Some(conn),
+                _ => None,
+            }
+        })
+        .await?;
+        net.quiet().await?;
+
+        // The connected peer's handshake stages a puncher, which takes the
+        // second slot until it is found to be for a peer already connected.
+        let client = net.client.clone();
+        let server_pk = net.server_pk;
+        let addr = net.relays[0].relay_address.clone();
+        let staging = tokio::spawn(async move { handshake_as(&client, server_pk, &addr, peer_keys).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let dialled = KeyPair::generate().public_key;
+        let dialled_line = format!("connecting to peer pk={}", dialled[..4].iter().map(|b| format!("{b:02x}")).collect::<String>());
+        net.server.join_peer(dialled).await?;
+        let started = |log: &std::sync::Mutex<Vec<String>>| log.lock().unwrap().iter().any(|l| l.contains(&dialled_line));
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!started(&log), "the dial started while a staging held the last slot");
+        staging.await??;
+        // The slot is free when the staging's handshake is answered; the dial
+        // follows at once, not at the next event that happens to wake the loop.
+        let woken = tokio::time::timeout(Duration::from_millis(1500), async {
+            while !started(&log) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(woken.is_ok(), "the dial did not start within 1.5 s of the staging's end");
+        net.destroy().await
+    })
+    .await;
+}

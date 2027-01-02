@@ -260,7 +260,10 @@ pub struct SwarmConfig {
     /// holepunch that is running is not closed, and no one host runs more
     /// than 4 at once. A staged holepunch counts from the moment its puncher
     /// starts to be staged, which the swarm does in tasks, a bounded number at
-    /// once, while it goes on with its other work.
+    /// once, while it goes on with its other work. A puncher being staged is
+    /// not closed for another handshake that needs a puncher: that handshake
+    /// waits its turn, for a short time, for one to end. It is closed, the
+    /// oldest first, for a new peer that needs none.
     pub max_peers: usize,
     /// Maximum concurrent outgoing connection attempts (default 3).
     pub max_parallel: usize,
@@ -1361,9 +1364,6 @@ impl SwarmActor {
                 event = passive_hp_event_rx.recv() => {
                     if let Some(event) = event {
                         self.handle_passive_holepunch_event(event).await;
-                        // A staged holepunch given up frees its slot, which a
-                        // handshake waiting for room to stage may take.
-                        self.start_stagings().await;
                         self.attempt_connections(&connect_result_tx);
                     }
                 }
@@ -2283,8 +2283,8 @@ impl SwarmActor {
     /// Handle one server event. `backlog` is how many more are waiting unread:
     /// past [`SHED_NEW_REQUESTS_AT`] a handshake, and a round for a session not
     /// staged, is answered with no reply without being looked at, and past
-    /// [`SHED_ALL_REQUESTS_AT`] an event is dropped unread, as its requester
-    /// sends it again if it still wants it.
+    /// [`SHED_ALL_REQUESTS_AT`] an event is dropped unread, which its
+    /// requester sees as an error reply, not as a request to send again.
     async fn handle_server_event(&mut self, event: ServerEvent, backlog: usize) {
         let shed = Shed::at(backlog);
         if shed == Shed::Everything {
@@ -2496,6 +2496,9 @@ impl SwarmActor {
             self.next_holepunch_id = self.next_holepunch_id.wrapping_add(1);
             let remote_udx = handshake.remote_payload.udx.as_ref();
             let remote_id = remote_udx.and_then(|udx| u32::try_from(udx.id).ok());
+            // Unreachable while only handshakes whose UDX id fits `u32` are
+            // queued (`can_accept`); kept so that a change there cannot stage
+            // a puncher with no stream to connect.
             let Some(remote_id) = remote_id else {
                 self.finish_server_handshake(handshake, false, None, None).await;
                 continue;
@@ -2900,6 +2903,9 @@ impl SwarmActor {
         // Mirrors Node `hyperdht/lib/holepuncher.js:221-227`.
         let local_punch_addrs = setup.puncher.punch_addresses(setup.puncher_port);
 
+        // A puncher staged by a task keeps the number its staging started
+        // as, so `close_oldest_unconnected` ages it from its handshake, not
+        // from its reply; only one with no staging behind it is numbered now.
         let attempt = staging_attempt.unwrap_or_else(|| {
             let attempt = self.next_attempt;
             self.next_attempt += 1;
@@ -4543,10 +4549,9 @@ mod tests {
         assert_eq!(lane.next_to_start(), Some(4), "put back, it is taken again first");
     }
 
-    /// Expired entries leave from the front only, and free their places in the
-    /// queue for later ones.
-    /// Server events are shed in two tiers by the unread backlog, as
-    /// `run_server` sheds them: new requests from 1,024, everything from 4,096.
+    /// Server events are shed in two tiers by the unread backlog: new
+    /// requests from 1,024, everything from 4,096. The thresholds are this
+    /// swarm's own.
     #[test]
     fn server_events_are_shed_in_two_tiers_by_backlog() {
         assert_eq!(Shed::at(0), Shed::Nothing);
@@ -4556,6 +4561,8 @@ mod tests {
         assert_eq!(Shed::at(4096), Shed::Everything);
     }
 
+    /// Expired entries leave from the front only, and free their places in the
+    /// queue for later ones.
     #[test]
     fn staging_lane_drops_the_expired_at_its_front_and_makes_room_for_newer() {
         let mut lane: StagingLane<u32, u32> = StagingLane::new(1, 3);
