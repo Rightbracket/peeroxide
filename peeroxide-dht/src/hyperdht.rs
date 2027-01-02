@@ -27,8 +27,8 @@ use crate::hyperdht_messages::{
     HolepunchMessage, HolepunchPayload, HyperPeer, MutablePutRequest, NoisePayload, RelayInfo,
     RelayThroughInfo, SecretStreamInfo, UdxInfo, ANNOUNCE, ERROR_ABORTED, ERROR_NONE,
     ERROR_TRY_LATER, FIND_PEER,
-    FIREWALL_OPEN, FIREWALL_UNKNOWN, IMMUTABLE_GET, IMMUTABLE_PUT, LOOKUP, MUTABLE_GET,
-    MUTABLE_PUT, PEER_HANDSHAKE, PEER_HOLEPUNCH, UNANNOUNCE,
+    FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN, IMMUTABLE_GET, IMMUTABLE_PUT, LOOKUP,
+    MUTABLE_GET, MUTABLE_PUT, PEER_HANDSHAKE, PEER_HOLEPUNCH, UNANNOUNCE,
 };
 use crate::messages::Ipv4Peer;
 use crate::noise::Keypair as NoiseKeypair;
@@ -2045,6 +2045,53 @@ impl HyperDhtHandle {
         Ok((reply_hp, hp_result.peer_address))
     }
 
+    /// Tell the server that this dial has given up its holepunch, as Node's
+    /// `abort` in `connect.js` does, so that a server which honours the round
+    /// closes its puncher at once instead of at the end of its window. The
+    /// dial has already ended, so whether the round arrives changes nothing
+    /// here, and Node ignores its failure too.
+    async fn send_holepunch_abort(
+        &self,
+        sp: &SecurePayload,
+        hp_id: u64,
+        relay: &Ipv4Peer,
+        target: &[u8; 32],
+        round: u64,
+    ) {
+        let abort = HolepunchPayload {
+            error: ERROR_ABORTED,
+            firewall: FIREWALL_UNKNOWN,
+            round,
+            connected: false,
+            punching: false,
+            addresses: None,
+            remote_address: None,
+            token: None,
+            remote_token: None,
+        };
+        let Ok(payload) = sp.encrypt(&abort) else {
+            return;
+        };
+        let Ok(value) = Router::encode_client_holepunch(hp_id, payload, None) else {
+            return;
+        };
+        let _ = self
+            .dht
+            .request(
+                UserRequestParams {
+                    token: None,
+                    command: PEER_HOLEPUNCH,
+                    target: Some(*target),
+                    value: Some(value),
+                    timeout_ms: None,
+                    retries: None,
+                },
+                &relay.host,
+                relay.port,
+            )
+            .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_holepunch_rounds(
         &self,
@@ -2092,6 +2139,10 @@ impl HyperDhtHandle {
         //      final round: when it is busy, or the server answers the final
         //      round with an error such as `ERROR_TRY_LATER`, the dial ends
         //      with `HolepunchFailed` and opens nothing.
+        //   6. When the probe rounds leave both sides behind random-class
+        //      NATs, the dial sends the server an `ERROR_ABORTED` round and
+        //      ends with `HolepunchFailed` before the final round, as Node's
+        //      `HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`.
 
         /// Maximum wall-clock time spent in the full holepunch flow (probes +
         /// final punch + waiting for Connected).
@@ -2304,6 +2355,22 @@ impl HyperDhtHandle {
         // the recv adapter, not the local NAT classification. Adding
         // autoSample is tracked as future work for full Node parity.
         let _ = stable; // suppress unused-write warning; loop still tracks it for future use
+
+        // Neither side can tell where the other's NAT will map its next
+        // packet, so no punch can land. Node's `connect.js` aborts here with
+        // `HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`; going on would take the node's
+        // randomized-punch slot and wait out the deadline for nothing.
+        if puncher.remote_firewall >= FIREWALL_RANDOM && puncher.nat.firewall >= FIREWALL_RANDOM {
+            tracing::debug!(
+                local_firewall = puncher.nat.firewall,
+                remote_firewall = puncher.remote_firewall,
+                "double randomized NATs, giving up the holepunch"
+            );
+            puncher.destroy();
+            self.send_holepunch_abort(&sp, hp_id, relay, target, last_round.saturating_add(1))
+                .await;
+            return Err(HyperDhtError::HolepunchFailed);
+        }
 
         let Some(verified_addr) = verified_remote_addr else {
             tracing::warn!(
@@ -4889,7 +4956,9 @@ mod dial_random_punch_tests {
 /// handshake and probe rounds as a holepunchable server does, then answers
 /// the final, punching round as each test needs. The dial may punch only on a
 /// final reply that decodes, decrypts, carries no error, says the server is
-/// punching and gives an address to punch at, as in Node's `connect.js`.
+/// punching and gives an address to punch at, as in Node's `connect.js`, and
+/// never sends that round when both it and the server are behind NATs that
+/// give each destination a new port.
 #[cfg(test)]
 mod dial_final_reply_tests {
     use super::*;
@@ -4921,6 +4990,26 @@ mod dial_final_reply_tests {
     async fn probed(socket: &UdpSocket, wait: Duration) -> bool {
         let mut buf = [0u8; 256];
         matches!(timeout(wait, socket.recv_from(&mut buf)).await, Ok(Ok(_)))
+    }
+
+    /// The source ports of the datagrams that reach `socket` within `wait`,
+    /// gathered until `enough` of them differ.
+    async fn probe_sources(
+        socket: &UdpSocket,
+        wait: Duration,
+        enough: usize,
+    ) -> std::collections::BTreeSet<u16> {
+        let mut sources = std::collections::BTreeSet::new();
+        let mut buf = [0u8; 256];
+        let _ = timeout(wait, async {
+            while sources.len() < enough {
+                if let Ok((_, from)) = socket.recv_from(&mut buf).await {
+                    sources.insert(from.port());
+                }
+            }
+        })
+        .await;
+        sources
     }
 
     fn loopback_node() -> crate::rpc::DhtConfig {
@@ -4955,6 +5044,14 @@ mod dial_final_reply_tests {
         addr: SocketAddr,
         public_key: [u8; 32],
         dht: DhtHandle,
+        /// Each holepunch round the dial sent, as the server decrypted it.
+        rounds: Arc<Mutex<Vec<HolepunchPayload>>>,
+    }
+
+    impl Server {
+        fn rounds(&self) -> Vec<HolepunchPayload> {
+            self.rounds.lock().expect("rounds lock").clone()
+        }
     }
 
     /// A server that answers the dial's handshake as a relayed server with a
@@ -4973,6 +5070,8 @@ mod dial_final_reply_tests {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let key_pair = KeyPair::generate();
         let public_key = key_pair.public_key;
+        let rounds = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&rounds);
         tokio::spawn(async move {
             let mut secret = None;
             while let Some(mut req) = requests.recv().await {
@@ -4983,14 +5082,16 @@ mod dial_final_reply_tests {
                         secret = Some(holepunch_secret);
                         Some(reply)
                     }
-                    PEER_HOLEPUNCH => secret
-                        .and_then(|s| answer_round(s, &value, probe_firewall, &punch_at, last)),
+                    PEER_HOLEPUNCH => secret.and_then(|s| {
+                        seen.lock().expect("rounds lock").push(read_round(s, &value));
+                        answer_round(s, &value, probe_firewall, &punch_at, last)
+                    }),
                     _ => None,
                 };
                 req.reply(reply);
             }
         });
-        Server { addr, public_key, dht }
+        Server { addr, public_key, dht, rounds }
     }
 
     /// The reply to the dial's handshake, and the holepunch secret it shares
@@ -5029,6 +5130,12 @@ mod dial_final_reply_tests {
             relay_address: None,
         };
         (encode_handshake_to_bytes(&reply).expect("encode handshake reply"), secret)
+    }
+
+    /// One of the dial's holepunch rounds, decrypted.
+    fn read_round(secret: [u8; 32], value: &[u8]) -> HolepunchPayload {
+        let msg = decode_holepunch_msg_from_bytes(value).expect("a holepunch round");
+        SecurePayload::new(secret).decrypt(&msg.payload).expect("the dial's round decrypts")
     }
 
     /// The reply to one of the dial's holepunch rounds, or none for a
@@ -5078,29 +5185,93 @@ mod dial_final_reply_tests {
 
     /// DHT nodes on loopback, and a firewalled node that knows them: its dial
     /// puncher samples its own address from them and finds its NAT
-    /// consistent, as behind a typical home router.
+    /// consistent, as behind a typical home router, or, from
+    /// [`Net::behind_random_nat`]'s nodes, random-class.
     struct Net {
         rt: UdxRuntime,
         samplers: Vec<DhtHandle>,
+        nat_nodes: Vec<JoinHandle<()>>,
         dialer: HyperDhtHandle,
         _dialer_events: mpsc::UnboundedReceiver<ServerEvent>,
+    }
+
+    /// The ports one socket on a network behind a port-randomizing VPN exit
+    /// was seen at: by the three public bootstrap nodes (`peeroxide ping`),
+    /// and by one of two relays in a live `cp recv`.
+    const SEEN_AT_PORTS: [u16; crate::nat::NAT_MIN_SAMPLES as usize] =
+        [56994, 62589, 17911, 19597];
+
+    /// A DHT node that answers every request as a node sees one sent through
+    /// a port-randomizing NAT: from its public host (a documentation address,
+    /// RFC 5737), at a port of its own.
+    async fn node_behind_random_nat(seen_at_port: u16) -> (u16, JoinHandle<()>) {
+        use crate::messages::{decode_message, encode_response_to_bytes, Message, Response};
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("node socket");
+        let port = socket.local_addr().expect("node address").port();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let Ok(Message::Request(req)) = decode_message(&buf[..len]) else {
+                    continue;
+                };
+                let reply = Response {
+                    tid: req.tid,
+                    to: Ipv4Peer { host: "203.0.113.7".into(), port: seen_at_port },
+                    id: None,
+                    token: None,
+                    closer_nodes: vec![],
+                    error: 0,
+                    value: None,
+                };
+                let bytes = encode_response_to_bytes(&reply).expect("encode response");
+                let _ = socket.send_to(&bytes, from).await;
+            }
+        });
+        (port, task)
     }
 
     impl Net {
         async fn new() -> Self {
             let rt = UdxRuntime::new().expect("runtime");
             let mut samplers = Vec::new();
+            let mut ports = Vec::new();
             for _ in 0..crate::nat::NAT_MIN_SAMPLES {
                 let (_task, node) = crate::rpc::spawn(&rt, loopback_node()).await.expect("spawn node");
+                ports.push(node.local_port().await.expect("node port"));
                 samplers.push(node);
             }
+            Self::knowing(rt, samplers, Vec::new(), &ports).await
+        }
+
+        /// A dialer whose nodes each see it at another port, as behind a VPN
+        /// exit that maps every destination to a new port.
+        async fn behind_random_nat() -> Self {
+            let rt = UdxRuntime::new().expect("runtime");
+            let mut nat_nodes = Vec::new();
+            let mut ports = Vec::new();
+            for seen_at in SEEN_AT_PORTS {
+                let (port, task) = node_behind_random_nat(seen_at).await;
+                ports.push(port);
+                nat_nodes.push(task);
+            }
+            Self::knowing(rt, Vec::new(), nat_nodes, &ports).await
+        }
+
+        /// A firewalled dialer whose routing table holds the loopback nodes
+        /// at `ports`, the nodes its dial puncher samples from.
+        async fn knowing(
+            rt: UdxRuntime,
+            samplers: Vec<DhtHandle>,
+            nat_nodes: Vec<JoinHandle<()>>,
+            ports: &[u16],
+        ) -> Self {
             let cfg = HyperDhtConfig {
                 dht: crate::rpc::DhtConfig { firewalled: true, ..loopback_node() },
                 ..HyperDhtConfig::default()
             };
             let (_task, dialer, events) = spawn(&rt, cfg).await.expect("spawn dialer");
-            for node in &samplers {
-                let port = node.local_port().await.expect("node port");
+            for &port in ports {
                 dialer.dht().insert_node_for_test(crate::routing_table::Node {
                     id: rand::random(),
                     host: "127.0.0.1".into(),
@@ -5112,7 +5283,7 @@ mod dial_final_reply_tests {
                     down_hints: 0,
                 });
             }
-            Self { rt, samplers, dialer, _dialer_events: events }
+            Self { rt, samplers, nat_nodes, dialer, _dialer_events: events }
         }
 
         async fn dial(&self, server: &Server) -> Result<PeerConnection, HyperDhtError> {
@@ -5132,6 +5303,9 @@ mod dial_final_reply_tests {
             let _ = server.dht.destroy().await;
             for node in &self.samplers {
                 let _ = node.destroy().await;
+            }
+            for node in &self.nat_nodes {
+                node.abort();
             }
         }
     }
@@ -5251,6 +5425,55 @@ mod dial_final_reply_tests {
                     assert!(probed, "the dial's probe reaches the server");
                     assert!(net.slot_is_free(), "the slot is free, with no interval, while it probes");
                 }
+            }
+        }
+        net.destroy(server).await;
+    }
+    /// A dial from behind a port-randomizing NAT to a server behind one ends
+    /// after its probe rounds, as Node's `connect.js` does with
+    /// `HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`: neither side can tell where the
+    /// other's NAT will map its next packet, so no punch can land. It never
+    /// asks the server to punch, tells it the holepunch is aborted and leaves
+    /// the node's randomized-punch slot free, where it used to punch and wait
+    /// out its 30 s deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_between_two_random_nats_ends_before_punching() {
+        let net = Net::behind_random_nat().await;
+        let last = FinalReply::Punching { firewall: FIREWALL_RANDOM };
+        let server = server(&net.rt, FIREWALL_RANDOM, unroutable(), last).await;
+
+        let dialed = timeout(QUICK, net.dial(&server)).await.expect("the dial ends without punching");
+        assert!(matches!(dialed, Err(HyperDhtError::HolepunchFailed)));
+        let rounds = server.rounds();
+        assert!(!rounds.iter().any(|r| r.punching), "the dial asked the server to punch");
+        assert_eq!(
+            rounds.last().map(|r| r.error),
+            Some(ERROR_ABORTED),
+            "the dial's last round does not tell the server the holepunch is aborted"
+        );
+        assert!(net.slot_is_free(), "the dial's slot is free, with no interval");
+        net.destroy(server).await;
+    }
+
+    /// A dial from behind a port-randomizing NAT to a server behind a
+    /// consistent one still punches, from birthday sockets, as Node's
+    /// `holepuncher.js` does: only a pair random on both sides is given up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_from_a_random_nat_to_a_consistent_one_punches() {
+        let net = Net::behind_random_nat().await;
+        let probes = UdpSocket::bind("127.0.0.1:0").await.expect("probe socket");
+        let last = FinalReply::Punching { firewall: FIREWALL_CONSISTENT };
+        let server = server(&net.rt, FIREWALL_CONSISTENT, address_of(&probes), last).await;
+
+        {
+            let dial = net.dial(&server);
+            tokio::pin!(dial);
+            tokio::select! {
+                dialed = &mut dial => panic!("the dial ended without punching: {:?}", dialed.err()),
+                sources = probe_sources(&probes, QUICK, 2) => assert!(
+                    sources.len() >= 2,
+                    "the dial's probes did not come from birthday sockets: {sources:?}"
+                ),
             }
         }
         net.destroy(server).await;
