@@ -164,10 +164,10 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (nat) | `cargo test -p peeroxide-dht --lib nat` | Unit | 23 |
-| Unit tests (socket_pool) | `cargo test -p peeroxide-dht --lib socket_pool` | Unit | 8 |
+| Unit tests (nat) | `cargo test -p peeroxide-dht --lib nat` | Unit | 24 |
+| Unit tests (socket_pool) | `cargo test -p peeroxide-dht --lib socket_pool` | Unit | 9 |
 | Unit tests (router) | `cargo test -p peeroxide-dht --lib router` | Unit | 27 |
-| Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 23 |
+| Unit tests (holepuncher) | `cargo test -p peeroxide-dht --lib holepuncher` | Unit | 26 |
 | Unit tests (noise_wrap) | `cargo test -p peeroxide-dht --lib noise_wrap` | Unit | 6 |
 | Unit tests (secure_payload) | `cargo test -p peeroxide-dht --lib secure_payload` | Unit | 11 |
 | Unit tests (run_server handshake state) | `cargo test -p peeroxide-dht --lib server_session` | Unit | 26 |
@@ -177,11 +177,12 @@ Passing result: Ed25519 DH, Noise XX handshake, and secretstream encryption/decr
 | Integration (2-node handshake) | `cargo test -p peeroxide-dht --test hyperdht_connect_interop` | Live | 1 |
 | Integration (`run_server` through a relay) | `cargo test -p peeroxide-dht --test run_server_relayed` | Live | 3 |
 | Docker NAT simulation | `bash tests/docker/run-nat-test.sh` | Docker | (manual) |
+| Docker random-NAT simulation | `bash tests/docker/run-nat-random-test.sh` | Docker | (manual) |
 
 **Fixtures**: `tests/interop/noise-ik-fixtures.json`, `tests/interop/secure-payload-fixtures.json`
 **Generator**: `node tests/node/generate-noise-ik-golden.js` (secure-payload fixtures are pre-generated)
 
-Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and secure payload encrypt/decrypt all produce byte-identical output to Node.js. Two Rust HyperDHT nodes complete a full Noise IK handshake via PEER_HANDSHAKE command, and a client completes one with `run_server` through a relay node, a Rust one and a Node.js one, whose answer to the client's holepunch round reaches it back through the relay. `run_server` holds a handshake's state for 10 s and at most 1024 handshakes at once, the oldest dropped first, and answers a PEER_HOLEPUNCH round only for a held handshake, named by the id its reply gave, and only within its window, a puncher's staging included. A handshake's rounds share one puncher, at most 32 are open at once, punches that outlive their handshake included, and when all are open a new handshake's round closes the puncher staged longest ago that is not punching; while a puncher is being staged, up to 1024 requests wait and one past that is answered at once with no reply; a randomized punch refused while another holds the node's slot, or until 20 s after the last ended, is answered `ERROR_TRY_LATER`, which reaches a client through a relay; at most 4 punches run at once for any one host, counting both the host that sent a punch's round and the client host it names, a round past that is answered `ERROR_TRY_LATER`, even when every open puncher is punching, and as a handshake's first round it closes no other client's staged puncher, and a host punches again once its punches end; once a punch has ended or could not start, its handshake gets no answer. Against a loopback server that answers its probe rounds, a dial punches only when the reply to its final round decodes, decrypts, carries no error, says the server is punching and gives an address to punch at; it ends at once, sending no probe and leaving the node's randomized-punch slot free, when that reply carries no value, does not decrypt, says the server is not punching or gives no address. NAT simulation tests require Docker with Linux containers.
+Passing result: Noise IK handshake, NoiseWrap, holepunch secret derivation, and secure payload encrypt/decrypt all produce byte-identical output to Node.js. Two Rust HyperDHT nodes complete a full Noise IK handshake via PEER_HANDSHAKE command, and a client completes one with `run_server` through a relay node, a Rust one and a Node.js one, whose answer to the client's holepunch round reaches it back through the relay. `run_server` holds a handshake's state for 10 s and at most 1024 handshakes at once, the oldest dropped first, and answers a PEER_HOLEPUNCH round only for a held handshake, named by the id its reply gave, and only within its window, a puncher's staging included. A handshake's rounds share one puncher, at most 32 are open at once, punches that outlive their handshake included, and when all are open a new handshake's round closes the puncher staged longest ago that is not punching; while a puncher is being staged, up to 1024 requests wait and one past that is answered at once with no reply; a randomized punch refused while another holds the node's slot, or until 20 s after the last ended, is answered `ERROR_TRY_LATER`, which reaches a client through a relay; at most 4 punches run at once for any one host, counting both the host that sent a punch's round and the client host it names, a round past that is answered `ERROR_TRY_LATER`, even when every open puncher is punching, and as a handshake's first round it closes no other client's staged puncher, and a host punches again once its punches end; once a punch has ended or could not start, its handshake gets no answer. Against a loopback server that answers its probe rounds, a dial punches only when the reply to its final round decodes, decrypts, carries no error, says the server is punching and gives an address to punch at; it ends at once, sending no probe and leaving the node's randomized-punch slot free, when that reply carries no value, does not decrypt, says the server is not punching or gives no address. NAT simulation tests require Docker with Linux containers. The random-NAT simulation puts one peer behind a NAT that gives every destination a port of its own, first the sender and then the receiver, and drops what arrives with a holepunch probe's low TTL; each time the transfer has to complete over the socket the punch got through on.
 
 ### Relay
 
@@ -204,9 +205,9 @@ Passing result: Protomux framing and blind-relay control messages are byte-ident
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 36 |
+| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 38 |
 | Live interop | `cargo test -p peeroxide --test hyperswarm_interop` | Live | 4 |
-| Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 6 |
+| Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 8 |
 | Connection dedup | `cargo test -p peeroxide --test dedup` | Integration | 1 |
 | Peer cap | `cargo test -p peeroxide --test max_peers` | Integration | 6 |
 | Join by key | `cargo test -p peeroxide --test join_peer` | Integration | 1 |
@@ -233,6 +234,8 @@ Passing result:
 - `discovery_retry`: a swarm that joins a topic while no DHT node is reachable is announced and found within seconds of one becoming reachable, not at the next 10-minute refresh (#56).
 - `impostor_announce`: only the holder of a key may take or drop the DHT's handshake routing and peer record for that key's target; another key announcing or unannouncing under it must not make the server unreachable (#69).
 - `server_handshake_dedup::rust_client_connects_directly_to_firewalled_server`: a Rust client sends its handshake straight to a firewalled swarm server; the server dials it and data flows both ways (guards Rust to Rust direct connections against the server-side dial).
+- `server_handshake_dedup::a_begun_punch_keeps_its_session_past_the_handshake_timeout`: once a firewalled swarm server has begun punching back, its holepunch session is still answered after the handshake's 10 s deadline, as Node's server keeps it, and ends a few seconds after the punch's probes do (#80). The client's punch socket sees one of the server's probes arrive after that deadline, and once the session has ended the server's puncher no longer sends back a probe sent to the address it advertised.
+- `server_handshake_dedup::a_punch_that_never_begins_ends_at_the_handshake_timeout`: a punching round that gives the server nothing to punch to begins no punch, and the session still ends at the 10 s deadline. Until then the server's puncher sends back a probe datagram sent to the punch address the round's reply advertised; after it, it does not.
 
 ### Live Network Validation
 
@@ -284,7 +287,7 @@ Pure Rust UDX protocol implementation replacing C FFI bindings. All tests now ru
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
 | Wire format | `cargo test -p libudx --test wire_format` | Unit | 8 |
-| Socket | `cargo test -p libudx --test socket` | Unit | 5 |
+| Socket | `cargo test -p libudx --test socket` | Unit | 8 (7 on Windows) |
 | Stream lifecycle | `cargo test -p libudx --test stream_lifecycle` | Integration | 23 |
 | Stream interop | `cargo test -p libudx --test stream_interop` | Live | 3 |
 | Async stream | `cargo test -p libudx --test async_stream` | Integration | 7 |
@@ -299,7 +302,7 @@ Pure Rust UDX protocol implementation replacing C FFI bindings. All tests now ru
 | MTU probing | `cargo test -p libudx --test mtu_probing` | Integration | 5 |
 | Network simulation | `cargo test -p libudx --test network_sim` | Integration | 15 |
 
-**Total**: 343 tests (233 unit + 110 integration)
+**Total**: 346 tests (233 unit + 113 integration)
 
 **Shared utilities**: `libudx/tests/common/mod.rs` — `create_runtime()`, `create_bound_socket()`, `create_connected_pair()`, `random_payload()`, `verify_payload()`, `with_timeout()`
 

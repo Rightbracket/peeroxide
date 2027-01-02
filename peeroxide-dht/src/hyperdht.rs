@@ -464,11 +464,12 @@ pub struct ConnectResult {
     pub local_stream_id: u32,
     /// Remote UDX metadata advertised by the peer.
     pub remote_udx: Option<UdxInfo>,
-    /// Clone of the puncher's primary UDX socket when holepunching lands.
+    /// The puncher's socket that the peer's probe reached, when holepunching
+    /// lands: its primary socket, or one of the birthday sockets a punch
+    /// from behind a random-class NAT opens.
     ///
-    /// When set by `run_holepunch_rounds`' `Connected` arm in a follow-up
-    /// commit, this is the socket whose punched 4-tuple is established.
-    /// Consumers should prefer it over the DHT server socket when present.
+    /// The punched path runs through this socket's NAT mapping, so the
+    /// connection must use it rather than the DHT server socket.
     pub udx_socket: Option<UdxSocket>,
 }
 
@@ -2078,7 +2079,8 @@ impl HyperDhtHandle {
         //      `analyze(false)` is true we send a single final
         //      `punching=true` round, then race the local `puncher.punch()`
         //      against incoming `HolepunchEvent::Connected`/`Aborted` events,
-        //      bounded by `HOLEPUNCH_TOTAL_DEADLINE`. The punch goes ahead
+        //      bounded by `HOLEPUNCH_TOTAL_DEADLINE` unless the punch is
+        //      still running then. The punch goes ahead
         //      only on a final reply that arrives, decodes, decrypts, carries
         //      `ERROR_NONE`, says the server is punching and gives an address
         //      to punch at; any other ends the dial and destroys the puncher
@@ -2093,10 +2095,6 @@ impl HyperDhtHandle {
         //      round with an error such as `ERROR_TRY_LATER`, the dial ends
         //      with `HolepunchFailed` and opens nothing.
 
-        /// Maximum wall-clock time spent in the full holepunch flow (probes +
-        /// final punch + waiting for Connected).
-        const HOLEPUNCH_TOTAL_DEADLINE: std::time::Duration =
-            std::time::Duration::from_secs(30);
         /// Maximum number of `punching=false` probe rounds before we either
         /// transition to the final punch round or give up.
         const HOLEPUNCH_MAX_PROBE_ROUNDS: u32 = 3;
@@ -2314,6 +2312,14 @@ impl HyperDhtHandle {
             return Err(HyperDhtError::HolepunchFailed);
         };
 
+        // No punch begins past the deadline, the peer's included: the final
+        // round is what starts it.
+        if tokio::time::Instant::now() >= deadline {
+            tracing::debug!("holepunch deadline passed before the final punch round");
+            puncher.destroy();
+            return Err(HyperDhtError::HolepunchFailed);
+        }
+
         // A randomized punch shares the node's one slot with its servers; a
         // dial that cannot have it gives up rather than open birthday
         // sockets or spray probes beside another punch.
@@ -2383,90 +2389,59 @@ impl HyperDhtHandle {
             verified_host,
         );
 
-        // Spawn the local punch loop and race it against Connected / Aborted
-        // events and the global deadline. The pinned `punch_fut` mutably
-        // borrows `puncher` for the duration of the inner scope; on timeout
-        // we exit the scope so the borrow is released before we call
-        // `puncher.destroy()`.
-
-        // Clone the puncher's primary UDX socket BEFORE punch_fut takes &mut
-        // puncher, so it is available inside the Connected arm below.
-        //
-        // Per D8 (Node connect.js): the initiator's rawStream attaches to the
-        // SAME socket the puncher used — that is where the NAT mapping was
-        // opened by the probe exchange. Using the DHT server socket would send
-        // the UDX SYN through an unrelated NAT path and never reach the peer.
-        //
-        // The Arc-clone keeps the socket alive after the Holepuncher is
-        // dropped on the early-return; SocketPool::acquire's route_messages
-        // task continues running as long as one clone exists.
-        let puncher_udx: Option<UdxSocket> = puncher
-            .primary_socket()
-            .map(|sr| sr.socket.clone());
-        debug_assert!(
-            puncher_udx.is_some(),
-            "primary socket missing before punch loop — logic error"
-        );
-
-        let timed_out = {
-            let punch_fut = puncher.punch(&pool, runtime);
-            tokio::pin!(punch_fut);
-            let mut punch_done = false;
-            let deadline_sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(deadline_sleep);
-
-            loop {
-                tokio::select! {
-                    ev = event_rx.recv() => {
-                        match ev {
-                            Some(HolepunchEvent::Connected { addr }) => {
-                                tracing::info!(
-                                    target: "peeroxide::_events::holepunch::connected",
-                                    from = %addr,
-                                    "punch successful"
-                                );
-                                let connected_addr = Ipv4Peer {
-                                    host: addr.ip().to_string(),
-                                    port: addr.port(),
-                                };
-                                return Ok(ConnectResult {
-                                    remote_public_key: nw_result.remote_public_key,
-                                    server_address: connected_addr.clone(),
-                                    client_address: connected_addr,
-                                    is_relayed: true,
-                                    noise: nw_result.clone(),
-                                    local_stream_id,
-                                    remote_udx: remote_payload.udx.clone(),
-                                    udx_socket: puncher_udx,
-                                });
-                            }
-                            Some(HolepunchEvent::Aborted) | None => {
-                                tracing::info!(
-                                    target: "peeroxide::_events::holepunch::aborted",
-                                    "punch aborted"
-                                );
-                                return Err(HyperDhtError::HolepunchAborted);
-                            }
-                        }
-                    }
-                    _ = punch_fut.as_mut(), if !punch_done => {
-                        punch_done = true;
-                        tracing::debug!("local punch loop completed, awaiting Connected event");
-                    }
-                    _ = deadline_sleep.as_mut() => {
-                        break true;
-                    }
-                }
+        // Run the local punch loop against Connected / Aborted events and the
+        // global deadline. The punch future mutably borrows `puncher` only
+        // for the wait, so the landed socket can be read after it.
+        let end = puncher.end_slot();
+        let outcome =
+            await_punch(puncher.punch(&pool, runtime), &mut event_rx, &end, deadline).await;
+        match outcome {
+            PunchOutcome::Connected(addr) => {
+                tracing::info!(
+                    target: "peeroxide::_events::holepunch::connected",
+                    from = %addr,
+                    "punch successful"
+                );
+                // Per D8 (Node connect.js): the initiator's rawStream attaches
+                // to the socket the peer's probe reached — that is where the
+                // NAT mapping was opened by the probe exchange. Any other
+                // socket would send the UDX SYN through an unrelated NAT path
+                // that the peer's NAT filters.
+                //
+                // The clone keeps the socket alive after the Holepuncher is
+                // dropped on return, its other sockets with it.
+                let udx_socket = puncher
+                    .landed_socket()
+                    .cloned()
+                    .or_else(|| puncher.primary_socket().map(|sr| sr.socket.clone()));
+                let connected_addr = Ipv4Peer {
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                };
+                Ok(ConnectResult {
+                    remote_public_key: nw_result.remote_public_key,
+                    server_address: connected_addr.clone(),
+                    client_address: connected_addr,
+                    is_relayed: true,
+                    noise: nw_result.clone(),
+                    local_stream_id,
+                    remote_udx: remote_payload.udx.clone(),
+                    udx_socket,
+                })
             }
-        };
-
-        if timed_out {
-            tracing::debug!("punch deadline elapsed");
-            puncher.destroy();
-            return Err(HyperDhtError::HolepunchFailed);
+            PunchOutcome::Aborted => {
+                tracing::info!(
+                    target: "peeroxide::_events::holepunch::aborted",
+                    "punch aborted"
+                );
+                Err(HyperDhtError::HolepunchAborted)
+            }
+            PunchOutcome::TimedOut => {
+                tracing::debug!("punch deadline elapsed");
+                puncher.destroy();
+                Err(HyperDhtError::HolepunchFailed)
+            }
         }
-
-        unreachable!("holepunch select loop exited without return or timeout");
     }
 
     /// Establish an encrypted connection to a peer via a relay node.
@@ -2760,6 +2735,82 @@ fn reserve_dial_punch(puncher: &mut Holepuncher) -> Result<(), HyperDhtError> {
     tracing::debug!("randomized punch slot busy, giving up the holepunch");
     puncher.destroy();
     Err(HyperDhtError::HolepunchFailed)
+}
+
+/// Wall-clock time a dial's holepunch flow (probes + final punch + waiting
+/// for Connected) is given, except that a punch begun by then runs to its
+/// end (see [`await_punch`]), which for a randomized punch can take about
+/// 35 s more.
+const HOLEPUNCH_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How a dial's punch ended, as [`await_punch`] saw it.
+#[derive(Debug, PartialEq, Eq)]
+enum PunchOutcome {
+    /// A probe from the peer at this address reached one of our sockets.
+    Connected(SocketAddr),
+    /// The puncher gave up: its probe loop ended without a probe from the
+    /// peer.
+    Aborted,
+    /// No punch was running at `deadline`, and no probe had come.
+    TimedOut,
+}
+
+/// Run `punch`, a puncher's probe loop, until a probe from the peer arrives
+/// or the puncher gives up.
+///
+/// `deadline` only ends the wait while no punch is running. A punch that has
+/// begun runs its probe loop to the end, as Node `hyperdht`'s does: a
+/// randomized punch probes for about 35 s, longer than the whole holepunch
+/// is given, and a probe may land on its last rounds. But none begins once
+/// `deadline` has passed: `punch` is then never polled. `punch` resolves at
+/// once when no punch begins, and otherwise when its loop ends.
+///
+/// `end` is the puncher's own ([`Holepuncher::end_slot`]), where its
+/// receive tasks record a probe before they send `Connected`.
+async fn await_punch(
+    punch: impl std::future::Future<Output = bool>,
+    events: &mut mpsc::UnboundedReceiver<HolepunchEvent>,
+    end: &crate::holepuncher::PunchEndSlot,
+    deadline: tokio::time::Instant,
+) -> PunchOutcome {
+    if tokio::time::Instant::now() >= deadline {
+        return give_up_punch(end);
+    }
+    tokio::pin!(punch);
+    let mut punch_done = false;
+    let deadline_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(deadline_sleep);
+
+    loop {
+        tokio::select! {
+            // A probe that came in by the deadline counts.
+            biased;
+            ev = events.recv() => {
+                return match ev {
+                    Some(HolepunchEvent::Connected { addr }) => PunchOutcome::Connected(addr),
+                    Some(HolepunchEvent::Aborted) | None => PunchOutcome::Aborted,
+                };
+            }
+            _ = punch.as_mut(), if !punch_done => {
+                punch_done = true;
+                tracing::debug!("local punch loop completed, awaiting Connected event");
+            }
+            _ = deadline_sleep.as_mut(), if punch_done => {
+                return give_up_punch(end);
+            }
+        }
+    }
+}
+
+/// End a dial's wait at its deadline. A probe in by then counts, even one
+/// whose receive task has recorded it in `end` and not yet sent
+/// `Connected`; once this records giving up, a probe that comes later is
+/// ignored.
+fn give_up_punch(end: &crate::holepuncher::PunchEndSlot) -> PunchOutcome {
+    match end.get_or_init(|| crate::holepuncher::PunchEnd::GaveUp) {
+        crate::holepuncher::PunchEnd::Landed { addr, .. } => PunchOutcome::Connected(*addr),
+        crate::holepuncher::PunchEnd::GaveUp => PunchOutcome::TimedOut,
+    }
 }
 
 // ── Server-side event handler ─────────────────────────────────────────────────
@@ -4458,6 +4509,99 @@ mod tests {
         assert!(should_direct_connect(true, FIREWALL_OPEN, true, false));
         assert!(should_direct_connect(true, FIREWALL_RANDOM, false, false));
         assert!(should_direct_connect(true, FIREWALL_RANDOM, true, true));
+    }
+
+    /// A randomized punch probes 1750 times, 20 ms apart, for longer than
+    /// the holepunch deadline; a probe that lands on its last rounds still
+    /// connects (issue #80).
+    #[tokio::test(start_paused = true)]
+    async fn a_begun_punch_outlives_the_holepunch_deadline() {
+        let start = tokio::time::Instant::now();
+        let probe_loop = std::time::Duration::from_millis(20) * 1750;
+        let landed_at = HOLEPUNCH_TOTAL_DEADLINE + std::time::Duration::from_secs(3);
+        assert!(landed_at < probe_loop, "the probe lands while the punch still runs");
+        let peer: SocketAddr = "203.0.113.7:49737".parse().unwrap();
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(landed_at).await;
+            let _ = events_tx.send(HolepunchEvent::Connected { addr: peer });
+        });
+        let punch = async move {
+            tokio::time::sleep(probe_loop).await;
+            true
+        };
+        let end = crate::holepuncher::PunchEndSlot::default();
+
+        let outcome =
+            await_punch(punch, &mut events, &end, start + HOLEPUNCH_TOTAL_DEADLINE).await;
+
+        assert_eq!(outcome, PunchOutcome::Connected(peer));
+        assert_eq!(start.elapsed(), landed_at);
+    }
+
+    /// With no punch running, the deadline still ends the wait, and a probe
+    /// that comes after it is ignored.
+    #[tokio::test(start_paused = true)]
+    async fn a_punch_that_never_began_ends_at_the_holepunch_deadline() {
+        let start = tokio::time::Instant::now();
+        let (_events_tx, mut events) = mpsc::unbounded_channel();
+        let end = crate::holepuncher::PunchEndSlot::default();
+
+        let outcome = tokio::time::timeout(
+            HOLEPUNCH_TOTAL_DEADLINE * 2,
+            await_punch(async { false }, &mut events, &end, start + HOLEPUNCH_TOTAL_DEADLINE),
+        )
+        .await
+        .expect("the deadline ends the wait");
+
+        assert_eq!(outcome, PunchOutcome::TimedOut);
+        assert_eq!(start.elapsed(), HOLEPUNCH_TOTAL_DEADLINE);
+        assert!(
+            matches!(end.get(), Some(crate::holepuncher::PunchEnd::GaveUp)),
+            "giving up is recorded, so a later probe connects nothing"
+        );
+    }
+
+    /// The final round's reply can come back after the deadline; no punch
+    /// begins then (issue #80).
+    #[tokio::test(start_paused = true)]
+    async fn no_punch_begins_once_the_holepunch_deadline_has_passed() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + HOLEPUNCH_TOTAL_DEADLINE;
+        tokio::time::sleep_until(deadline).await;
+        let (_events_tx, mut events) = mpsc::unbounded_channel();
+        let end = crate::holepuncher::PunchEndSlot::default();
+        let began = std::sync::atomic::AtomicBool::new(false);
+        let punch = async {
+            began.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20) * 1750).await;
+            true
+        };
+
+        let outcome = await_punch(punch, &mut events, &end, deadline).await;
+
+        assert_eq!(outcome, PunchOutcome::TimedOut);
+        assert!(!began.load(std::sync::atomic::Ordering::SeqCst), "a punch began past the deadline");
+        assert_eq!(start.elapsed(), HOLEPUNCH_TOTAL_DEADLINE);
+    }
+
+    /// A probe that a receive task recorded by the deadline connects, though
+    /// the deadline came before its `Connected` was sent (issue #80).
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_recorded_by_the_deadline_still_connects() {
+        let start = tokio::time::Instant::now();
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let socket = pool.acquire(&runtime).await.expect("acquire").socket.clone();
+        let peer: SocketAddr = "203.0.113.7:49737".parse().unwrap();
+        let end = crate::holepuncher::PunchEndSlot::default();
+        let _ = end.set(crate::holepuncher::PunchEnd::Landed { socket, addr: peer });
+        let (_events_tx, mut events) = mpsc::unbounded_channel();
+
+        let outcome =
+            await_punch(async { true }, &mut events, &end, start + HOLEPUNCH_TOTAL_DEADLINE).await;
+
+        assert_eq!(outcome, PunchOutcome::Connected(peer));
     }
 
     // ── Scenario-matrix topology tests ───────────────────────────────────

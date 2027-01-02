@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `UdxSocket::send_to_with_ttl` sends one datagram with a TTL of its own and leaves the socket's TTL as it was, as C libudx's `udx_socket_send_ttl` does: nothing else the socket sends meanwhile, its streams' packets included, goes out with that TTL. Unlike `send_to`, it hands the datagram to the system before it returns. `set_ttl` still sets the TTL for everything the socket sends after it.
+
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/libudx-v1.8.2...libudx-v1.8.3) - 2026-11-23
 
 ### Other
