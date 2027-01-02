@@ -1341,6 +1341,11 @@ impl SwarmActor {
                     if let Some(event) = event {
                         let backlog = server_rx.len();
                         self.handle_server_event(event, backlog).await;
+                        // A dial waiting for a slot takes one freed before a
+                        // queued handshake does, so it goes first.
+                        if std::mem::take(&mut self.slots_freed) {
+                            self.attempt_connections(&connect_result_tx);
+                        }
                         self.start_stagings().await;
                         // A handshake or round that closed an attempt, or
                         // ended one, may have left a slot no one took.
@@ -1370,17 +1375,19 @@ impl SwarmActor {
                         // running punch, which a handshake waiting behind a
                         // staging cannot close for itself; it is not staged
                         // before the next event restarts the queue otherwise.
-                        self.start_stagings().await;
+                        // A waiting dial takes the slot before that handshake.
                         self.attempt_connections(&connect_result_tx);
+                        self.start_stagings().await;
                     }
                 }
                 done = staging_done_rx.recv() => {
                     if let Some(done) = done {
                         self.handle_staging_done(done).await;
-                        self.start_stagings().await;
                         // A staging that ends with no connection promised
-                        // gives its slot back without a connection to say so.
+                        // gives its slot back without a connection to say so;
+                        // a waiting dial takes it before a queued handshake.
                         self.attempt_connections(&connect_result_tx);
+                        self.start_stagings().await;
                     }
                 }
                 _ = reply_sweep.tick() => {
@@ -2495,8 +2502,9 @@ impl SwarmActor {
     /// to give its answer, and closing it for a newer one would leave every
     /// staging closed before it finished. A handshake that finds the room
     /// held by stagings waits for one of them to end. Nor is a puncher just
-    /// staged closed for it while as many stagings are running as there are
-    /// punchers staged: each of those stagings ends in a puncher of its own
+    /// staged closed for it while there is one and at least as many stagings
+    /// are running as there are punchers staged: each of those stagings ends
+    /// in a puncher of its own
     /// that the next handshake would close in turn, so the clients answered
     /// would find their punchers gone before they punch.
     async fn start_stagings(&mut self) {
@@ -2504,9 +2512,13 @@ impl SwarmActor {
         while let Some(handshake) = self.staging.next_to_start() {
             self.reap_inbound_setups();
             let running = self.staging.running_len();
+            let staged = self.staged_unconnected_len();
+            // With no puncher staged the room is held by attempts that can be
+            // closed, stalled setups among them, so the handshake goes on to
+            // make room.
             if self.slots_taken_excluding(None) >= self.config.max_peers
-                && running > 0
-                && running >= self.staged_unconnected_len()
+                && staged > 0
+                && running >= staged
             {
                 self.staging.push_front(handshake);
                 return;

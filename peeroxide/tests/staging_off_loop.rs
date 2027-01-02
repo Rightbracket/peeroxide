@@ -696,3 +696,108 @@ async fn unread_events_are_refused_from_1024_and_dropped_from_4096() {
     })
     .await;
 }
+
+/// With no puncher staged and the room held by setups that stalled, queued
+/// handshakes close the setups for room and are staged, and not held for
+/// stagings that end with no puncher to close (PEER-195's read of a2bd106).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_setups_do_not_keep_queued_handshakes_from_a_place() {
+    with_timeout("stalled setups", 30, async {
+        let net = Net::start_with_quiet_sampling(4).await?;
+        for n in 0..3 {
+            let mut payload = client_noise_payload();
+            payload.firewall = peeroxide_dht::hyperdht_messages::FIREWALL_OPEN;
+            payload.udx = Some(UdxInfo { version: 1, reusable_socket: true, id: 100 + n, seq: 0 });
+            let kp = KeyPair::generate();
+            let mut nw = NoiseWrap::new_initiator(
+                NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+                net.server_pk,
+            );
+            let request = Router::encode_client_handshake(nw.send(&payload)?, None, None)?;
+            let _ = net.request(PEER_HANDSHAKE, request, 0).await?;
+        }
+        let tasks: Vec<_> = (0..4)
+            .map(|i| {
+                let client = net.client.clone();
+                let server_pk = net.server_pk;
+                let addr = net.relays[i % 2].relay_address.clone();
+                tokio::spawn(async move { handshake_via(&client, server_pk, &addr).await })
+            })
+            .collect();
+        let mut answered = Vec::new();
+        for (i, task) in tasks.into_iter().enumerate() {
+            answered.push(task.await?.map_err(|e| format!("client {i} got no answer: {e}"))?);
+        }
+        let mut usable = 0;
+        for staged in &answered {
+            if net.probe(staged.hp_id.ok_or("no holepunch offered")?, &staged.secure, 0).await?.is_some() {
+                usable += 1;
+            }
+        }
+        assert_eq!(usable, 4, "the punchers of the four clients are usable after the stalled setups were closed");
+        net.destroy().await
+    })
+    .await;
+}
+
+/// A dial waiting for a slot takes one that a staging ends with no
+/// connection before a handshake queued behind that staging does, as the
+/// CHANGELOG says (PEER-195's read of a2bd106).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_dial_takes_a_freed_slot_before_a_queued_handshake() {
+    with_timeout("dial before queued handshake", 60, async {
+        let log = event_log();
+        let mut net = Net::start(2).await?;
+        let mut peer_config = SwarmConfig::default();
+        peer_config.dht = local_dht(net.bootstrap.clone(), false);
+        peer_config.dht.dht.ephemeral = Some(true);
+        let (_, peer, _peer_conns) = spawn_swarm(peer_config).await?;
+        let peer_keys = peer.key_pair().clone();
+        let peer_pk = peer_keys.public_key;
+        peer.join([0x5b; 32], {
+            let mut opts = JoinOpts::default();
+            opts.server = false;
+            opts
+        })
+        .await?;
+        peer.flush().await?;
+        let _held = wait_for("the peer's connection", async || {
+            match tokio::time::timeout(Duration::from_millis(500), net.server_conns.recv()).await {
+                Ok(Some(conn)) if conn.remote_public_key() == &peer_pk => Some(conn),
+                _ => None,
+            }
+        })
+        .await?;
+        net.quiet().await?;
+
+        // The connected peer's handshake takes the second slot, and a
+        // handshake from a new client queues behind it, then a dial.
+        let client = net.client.clone();
+        let server_pk = net.server_pk;
+        let addr0 = net.relays[0].relay_address.clone();
+        let staging = tokio::spawn(async move { handshake_as(&client, server_pk, &addr0, peer_keys).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let client2 = net.client.clone();
+        let addr1 = net.relays[1].relay_address.clone();
+        let queued = tokio::spawn(async move { handshake_via(&client2, server_pk, &addr1).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let dialled = KeyPair::generate().public_key;
+        let dialled_line = format!("connecting to peer pk={}", dialled[..4].iter().map(|b| format!("{b:02x}")).collect::<String>());
+        net.server.join_peer(dialled).await?;
+        let started = |log: &std::sync::Mutex<Vec<String>>| log.lock().unwrap().iter().any(|l| l.contains(&dialled_line));
+
+        staging.await??;
+        let woken = tokio::time::timeout(Duration::from_millis(500), async {
+            while !started(&log) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        queued.abort();
+        peer.destroy().await?;
+        net.destroy().await?;
+        assert!(woken.is_ok(), "the dial did not take the slot the staging freed, ahead of the queued handshake");
+        Ok(())
+    })
+    .await;
+}
