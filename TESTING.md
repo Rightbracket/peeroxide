@@ -204,7 +204,7 @@ Passing result: Protomux framing and blind-relay control messages are byte-ident
 
 | Suite | Command | Type | Count |
 |-------|---------|------|-------|
-| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 41 |
+| Unit tests (peeroxide) | `cargo test -p peeroxide --lib` | Unit | 42 |
 | Live interop | `cargo test -p peeroxide --test hyperswarm_interop` | Live | 4 |
 | Server handshake | `cargo test -p peeroxide --test server_handshake_dedup` | Integration | 6 |
 | Inbound slots | `cargo test -p peeroxide --test inbound_slots` | Integration | 14 |

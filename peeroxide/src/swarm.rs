@@ -880,6 +880,9 @@ struct InFlightHolepunch {
     /// the puncher keeps answering the client's probes after its own probe
     /// loop is over, as Node's does until it is destroyed.
     puncher_done: Option<oneshot::Sender<()>>,
+    /// The spawned `punch()` task, which owns the puncher, its sockets and
+    /// its randomized-punch slot until it has destroyed it.
+    punch_task: Option<JoinHandle<()>>,
     /// Listening-mode UDX stream whose `set_firewall_hook` will commit the
     /// 4-tuple when the first probe lands.
     udx_stream: UdxStream,
@@ -912,22 +915,49 @@ impl InFlightHolepunch {
     /// destroyed. A punch that landed had connected the stream to the
     /// client, which the destroy tells; dropping the stream would end it
     /// here only, and leave the client waiting.
-    fn close(mut self) {
+    ///
+    /// Returns the running punch's task, told to destroy its puncher, for a
+    /// caller that must know it has.
+    fn close(mut self) -> Option<JoinHandle<()>> {
         if let Some(task) = self.abort_task.take() {
             task.abort();
         }
         if let Some(mut puncher) = self.puncher.take() {
             puncher.destroy();
         }
+        self.puncher_done.take();
         self.udx_stream.handle().destroy();
+        self.punch_task.take()
     }
 }
 
+/// Run a passive holepunch's punch in a task that owns its puncher: send its
+/// probes, then go on answering the client's until `done` is dropped, as the
+/// punch lands or is given up, and destroy the puncher.
+fn spawn_punch(mut puncher: Holepuncher, done: oneshot::Receiver<()>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut done = done;
+        let pool = SocketPool::new("0.0.0.0".into());
+        if let Ok(rt) = UdxRuntime::new() {
+            tokio::select! {
+                _ = puncher.punch(&pool, &rt) => {
+                    let _ = (&mut done).await;
+                }
+                // Landed or given up first: the probes stop.
+                _ = &mut done => {}
+            }
+        }
+        puncher.destroy();
+    })
+}
+
 /// Close the holepunches staged or running as the swarm shuts down, as
-/// Node's `Server._clearAll` does when its server closes.
-fn close_holepunches(connects: HashMap<u64, InFlightHolepunch>) {
-    for entry in connects.into_values() {
-        entry.close();
+/// Node's `Server._clearAll` does when its server closes, and wait for their
+/// running punches to destroy their punchers.
+async fn close_holepunches(connects: HashMap<u64, InFlightHolepunch>) {
+    let punches: Vec<_> = connects.into_values().filter_map(InFlightHolepunch::close).collect();
+    for punch in punches {
+        let _ = punch.await;
     }
 }
 
@@ -1208,7 +1238,7 @@ impl SwarmActor {
         }
 
         close_inbound_setups(std::mem::take(&mut self.inbound_setups)).await;
-        close_holepunches(std::mem::take(&mut self.connects));
+        close_holepunches(std::mem::take(&mut self.connects)).await;
 
         let _ = self.dht.destroy().await;
         self.destroy_reply.take()
@@ -2478,6 +2508,7 @@ impl SwarmActor {
                 payload,
                 puncher: Some(setup.puncher),
                 puncher_done: None,
+                punch_task: None,
                 udx_stream: setup.udx_stream,
                 udx_socket: setup.udx_socket,
                 noise_result,
@@ -2562,27 +2593,11 @@ impl SwarmActor {
                 past_share = true;
             } else if !entry.puncher.as_mut().is_some_and(Holepuncher::reserve_random_punch) {
                 try_later = true;
-            } else if let Some(mut puncher) = entry.puncher.take() {
+            } else if let Some(puncher) = entry.puncher.take() {
                 entry.punch_host = Some(peer_address.host.clone());
                 let (done_tx, done_rx) = oneshot::channel::<()>();
                 entry.puncher_done = Some(done_tx);
-                tokio::spawn(async move {
-                    let mut done_rx = done_rx;
-                    let pool = SocketPool::new("0.0.0.0".into());
-                    if let Ok(rt) = UdxRuntime::new() {
-                        tokio::select! {
-                            // Its probes sent, the puncher goes on answering
-                            // the client's until the punch lands or is given
-                            // up.
-                            _ = puncher.punch(&pool, &rt) => {
-                                let _ = (&mut done_rx).await;
-                            }
-                            // Landed or given up first: the probes stop.
-                            _ = &mut done_rx => {}
-                        }
-                    }
-                    puncher.destroy();
-                });
+                entry.punch_task = Some(spawn_punch(puncher, done_rx));
             }
         }
 
@@ -3373,7 +3388,8 @@ mod tests {
         entry: InFlightHolepunch,
         client_stream: UdxStream,
         timer: tokio::task::AbortHandle,
-        _punch_task: oneshot::Receiver<()>,
+        /// What the running punch's puncher reports.
+        punch_events: mpsc::UnboundedReceiver<HolepunchEvent>,
         rt: UdxRuntime,
     }
 
@@ -3429,9 +3445,20 @@ mod tests {
         server_noise.send(&payload).unwrap();
         let noise_result = server_noise.finalize().unwrap();
 
+        let (punch_events_tx, punch_events) = mpsc::unbounded_channel();
+        let puncher = Holepuncher::new(
+            &SocketPool::new("127.0.0.1".into()),
+            &rt,
+            true,
+            false,
+            FIREWALL_CONSISTENT,
+            punch_events_tx,
+        )
+        .await
+        .unwrap();
         let timer = tokio::spawn(tokio::time::sleep(Duration::from_secs(10)));
         let timer_watch = timer.abort_handle();
-        let (punch_done, punch_task) = oneshot::channel();
+        let (punch_done, punch_done_rx) = oneshot::channel();
         let entry = InFlightHolepunch {
             remote_pk: client_keys.public_key,
             attempt: 0,
@@ -3439,6 +3466,7 @@ mod tests {
             payload: SecurePayload::new(noise_result.holepunch_secret),
             puncher: None,
             puncher_done: Some(punch_done),
+            punch_task: Some(spawn_punch(puncher, punch_done_rx)),
             udx_stream: server_stream,
             udx_socket: server_socket,
             noise_result,
@@ -3446,7 +3474,7 @@ mod tests {
             abort_task: Some(timer),
             local_punch_addrs: vec![],
         };
-        LandedPunch { entry, client_stream, timer: timer_watch, _punch_task: punch_task, rt }
+        LandedPunch { entry, client_stream, timer: timer_watch, punch_events, rt }
     }
 
     /// A staged holepunch the swarm gives up as it shuts down is closed as
@@ -3456,12 +3484,28 @@ mod tests {
     async fn shutdown_destroys_a_landed_punch_for_its_client_and_stops_its_timer() {
         let punch = landed_punch().await;
 
-        close_holepunches(HashMap::from([(0, punch.entry)]));
+        close_holepunches(HashMap::from([(0, punch.entry)])).await;
 
         tokio::time::timeout(Duration::from_secs(5), punch.client_stream.handle().closed())
             .await
             .expect("the client's stream is still open 5 s after the swarm shut down");
         assert!(punch.timer.is_finished(), "the holepunch's timer is still running");
+    }
+
+    /// The shutdown ends once a running punch has destroyed its puncher,
+    /// which holds its sockets and the node's randomized-punch slot until
+    /// then, as Node's `Server._clearAll` destroys the puncher before its
+    /// server has closed.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_running_punch_to_destroy_its_puncher() {
+        let mut punch = landed_punch().await;
+
+        close_holepunches(HashMap::from([(0, punch.entry)])).await;
+
+        assert!(
+            matches!(punch.punch_events.try_recv(), Ok(HolepunchEvent::Aborted)),
+            "the running punch's puncher was not destroyed when the shutdown finished"
+        );
     }
 
     /// The setup of a landed punch's connection that is closed before its
