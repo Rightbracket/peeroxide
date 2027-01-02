@@ -671,19 +671,25 @@ fn dial_log() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     LOG.get_or_init(|| {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
+        use tracing_subscriber::Layer;
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The printed output follows RUST_LOG; the recording takes the
+        // swarm's debug events whatever RUST_LOG says.
         let _ = tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer())
-            .with(DialLog(log.clone()))
+            .with(tracing_subscriber::fmt::layer().with_filter(tracing_subscriber::EnvFilter::from_default_env()))
+            .with(DialLog(log.clone()).with_filter(
+                tracing_subscriber::filter::Targets::new().with_target("peeroxide::swarm", tracing::Level::DEBUG),
+            ))
             .try_init();
         log
     })
     .clone()
 }
 
-/// A peer waiting in the dial queue that connects to the swarm itself, while
-/// its handshake closes an attempt to make room, is not dialled as well: the
-/// swarm ends up with the one connection it accepted.
+/// On a handshake that stages no puncher, a peer waiting in the dial queue
+/// that connects to the swarm itself, while its handshake closes an attempt to
+/// make room, is not dialled as well: the swarm ends up with the one
+/// connection it accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_peer_that_connects_in_is_not_dialled_as_well() {
     with_timeout("queued peer", 90, async {
@@ -756,6 +762,12 @@ async fn a_queued_peer_that_connects_in_is_not_dialled_as_well() {
         let peer_hex = hex::encode(&peer_pk[..4]);
         let (dialled, closed) = {
             let log = dial_log.lock().unwrap();
+            // The recording saw the handshake make room; an empty one would
+            // make the order below hold for nothing.
+            assert!(
+                log.iter().any(|l| l.contains("closing the oldest connection being set up to make room")),
+                "the swarm's events were not recorded: {log:?}"
+            );
             let first = |text: &str| log.iter().position(|l| l.contains(text) && l.contains(&peer_hex));
             (first("connecting to peer"), first("connection closed"))
         };
