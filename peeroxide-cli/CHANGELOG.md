@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7](https://github.com/Rightbracket/peeroxide/compare/peeroxide-cli-v0.3.6...peeroxide-cli-v0.3.7) - 2027-01-02
+
+### Fixed
+
+- *(cli)* let dd get recover a chunk that fails late
+- *(dht)* give up a dial between two random-class NATs, as Node does
+- *(cli)* let each cp recv lookup for the sender run to its end
+- *(dht)* commit announce and puts at once, as Node does, and fail when no node stored
+- *(deps)* update curve25519-dalek and serde_json for RustSec advisories
+
+### Other
+
+- *(cli)* stop the dd get JSON test timing out under full workspace runs
+- *(cli)* give the live dd round trip its own put and get limits
+
 ### Fixed
 
 - **`cp recv` no longer misses a sender whose lookup takes more than 5 seconds.** While it waited for a sender, `cp recv` left the topic and joined it again every 5 seconds, and the swarm connects to what a lookup found only once the lookup ends, so a lookup still running at 5 seconds was thrown away with what it found. On the public DHT a lookup takes about 4 to 8 seconds: 10 of 24 timed lookups took longer than 5, and when every lookup in a row did, the receiver gave up with `sender not found within <N>s timeout` although the sender was announced. `cp recv` now lets each lookup finish, and starts the next once it has ended and at least 5 seconds have passed since it began.

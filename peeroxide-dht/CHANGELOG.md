@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/Rightbracket/peeroxide/compare/peeroxide-dht-v1.8.3...peeroxide-dht-v2.0.0) - 2027-01-02
+
+### Added
+
+- *(dht)* send a SecretStream keep-alive after 5 s of silence, as Node does
+
+### Fixed
+
+- *(dht)* give run_server's held rounds a share per handshake and host
+- *(dht)* answer a copy of a relay handshake with the first reply
+- *(dht)* send a dial's handshake again when it gets no answer
+- *(dht)* send nothing for a handshake or round that gets no answer
+- *(dht)* give up a dial whose probe rounds leave a firewall unknown
+- *(dht)* sample the dialer's own address from each probe reply, as Node does
+- *(dht)* stage run_server's punchers beside its request loop
+- *(dht)* give up a dial between two random-class NATs, as Node does
+- *(dht)* limit run_server's running punches per host
+- *(dht)* answer run_server's relayed requests in MODE_FROM_SERVER
+- *(dht)* end a dial whose final holepunch reply is unusable
+- *(dht)* close the oldest staged puncher when run_server's puncher cap is full
+- *(dht)* commit announce and puts at once, as Node does, and fail when no node stored
+- *(dht)* keep one puncher per run_server handshake and answer refused randomized punches try-later
+- *(dht)* bound what an unread protomux channel can queue
+- *(dht)* bound run_server's handshake state as Node's server does
+- *(dht)* limit randomized holepunches to one at a time per node
+- *(deps)* update curve25519-dalek and serde_json for RustSec advisories
+
+### Other
+
+- correct the frame-memory, relay-fallback and MAX_BATCH statements
+
 ### Security
 
 - **`peeroxide-dht` requires `curve25519-dalek` 4.1.4 or later** ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)), where it accepted any 4.x. Before 4.1.4, the crate's AVX-512 backend could compute a wrong result when it multiplied a point the remote chose, which `peeroxide-dht` does in the Noise handshake's key exchange and when verifying signatures against peer-supplied keys. That backend is built only by a nightly Rust compiler for x86_64, and used only on a CPU with AVX-512 IFMA and VL. A project that depends on `peeroxide-dht` gets the fixed version when it moves to this release, whatever its own `Cargo.lock` held.
