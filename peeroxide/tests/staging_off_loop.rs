@@ -429,10 +429,27 @@ async fn a_staging_that_is_running_is_not_closed_by_the_handshakes_after_it() {
                 tokio::spawn(async move { handshake_via(&client, server_pk, &addr).await })
             })
             .collect();
+        let mut answered_first = Vec::new();
         for (i, task) in first.into_iter().enumerate() {
             let staged = task.await?.map_err(|e| format!("handshake {i} was closed for a later one: {e}"))?;
             assert!(staged.hp_id.is_some(), "handshake {i} was answered with its puncher");
+            answered_first.push(staged);
         }
+        // The handshakes that waited must not have closed the punchers just
+        // staged for these clients: most of them still answer a round. The
+        // rounds go out together, since one for a closed puncher is not
+        // answered and its request waits out the DHT's timeout.
+        let probe = |i: usize| {
+            let net = &net;
+            let staged = &answered_first[i];
+            async move {
+                let id = staged.hp_id.ok_or("no holepunch offered")?;
+                R::Ok(net.probe(id, &staged.secure, 0).await?.is_some())
+            }
+        };
+        let (a, b, c, d) = tokio::join!(probe(0), probe(1), probe(2), probe(3));
+        let usable = [a?, b?, c?, d?].into_iter().filter(|answered| *answered).count();
+        assert!(usable >= places - 2, "only {usable} of {places} punchers staged are still usable");
         for (i, task) in later.into_iter().enumerate() {
             let staged = task.await?.map_err(|e| format!("the handshake that waited ({i}) got no answer: {e}"))?;
             assert!(staged.hp_id.is_some(), "the handshake that waited ({i}) was staged in its turn");
@@ -513,7 +530,7 @@ async fn a_dial_waits_for_a_running_staging_and_goes_ahead_when_it_ends_with_no_
         let log = event_log();
         let mut net = Net::start(2).await?;
         let mut peer_config = SwarmConfig::default();
-        peer_config.dht = local_dht(net.bootstrap.clone(), false);
+        peer_config.dht = local_dht(net.bootstrap.clone(), true);
         let (_, peer, _peer_conns) = spawn_swarm(peer_config).await?;
         let peer_keys = peer.key_pair().clone();
         let peer_pk = peer_keys.public_key;
@@ -557,6 +574,7 @@ async fn a_dial_waits_for_a_running_staging_and_goes_ahead_when_it_ends_with_no_
         })
         .await;
         assert!(woken.is_ok(), "the dial did not start within 1.5 s of the staging's end");
+        peer.destroy().await?;
         net.destroy().await
     })
     .await;

@@ -1829,6 +1829,15 @@ impl SwarmActor {
         }
     }
 
+    /// The punchers staged whose peers have not connected: the ones a new
+    /// handshake can close for room.
+    fn staged_unconnected_len(&self) -> usize {
+        self.connects
+            .values()
+            .filter(|entry| entry.puncher.is_some() && !self.connections.has(&entry.remote_pk))
+            .count()
+    }
+
     /// Close the inbound attempt made longest ago whose peer has not
     /// connected and whose closing makes room for a connection with `peer`,
     /// if any.
@@ -2483,10 +2492,23 @@ impl SwarmActor {
     /// closing other attempts, never a staging that is running: it is about
     /// to give its answer, and closing it for a newer one would leave every
     /// staging closed before it finished. A handshake that finds the room
-    /// held by stagings waits for one of them to end.
+    /// held by stagings waits for one of them to end. Nor is a puncher just
+    /// staged closed for it while as many stagings are running as there are
+    /// punchers staged: each of those stagings ends in a puncher of its own
+    /// that the next handshake would close in turn, so the clients answered
+    /// would find their punchers gone before they punch.
     async fn start_stagings(&mut self) {
         self.refuse_expired_stagings();
         while let Some(handshake) = self.staging.next_to_start() {
+            self.reap_inbound_setups();
+            let running = self.staging.running_len();
+            if self.slots_taken_excluding(None) >= self.config.max_peers
+                && running > 0
+                && running >= self.staged_unconnected_len()
+            {
+                self.staging.push_front(handshake);
+                return;
+            }
             if !self.make_room_keeping_stagings(None) {
                 if self.staging.running_len() > 0 {
                     self.staging.push_front(handshake);
