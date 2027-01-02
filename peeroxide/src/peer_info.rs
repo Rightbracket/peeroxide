@@ -119,12 +119,21 @@ impl PeerInfo {
         }
     }
 
-    /// Returns `true` if this peer is eligible for garbage collection.
+    /// Returns `true` if this peer is on no topic, and is not banned, queued,
+    /// joined by hand or waiting to be dialled again.
+    ///
+    /// The swarm leaves the topics out, as Node's `shouldGC` does: it forgets
+    /// a peer that is none of the rest, and is not connected or being
+    /// dialled, even while the peer is still on a topic.
     pub fn should_gc(&self) -> bool {
-        if self.banned || self.queued || self.explicit || self.waiting {
-            return false;
-        }
-        self.topics.is_empty()
+        self.is_unheld() && self.topics.is_empty()
+    }
+
+    /// Node's `PeerInfo.shouldGC`: not banned, queued, joined by hand or
+    /// waiting to be dialled again. The topics a peer was found on do not
+    /// hold it.
+    pub(crate) fn is_unheld(&self) -> bool {
+        !(self.banned || self.queued || self.explicit || self.waiting)
     }
 
     /// Returns `true` if this peer is in a retry-backoff waiting period.

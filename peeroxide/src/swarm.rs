@@ -1049,6 +1049,51 @@ struct ConnectAttemptResult {
 pub async fn spawn(
     config: SwarmConfig,
 ) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
+    let Built {
+        actor,
+        inbox,
+        handle,
+        conn_rx,
+        dht_join,
+        runtime,
+    } = build(config).await?;
+
+    // Keep the DHT runtime alive for the swarm's lifetime.
+    // We must await dht_join AFTER actor.run() (which calls dht.destroy()),
+    // so the DhtNode finishes closing its IO sockets before we drop the runtime.
+    let join = tokio::spawn(async move {
+        let destroy_reply = actor.run(inbox).await;
+        let _ = dht_join.await;
+        drop(runtime);
+        if let Some(reply_tx) = destroy_reply {
+            let _ = reply_tx.send(Ok(()));
+        }
+    });
+
+    Ok((join, handle, conn_rx))
+}
+
+/// A swarm's actor, built and not yet running, and what it runs with.
+struct Built {
+    actor: SwarmActor,
+    inbox: Inbox,
+    handle: SwarmHandle,
+    conn_rx: mpsc::Receiver<SwarmConnection>,
+    dht_join: JoinHandle<Result<(), HyperDhtError>>,
+    /// The runtime the DHT's sockets run on, which must outlive the DHT.
+    runtime: UdxRuntime,
+}
+
+/// What the actor's loop receives, besides the results of its own dials.
+struct Inbox {
+    cmd_rx: mpsc::Receiver<SwarmCommand>,
+    discovery_rx: mpsc::UnboundedReceiver<DiscoveryEvent>,
+    server_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    passive_hp_event_rx: mpsc::UnboundedReceiver<PassiveHolepunchEvent>,
+    slot_release_rx: mpsc::UnboundedReceiver<SlotRelease>,
+}
+
+async fn build(config: SwarmConfig) -> Result<Built, SwarmError> {
     let limits = config.connection_limits();
     let relay_control_limits = config.relay_control_limits();
     let key_pair = config.key_pair.unwrap_or_else(KeyPair::generate);
@@ -1134,26 +1179,24 @@ pub async fn spawn(
         ),
     };
 
-    // Keep the DHT runtime alive for the swarm's lifetime.
-    // We must await dht_join AFTER actor.run() (which calls dht.destroy()),
-    // so the DhtNode finishes closing its IO sockets before we drop the runtime.
-    let join = tokio::spawn(async move {
-        let destroy_reply = actor
-            .run(cmd_rx, discovery_event_rx, server_rx, passive_hp_event_rx, slot_release_rx)
-            .await;
-        let _ = dht_join.await;
-        drop(runtime);
-        if let Some(reply_tx) = destroy_reply {
-            let _ = reply_tx.send(Ok(()));
-        }
-    });
-
-    let handle = SwarmHandle {
-        cmd_tx,
-        dht: handle_dht,
-        key_pair: handle_key_pair,
-    };
-    Ok((join, handle, conn_rx))
+    Ok(Built {
+        actor,
+        inbox: Inbox {
+            cmd_rx,
+            discovery_rx: discovery_event_rx,
+            server_rx,
+            passive_hp_event_rx,
+            slot_release_rx,
+        },
+        handle: SwarmHandle {
+            cmd_tx,
+            dht: handle_dht,
+            key_pair: handle_key_pair,
+        },
+        conn_rx,
+        dht_join,
+        runtime,
+    })
 }
 
 // ── Actor ────────────────────────────────────────────────────────────────────
@@ -1162,14 +1205,14 @@ impl SwarmActor {
     /// Run until the swarm is destroyed or its last handle dropped, then shut
     /// it down. Returns the caller of the `destroy()` that ended it, if one
     /// did, to be answered once the swarm is gone.
-    async fn run(
-        mut self,
-        mut cmd_rx: mpsc::Receiver<SwarmCommand>,
-        mut discovery_rx: mpsc::UnboundedReceiver<DiscoveryEvent>,
-        mut server_rx: mpsc::UnboundedReceiver<ServerEvent>,
-        mut passive_hp_event_rx: mpsc::UnboundedReceiver<PassiveHolepunchEvent>,
-        mut slot_release_rx: mpsc::UnboundedReceiver<SlotRelease>,
-    ) -> Option<oneshot::Sender<Result<(), SwarmError>>> {
+    async fn run(mut self, inbox: Inbox) -> Option<oneshot::Sender<Result<(), SwarmError>>> {
+        let Inbox {
+            mut cmd_rx,
+            mut discovery_rx,
+            mut server_rx,
+            mut passive_hp_event_rx,
+            mut slot_release_rx,
+        } = inbox;
         let (connect_result_tx, mut connect_result_rx) =
             mpsc::unbounded_channel::<ConnectAttemptResult>();
         self.connect_result_tx = Some(connect_result_tx.clone());
@@ -1348,8 +1391,28 @@ impl SwarmActor {
             if let Some(cancel) = state.cancel_tx {
                 let _ = cancel.send(());
             }
-            for peer in self.peers.values_mut() {
+            let mut unneeded = HashSet::new();
+            for (pk, peer) in &mut self.peers {
+                let was_on = peer.topics.contains(&topic);
                 peer.topics.retain(|t| *t != topic);
+                if was_on && peer.topics.is_empty() && !peer.explicit {
+                    unneeded.insert(*pk);
+                }
+            }
+            // A peer on no topic still joined, and not joined by hand, is not
+            // dialled again, so it leaves the queue and its retry now, not
+            // when the queue is next looked at or the retry is due, and is
+            // forgotten unless a dial or connection still holds it.
+            if !unneeded.is_empty() {
+                self.queue.retain(|pk| !unneeded.contains(pk));
+                for pk in &unneeded {
+                    if let Some(info) = self.peers.get_mut(pk) {
+                        info.queued = false;
+                        info.set_waiting(false);
+                    }
+                    self.retry_tokens.remove(pk);
+                    self.maybe_forget(pk);
+                }
             }
 
             if state.is_server && self.server_registered {
@@ -1427,15 +1490,17 @@ impl SwarmActor {
         self.attempt_connections(connect_result_tx);
     }
 
-    /// Forget a peer the swarm has no more use for: on no topic, not joined
-    /// by hand, and not connected, dialled, queued or waiting to be, as
-    /// Node's `_maybeDeletePeer`.
+    /// Forget a peer the swarm has no more use for: not joined by hand, and
+    /// not connected, dialled, queued or waiting to be, as Node's
+    /// `_maybeDeletePeer`. The topics it was found on do not keep it, as they
+    /// do not in Node: on a topic still joined, the topic's next lookup finds
+    /// it again.
     fn maybe_forget(&mut self, public_key: &[u8; 32]) {
         let connected = self.connections.has(public_key);
         if self
             .peers
             .get(public_key)
-            .is_some_and(|info| info.should_gc() && !info.connecting && !connected)
+            .is_some_and(|info| info.is_unheld() && !info.connecting && !connected)
         {
             self.peers.remove(public_key);
         }
@@ -3153,6 +3218,129 @@ mod tests {
         assert_eq!(picks(&|pk| pk[0] >= 2 && pk[0] != 3), HashSet::from([2, 4]));
         assert_eq!(picks(&|pk| pk[0] == 5), HashSet::from([5]));
         assert_eq!(picks(&|_| false), HashSet::new());
+    }
+
+    /// Hand `actor` the result of its dial of `pk`, which fails: no one holds
+    /// `pk`, and the swarm's DHT has no other nodes.
+    async fn fail_dial(
+        actor: &mut SwarmActor,
+        results: &mut mpsc::UnboundedReceiver<ConnectAttemptResult>,
+        result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+        pk: [u8; 32],
+    ) {
+        let result = tokio::time::timeout(Duration::from_secs(30), results.recv())
+            .await
+            .expect("no dial result")
+            .expect("dial results closed");
+        assert_eq!(result.public_key, pk);
+        assert!(result.result.is_err(), "a dial of a key no one holds connected");
+        actor.handle_connect_result(result, result_tx);
+    }
+
+    fn found(
+        actor: &mut SwarmActor,
+        result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+        public_key: [u8; 32],
+        topic: [u8; 32],
+    ) {
+        let join = actor.topics[&topic].join;
+        actor.handle_discovery_event(
+            DiscoveryEvent::PeerFound {
+                public_key,
+                relay_addresses: Vec::new(),
+                topic,
+                join,
+            },
+            result_tx,
+        );
+    }
+
+    /// Node's `PeerInfo.shouldGC` leaves topics out: its swarm forgets a peer
+    /// found on a topic after its fourth failed dial, the topic still joined,
+    /// and finds it again at the topic's next lookup.
+    #[tokio::test]
+    async fn a_topic_peer_is_forgotten_after_its_fourth_failed_dial() {
+        let mut built = build(SwarmConfig::default()).await.unwrap();
+        let actor = &mut built.actor;
+        let (result_tx, mut results) = mpsc::unbounded_channel();
+        let topic = [0x5a; 32];
+        actor.do_join(topic, false, true).unwrap();
+        let join = actor.topics[&topic].join;
+        let pk = KeyPair::generate().public_key;
+
+        found(actor, &result_tx, pk, topic);
+        actor.handle_discovery_event(DiscoveryEvent::RefreshComplete { topic, join }, &result_tx);
+        for failed in 1..=3 {
+            fail_dial(actor, &mut results, &result_tx, pk).await;
+            let info = &actor.peers[&pk];
+            assert!(
+                info.is_waiting(),
+                "not kept for its retry after {failed} failed dials"
+            );
+            // The retry's wait is not waited out: its event is handed over.
+            let token = actor.retry_tokens[&pk];
+            actor.handle_discovery_event(
+                DiscoveryEvent::RetryDue {
+                    public_key: pk,
+                    token,
+                },
+                &result_tx,
+            );
+        }
+        fail_dial(actor, &mut results, &result_tx, pk).await;
+
+        assert!(actor.topics.contains_key(&topic));
+        assert!(
+            !actor.peers.contains_key(&pk),
+            "kept after its fourth failed dial"
+        );
+        assert!(!actor.queue.contains(&pk));
+        assert!(!actor.retry_tokens.contains_key(&pk));
+        built.actor.dht.destroy().await.unwrap();
+    }
+
+    /// A peer found on no topic still joined, and not joined by hand, is not
+    /// dialled again, so leaving a topic lets go of the peers found only on
+    /// it: out of the dial queue and their retries, and forgotten.
+    #[tokio::test]
+    async fn leaving_a_topic_lets_go_of_the_peers_found_only_on_it() {
+        let mut built = build(SwarmConfig::default()).await.unwrap();
+        let actor = &mut built.actor;
+        let (result_tx, mut results) = mpsc::unbounded_channel();
+        let (left, kept) = ([0x11; 32], [0x22; 32]);
+        actor.do_join(left, false, true).unwrap();
+        actor.do_join(kept, false, true).unwrap();
+        let [by_hand, waiting, queued, on_both] = [(); 4].map(|_| KeyPair::generate().public_key);
+
+        // Joined by hand, and found on the topic while it waits for a retry.
+        actor.do_join_peer(by_hand, &result_tx);
+        fail_dial(actor, &mut results, &result_tx, by_hand).await;
+        found(actor, &result_tx, by_hand, left);
+        // Waiting for a retry after a failed dial.
+        found(actor, &result_tx, waiting, left);
+        actor.attempt_connections(&result_tx);
+        fail_dial(actor, &mut results, &result_tx, waiting).await;
+        assert!(actor.peers[&waiting].is_waiting());
+        // Queued: no lookup of theirs has completed.
+        found(actor, &result_tx, queued, left);
+        found(actor, &result_tx, on_both, left);
+        found(actor, &result_tx, on_both, kept);
+        assert!(actor.queue.contains(&queued) && actor.queue.contains(&on_both));
+
+        actor.do_leave(left).unwrap();
+
+        assert!(
+            !actor.peers.contains_key(&waiting),
+            "a peer waiting for a retry is kept"
+        );
+        assert!(!actor.retry_tokens.contains_key(&waiting));
+        assert!(!actor.peers.contains_key(&queued), "a queued peer is kept");
+        assert!(!actor.queue.contains(&queued));
+        assert_eq!(actor.peers[&on_both].topics, vec![kept]);
+        assert!(actor.queue.contains(&on_both));
+        assert!(actor.peers[&by_hand].explicit);
+        assert!(actor.retry_tokens.contains_key(&by_hand));
+        built.actor.dht.destroy().await.unwrap();
     }
 
     #[test]
