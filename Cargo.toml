@@ -14,7 +14,7 @@ rust-version = "1.85"
 repository = "https://github.com/Rightbracket/peeroxide"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.41", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"

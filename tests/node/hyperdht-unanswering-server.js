@@ -19,8 +19,9 @@
  *     "publicKey": "<hex>" }
  *   { "event": "handshake", "noise": "<sha256 of the client's Noise
  *     message>", "at": <ms since the first handshake>, "relayed": <bool>,
- *     "answered": <bool> } for each handshake the server reads, relayed
- *     when a node passed it on
+ *     "via": <port>, "answered": <bool> } for each handshake the server
+ *     reads, relayed when a node passed it on, via the port of the node that
+ *     passed it on, or of the client when none did
  *   { "event": "connection", "remotePublicKey": "<hex>" } for each
  *     connection, on which the server writes "hello from node"
  *
@@ -74,6 +75,7 @@ async function main () {
       noise: crypto.createHash('sha256').update(hs.noise).digest('hex'),
       at: now - first,
       relayed: !!hs.peerAddress,
+      via: req.from.port,
       answered
     })
     return answered ? onpeerhandshake(hs, req) : null

@@ -135,7 +135,7 @@ Passing result: wire encoding matches Node.js `dht-rpc`, Rust node bootstraps ag
 | Wildcard first node | `cargo test -p peeroxide-dht --test wildcard_bootstrap` | Integration | 6 |
 | Bootstrap fallback | `cargo test -p peeroxide-dht --test bootstrap_fallback` | Integration | 1 |
 | Stalled stream setup | `cargo test -p peeroxide-dht --test stalled_stream_setup` | Integration | 1 |
-| Handshake resend | `cargo test -p peeroxide-dht --test handshake_retry` | Live | 2 |
+| Handshake resend and relays at once | `cargo test -p peeroxide-dht --test handshake_retry` | Live | 6 |
 
 **Fixtures**: `tests/interop/hyperdht-fixtures.json`
 **Generator**: `node tests/node/generate-hyperdht-golden.js`
@@ -146,7 +146,7 @@ Passing result: HyperDHT message encoding matches Node.js `hyperdht`, cross-lang
 - `wildcard_bootstrap`: the first persistent node of a DHT, bound to a wildcard host with nothing to bootstrap from, can't learn its node id alone (#55). Covers `public_host`, learning the id from later replies, and rejecting an invalid public host.
 - `bootstrap_fallback`: a node that reached no bootstrap node at start fills its routing table once one is reachable, as Node's `Query._open` does (#56).
 - `stalled_stream_setup`: a connect to a peer that answers the handshake but never completes the stream setup fails within the 20 s setup deadline.
-- `handshake_retry`: a dial to a Node.js `hyperdht` server that leaves the first handshake it reads unanswered, as a server shedding load does, sends the same handshake again within 3 s (Node's client waits 1 s), and connects; once straight to the server with `connect_to`, and once through a testnet node holding the server's announce with `connect`.
+- `handshake_retry`: a dial to a Node.js `hyperdht` server that leaves the first handshakes it reads unanswered, as a server shedding load does, sends the same handshake again within 3 s (Node's client waits 1 s), and connects; once straight to the server with `connect_to`, and once through the testnet nodes holding the server's announce with `connect`. As Node's `findAndConnect`, the dial sends one handshake through both of those nodes at once and sends neither any more once one has answered; through two nodes whose server answers nothing it gives up in under 6 s (about 4 s, as Node's client), each passing the one message on four times; given a relay that never answers, it looks the server up beside it and connects in under 3 s; and a given relay's made-up reply, which does not read, leaves the dial to read the server's own reply to the same handshake.
 
 ### Encrypted Connections
 

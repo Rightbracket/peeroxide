@@ -329,6 +329,7 @@ enum DhtCommand {
         host: String,
         port: u16,
         reply_tx: oneshot::Sender<Result<ResponseData, DhtError>>,
+        ends_on_drop: bool,
     },
     Relay {
         command: u64,
@@ -377,13 +378,19 @@ enum DhtCommand {
         socket: UdxSocket,
         reply_tx: oneshot::Sender<Result<PingResponse, DhtError>>,
     },
+    /// A request made to end on drop lost its caller.
+    CancelAbandoned,
 }
 
 // ── Standalone (non-query) inflight tracking ──────────────────────────────────
 
 enum StandaloneRequest {
     Ping(oneshot::Sender<Result<PingResponse, DhtError>>),
-    UserRequest(oneshot::Sender<Result<ResponseData, DhtError>>),
+    UserRequest {
+        reply_tx: oneshot::Sender<Result<ResponseData, DhtError>>,
+        /// Whether the request ends once nobody waits for its answer.
+        ends_on_drop: bool,
+    },
     Reping {
         new_node: Node,
         old_node_id: NodeId,
@@ -402,6 +409,26 @@ struct DeferredReply {
     target: Option<NodeId>,
     error: u64,
     value: Option<Vec<u8>>,
+}
+
+/// The answer a request made to end on drop waits for. Dropped before the
+/// answer comes, it tells the node at once, as dht-rpc's `Request.destroy`
+/// ends a request the moment it is called.
+struct EndingRequest {
+    reply_rx: oneshot::Receiver<Result<ResponseData, DhtError>>,
+    /// Taken once the answer came.
+    cmd_tx: Option<mpsc::UnboundedSender<DhtCommand>>,
+}
+
+impl Drop for EndingRequest {
+    fn drop(&mut self) {
+        if let Some(cmd_tx) = self.cmd_tx.take() {
+            // Closed before the node is told, so that the node finds the
+            // request abandoned when it reads the command.
+            self.reply_rx.close();
+            let _ = cmd_tx.send(DhtCommand::CancelAbandoned);
+        }
+    }
 }
 
 // ── DhtHandle (user-facing, Send + Sync + Clone) ──────────────────────────────
@@ -554,6 +581,29 @@ impl DhtHandle {
         host: &str,
         port: u16,
     ) -> Result<ResponseData, DhtError> {
+        self.send_request(params, host, port, false).await
+    }
+
+    /// [`Self::request`], except that the request ends as soon as the
+    /// returned future is dropped, as dht-rpc's `Request.destroy` ends one:
+    /// it is not sent, or sent again, and a reply that still comes for it
+    /// is not read.
+    pub(crate) async fn request_ending_on_drop(
+        &self,
+        params: UserRequestParams,
+        host: &str,
+        port: u16,
+    ) -> Result<ResponseData, DhtError> {
+        self.send_request(params, host, port, true).await
+    }
+
+    async fn send_request(
+        &self,
+        params: UserRequestParams,
+        host: &str,
+        port: u16,
+        ends_on_drop: bool,
+    ) -> Result<ResponseData, DhtError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(DhtCommand::Request {
@@ -561,9 +611,19 @@ impl DhtHandle {
                 host: host.to_string(),
                 port,
                 reply_tx: tx,
+                ends_on_drop,
             })
             .map_err(|_| DhtError::ChannelClosed)?;
-        rx.await.map_err(|_| DhtError::ChannelClosed)?
+        if !ends_on_drop {
+            return rx.await.map_err(|_| DhtError::ChannelClosed)?;
+        }
+        let mut waiting = EndingRequest {
+            reply_rx: rx,
+            cmd_tx: Some(self.cmd_tx.clone()),
+        };
+        let reply = (&mut waiting.reply_rx).await;
+        waiting.cmd_tx = None;
+        reply.map_err(|_| DhtError::ChannelClosed)?
     }
 
     /// Fire-and-forget relay send (no response tracking).
@@ -809,11 +869,16 @@ impl DhtNode {
                     self.handle_io_event(event, on_listen_socket);
                 },
 
+                // The command that reports a dropped request can wait
+                // behind these two arms, so each sweeps first, before it
+                // sends anything.
                 _ = drain_interval.tick() => {
+                    self.cancel_abandoned_requests();
                     self.io.drain();
                 },
 
                 _ = tokio::time::sleep_until(timeout_at) => {
+                    self.cancel_abandoned_requests();
                     let timeouts = self.io.check_timeouts();
                     for evt in timeouts {
                         self.handle_timeout(evt);
@@ -1310,7 +1375,7 @@ impl DhtNode {
                     closer_nodes: resp.closer_nodes,
                 }));
             }
-            StandaloneRequest::UserRequest(reply_tx) => {
+            StandaloneRequest::UserRequest { reply_tx, .. } => {
                 let _ = reply_tx.send(Ok(resp));
             }
             StandaloneRequest::Reping {
@@ -1385,12 +1450,34 @@ impl DhtNode {
         }
     }
 
+    /// Stop the requests made to end on drop whose caller no longer waits
+    /// for the answer: none is sent, or sent again, and a reply that still
+    /// comes for one is not read. Node ends a connect's other handshake
+    /// requests this way once one is answered, with its session's `destroy`.
+    fn cancel_abandoned_requests(&mut self) {
+        let abandoned: Vec<u16> = self
+            .standalone_tids
+            .iter()
+            .filter_map(|(tid, request)| match request {
+                StandaloneRequest::UserRequest {
+                    reply_tx,
+                    ends_on_drop: true,
+                } if reply_tx.is_closed() => Some(*tid),
+                _ => None,
+            })
+            .collect();
+        for tid in abandoned {
+            self.standalone_tids.remove(&tid);
+            self.io.cancel_request(tid);
+        }
+    }
+
     fn handle_standalone_timeout(&mut self, standalone: StandaloneRequest) {
         match standalone {
             StandaloneRequest::Ping(reply_tx) => {
                 let _ = reply_tx.send(Err(DhtError::RequestFailed("timeout".into())));
             }
-            StandaloneRequest::UserRequest(reply_tx) => {
+            StandaloneRequest::UserRequest { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(DhtError::RequestFailed("timeout".into())));
             }
             StandaloneRequest::Reping {
@@ -1598,7 +1685,8 @@ impl DhtNode {
                 host,
                 port,
                 reply_tx,
-            } => {
+                ends_on_drop,
+            } if !(ends_on_drop && reply_tx.is_closed()) => {
                 let rparams = RequestParams {
                     to: Ipv4Peer { host, port },
                     token: params.token,
@@ -1610,12 +1698,19 @@ impl DhtNode {
                     retries: params.retries,
                 };
                 if let Some(tid) = self.io.create_request(rparams) {
-                    self.standalone_tids
-                        .insert(tid, StandaloneRequest::UserRequest(reply_tx));
+                    self.standalone_tids.insert(
+                        tid,
+                        StandaloneRequest::UserRequest {
+                            reply_tx,
+                            ends_on_drop,
+                        },
+                    );
                 } else {
                     let _ = reply_tx.send(Err(DhtError::Destroyed));
                 }
             }
+
+            DhtCommand::Request { .. } => {}
 
             DhtCommand::Relay {
                 command,
@@ -1650,6 +1745,8 @@ impl DhtNode {
                     .unwrap_or(0);
                 let _ = reply_tx.send(size);
             }
+
+            DhtCommand::CancelAbandoned => self.cancel_abandoned_requests(),
 
             DhtCommand::Destroy { reply_tx } => {
                 self.destroyed = true;
@@ -2265,6 +2362,272 @@ mod tests {
             firewall,
             crate::hyperdht_messages::FIREWALL_OPEN,
             "unfirewalled node should report FIREWALL_OPEN immediately"
+        );
+
+        let _ = handle.destroy().await;
+    }
+
+    /// A request made to end on drop, to a node that never answers, is not
+    /// sent again once its caller drops it: the node reads nothing in the
+    /// 1.5 s after the first copy, past the first resend, 1 s after it.
+    #[tokio::test]
+    async fn a_request_ending_on_drop_is_not_sent_again_once_dropped() {
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let (_task, handle) = spawn(&runtime, lone_node_config()).await.expect("spawn");
+        let (silent, port) = silent_node().await;
+        let params = UserRequestParams {
+            token: None,
+            command: crate::hyperdht_messages::PEER_HANDSHAKE,
+            target: None,
+            value: Some(vec![1, 2, 3]),
+            timeout_ms: None,
+            retries: None,
+        };
+        let dht = handle.clone();
+        let request = tokio::spawn(async move {
+            dht.request_ending_on_drop(params, "127.0.0.1", port).await
+        });
+
+        let mut buf = [0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut buf))
+            .await
+            .expect("the request is sent")
+            .expect("the silent node reads it");
+        request.abort();
+        let resent =
+            tokio::time::timeout(Duration::from_millis(1_500), silent.recv_from(&mut buf)).await;
+        assert!(resent.is_err(), "the request was sent again after its caller dropped it");
+
+        let _ = handle.destroy().await;
+    }
+
+    async fn silent_node() -> (tokio::net::UdpSocket, u16) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("silent node");
+        let port = socket.local_addr().expect("silent node address").port();
+        (socket, port)
+    }
+
+    fn lone_node_config() -> DhtConfig {
+        DhtConfig {
+            bootstrap: vec![],
+            host: "127.0.0.1".into(),
+            firewalled: false,
+            ephemeral: Some(true),
+            ..DhtConfig::default()
+        }
+    }
+
+    /// A request that, once sent, is neither timed out nor sent again while
+    /// a test runs.
+    fn unanswered_request(value: u8) -> UserRequestParams {
+        UserRequestParams {
+            token: None,
+            command: crate::hyperdht_messages::PEER_HANDSHAKE,
+            target: None,
+            value: Some(vec![value]),
+            timeout_ms: Some(30_000),
+            retries: Some(0),
+        }
+    }
+
+    /// Poll `future` once, as a caller that starts a request and later
+    /// drops it does.
+    async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::pin::Pin::new(&mut *future).poll(cx) {
+                std::task::Poll::Ready(output) => Some(output),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
+    }
+
+    /// A node whose congestion window is full for 2 s once this returns.
+    /// With room for one request a quarter (750 ms, the drain interval), the
+    /// first request goes out at once and the second in the next quarter;
+    /// with both counted, the window stays full until the first's quarter is
+    /// cleared, three drains (2.25 s) after the second went out.
+    async fn node_with_a_full_window(
+        runtime: &libudx::UdxRuntime,
+    ) -> (DhtHandle, tokio::net::UdpSocket) {
+        let cfg = DhtConfig {
+            max_window: 1,
+            ..lone_node_config()
+        };
+        let (_task, handle) = spawn(runtime, cfg).await.expect("spawn");
+        let (first, port) = silent_node().await;
+        let mut buf = [0u8; 2048];
+        for value in [1, 2] {
+            let dht = handle.clone();
+            tokio::spawn(async move {
+                dht.request(unanswered_request(value), "127.0.0.1", port)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), first.recv_from(&mut buf))
+                .await
+                .expect("the request is sent")
+                .expect("the silent node reads it");
+        }
+        (handle, first)
+    }
+
+    /// A request made to end on drop that waits for room in the congestion
+    /// window is never sent once its caller drops it: the window has room
+    /// 2.25 s after it filled, and the node sends nothing in the 3 s after
+    /// the drop.
+    #[tokio::test]
+    async fn a_dropped_request_waiting_for_room_is_never_sent() {
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let (handle, _first) = node_with_a_full_window(&runtime).await;
+        let (silent, port) = silent_node().await;
+        let mut waiting =
+            Box::pin(handle.request_ending_on_drop(unanswered_request(3), "127.0.0.1", port));
+        assert!(poll_once(&mut waiting).await.is_none());
+        handle
+            .table_size()
+            .await
+            .expect("the node read the request");
+        drop(waiting);
+
+        let mut buf = [0u8; 2048];
+        let sent = tokio::time::timeout(Duration::from_secs(3), silent.recv_from(&mut buf)).await;
+        assert!(
+            sent.is_err(),
+            "the request was sent after its caller dropped it"
+        );
+
+        let _ = handle.destroy().await;
+    }
+
+    /// Dropping a request that waits for room leaves the congestion window
+    /// as full as it was: the next request waits for room too, and is not
+    /// sent in the second after it is made.
+    #[tokio::test]
+    async fn a_dropped_request_waiting_for_room_frees_no_room() {
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let (handle, first) = node_with_a_full_window(&runtime).await;
+        let (_, dropped_port) = silent_node().await;
+        let mut waiting = Box::pin(handle.request_ending_on_drop(
+            unanswered_request(3),
+            "127.0.0.1",
+            dropped_port,
+        ));
+        assert!(poll_once(&mut waiting).await.is_none());
+        handle
+            .table_size()
+            .await
+            .expect("the node read the request");
+        drop(waiting);
+        handle.table_size().await.expect("the node read the drop");
+
+        let dht = handle.clone();
+        let port = first.local_addr().expect("silent node address").port();
+        tokio::spawn(async move { dht.request(unanswered_request(4), "127.0.0.1", port).await });
+        let mut buf = [0u8; 2048];
+        let sent = tokio::time::timeout(Duration::from_secs(1), first.recv_from(&mut buf)).await;
+        assert!(
+            sent.is_err(),
+            "the dropped request left room in the full window"
+        );
+
+        let _ = handle.destroy().await;
+    }
+
+    /// A request made to end on drop whose caller left before the node read
+    /// it is never sent.
+    #[tokio::test]
+    async fn a_request_dropped_before_the_node_reads_it_is_never_sent() {
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let (_task, handle) = spawn(&runtime, lone_node_config()).await.expect("spawn");
+        let (silent, port) = silent_node().await;
+        let mut waiting =
+            Box::pin(handle.request_ending_on_drop(unanswered_request(1), "127.0.0.1", port));
+        assert!(poll_once(&mut waiting).await.is_none());
+        drop(waiting);
+        handle
+            .table_size()
+            .await
+            .expect("the node read the request");
+
+        let mut buf = [0u8; 2048];
+        let sent =
+            tokio::time::timeout(Duration::from_millis(1_500), silent.recv_from(&mut buf)).await;
+        assert!(
+            sent.is_err(),
+            "the request was sent after its caller dropped it"
+        );
+
+        let _ = handle.destroy().await;
+    }
+
+    /// A reply that comes after the caller dropped a request made to end on
+    /// drop is not read: the node that sends it, which joins the routing
+    /// table once a reply from it is read, is not in the table.
+    #[tokio::test]
+    async fn a_reply_after_the_caller_dropped_the_request_is_not_read() {
+        use crate::messages::{
+            Message, Request, Response, decode_message, encode_request_to_bytes,
+            encode_response_to_bytes,
+        };
+
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let (_task, handle) = spawn(&runtime, lone_node_config()).await.expect("spawn");
+        let (responder, port) = silent_node().await;
+        let mut waiting =
+            Box::pin(handle.request_ending_on_drop(unanswered_request(1), "127.0.0.1", port));
+        assert!(poll_once(&mut waiting).await.is_none());
+        let mut buf = [0u8; 2048];
+        let (len, node) =
+            tokio::time::timeout(Duration::from_secs(5), responder.recv_from(&mut buf))
+                .await
+                .expect("the request is sent")
+                .expect("the responder reads it");
+        let Ok(Message::Request(request)) = decode_message(&buf[..len]) else {
+            panic!("the node sent something other than a request");
+        };
+        drop(waiting);
+        handle.table_size().await.expect("the node read the drop");
+
+        let node_addr = Ipv4Peer {
+            host: node.ip().to_string(),
+            port: node.port(),
+        };
+        let reply = Response {
+            tid: request.tid,
+            to: node_addr.clone(),
+            id: Some(crate::peer::peer_id("127.0.0.1", port)),
+            token: None,
+            closer_nodes: vec![],
+            error: 0,
+            value: None,
+        };
+        let reply = encode_response_to_bytes(&reply).expect("reply");
+        responder.send_to(&reply, node).await.expect("reply sent");
+        // The node reads what reaches it in order, so once it answers this
+        // ping it has read the reply.
+        let ping = Request {
+            tid: request.tid.wrapping_add(1),
+            to: node_addr,
+            id: None,
+            token: None,
+            internal: true,
+            command: CMD_PING,
+            target: None,
+            value: None,
+        };
+        let ping = encode_request_to_bytes(&ping).expect("ping");
+        responder.send_to(&ping, node).await.expect("ping sent");
+        tokio::time::timeout(Duration::from_secs(5), responder.recv_from(&mut buf))
+            .await
+            .expect("the node answers the ping")
+            .expect("the responder reads the answer");
+
+        let table = handle.table_size().await.expect("table size");
+        assert_eq!(
+            table, 0,
+            "the node read a reply to a request its caller dropped"
         );
 
         let _ = handle.destroy().await;
