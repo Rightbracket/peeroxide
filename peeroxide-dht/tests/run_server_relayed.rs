@@ -449,10 +449,9 @@ async fn a_request_the_server_does_not_answer_gets_no_response() {
 
 /// A request the router drops, as one with no value or whose value does not
 /// decode, or a relayed round for a server the node does not run, gets no
-/// response, not
-/// the unknown-command error it got before, as Node's router sends none. A
-/// client's handshake for a target the node has no route to is still
-/// answered, with the nodes closer to it, as in Node.
+/// response, as Node's router sends none. A client's handshake for a target
+/// the node has no route to is still answered, with the nodes closer to it,
+/// as in Node.
 #[tokio::test]
 async fn a_request_the_router_drops_gets_no_response() {
     within_30_s(async {
@@ -557,7 +556,7 @@ fn server_requests(
 
 /// A server that drops a request without answering it, as one does when it
 /// stops with requests unread, leaves it with no response, as Node's router
-/// does when its server fails, not the error it was answered with before.
+/// does when its server fails.
 #[tokio::test]
 async fn a_request_the_server_drops_unanswered_gets_no_response() {
     within_30_s(async {
