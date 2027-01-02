@@ -37,6 +37,10 @@
  * `docker compose down` once the peer containers finish.
  *
  * Usage: node dht-node.js <port> [bootstrap-host:port ...]
+ *
+ * Port 0 takes a free port, which the ready line names. peeroxide-dht's
+ * run_server_relayed test starts one that way, with no bootstrap, as a
+ * relay on loopback, and kills it when the test ends.
  */
 
 'use strict'
