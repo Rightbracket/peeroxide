@@ -84,10 +84,43 @@ const MAX_CONCURRENT_STAGINGS: usize = 16;
 /// Refusing is cheaper than holding a request whose client has given up.
 const MAX_QUEUED_STAGINGS: usize = 256;
 
-/// How long a handshake waits for a place to stage in. A request that
-/// waited this long has most likely been given up on by its client, so it is
-/// answered with no reply rather than staged.
-const STAGING_QUEUE_MAX_WAIT: Duration = Duration::from_secs(5);
+/// How long a handshake waits for a place to stage in. A DHT client gives a
+/// request 4 s, and a staging that starts at the end of the wait samples for
+/// up to 2 s more, so a request that waited longer is answered with no reply
+/// rather than staged for a client that has given up.
+const STAGING_QUEUE_MAX_WAIT: Duration = Duration::from_secs(2);
+
+/// Unread server events at which the swarm stops taking up new handshakes,
+/// and rounds for sessions it has not staged, answering them with no reply
+/// before it decrypts anything or waits on the DHT node. An event costs a
+/// parked reply task from the moment the DHT node queues it, so the backlog
+/// must not grow with the requests that arrive.
+const SHED_NEW_REQUESTS_AT: usize = 1024;
+
+/// Unread server events at which every further one is dropped unread.
+const SHED_ALL_REQUESTS_AT: usize = 4096;
+
+/// What the swarm does with the next server event, by how many are unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shed {
+    Nothing,
+    /// New handshakes, and rounds for sessions not staged, get no reply.
+    NewRequests,
+    /// The event is dropped unread.
+    Everything,
+}
+
+impl Shed {
+    fn at(backlog: usize) -> Self {
+        if backlog >= SHED_ALL_REQUESTS_AT {
+            Self::Everything
+        } else if backlog >= SHED_NEW_REQUESTS_AT {
+            Self::NewRequests
+        } else {
+            Self::Nothing
+        }
+    }
+}
 
 /// How long one staging has: its pings time out after 2 s, so this only
 /// frees a place held by a socket that will not bind.
@@ -1301,7 +1334,8 @@ impl SwarmActor {
                 }
                 event = server_rx.recv() => {
                     if let Some(event) = event {
-                        self.handle_server_event(event).await;
+                        let backlog = server_rx.len();
+                        self.handle_server_event(event, backlog).await;
                         self.start_stagings().await;
                         // A handshake or round that closed an attempt, or
                         // ended one, may have left a slot no one took.
@@ -1313,6 +1347,7 @@ impl SwarmActor {
                 result = connect_result_rx.recv() => {
                     if let Some(result) = result {
                         self.handle_connect_result(result, &connect_result_tx);
+                        self.start_stagings().await;
                     }
                 }
                 // A connection was dropped, or a server-side one failed before
@@ -1320,13 +1355,14 @@ impl SwarmActor {
                 released = slot_release_rx.recv() => {
                     if let Some(released) = released {
                         self.handle_slot_released(released, &connect_result_tx);
+                        self.start_stagings().await;
                     }
                 }
                 event = passive_hp_event_rx.recv() => {
                     if let Some(event) = event {
                         self.handle_passive_holepunch_event(event).await;
-                        // A staged holepunch given up frees its slot, and a
-                        // handshake waiting to stage may take it.
+                        // A staged holepunch given up frees its slot, which a
+                        // handshake waiting for room to stage may take.
                         self.start_stagings().await;
                         self.attempt_connections(&connect_result_tx);
                     }
@@ -1335,9 +1371,9 @@ impl SwarmActor {
                     if let Some(done) = done {
                         self.handle_staging_done(done).await;
                         self.start_stagings().await;
-                        if std::mem::take(&mut self.slots_freed) {
-                            self.attempt_connections(&connect_result_tx);
-                        }
+                        // A staging that ends with no connection promised
+                        // gives its slot back without a connection to say so.
+                        self.attempt_connections(&connect_result_tx);
                     }
                 }
                 _ = reply_sweep.tick() => {
@@ -1737,9 +1773,19 @@ impl SwarmActor {
     /// whether a connection with `peer` then fits under `max_peers`, the
     /// slots of dials in flight counted.
     fn make_room(&mut self, peer: Option<&[u8; 32]>) -> bool {
+        self.make_room_with(peer, true)
+    }
+
+    /// [`Self::make_room`] without closing a puncher being staged, for a
+    /// handshake that is to start a staging of its own.
+    fn make_room_keeping_stagings(&mut self, peer: Option<&[u8; 32]>) -> bool {
+        self.make_room_with(peer, false)
+    }
+
+    fn make_room_with(&mut self, peer: Option<&[u8; 32]>, may_close_staging: bool) -> bool {
         self.reap_inbound_setups();
         while self.slots_taken_excluding(peer) >= self.config.max_peers {
-            if !self.close_oldest_unconnected(peer) {
+            if !self.close_oldest_unconnected(peer, may_close_staging) {
                 return false;
             }
             // A dial waiting for a slot takes the one just freed before the
@@ -1781,7 +1827,7 @@ impl SwarmActor {
     /// Close the inbound attempt made longest ago whose peer has not
     /// connected and whose closing makes room for a connection with `peer`,
     /// if any.
-    fn close_oldest_unconnected(&mut self, peer: Option<&[u8; 32]>) -> bool {
+    fn close_oldest_unconnected(&mut self, peer: Option<&[u8; 32]>, may_close_staging: bool) -> bool {
         let staged = self
             .connects
             .iter()
@@ -1794,7 +1840,7 @@ impl SwarmActor {
             .map(|(id, _)| *id);
         // A puncher still being staged is the same kind of attempt: its client
         // is not known yet, so it is never the peer room is made for.
-        let staging = self.staging.oldest_running();
+        let staging = self.staging.oldest_running().filter(|_| may_close_staging);
         let staged_attempt = staged.and_then(|id| self.connects.get(&id)).map(|entry| entry.attempt);
         if let Some(attempt) = staging.filter(|attempt| staged_attempt.is_none_or(|other| *attempt < other)) {
             tracing::debug!(attempt, "server: closing the oldest puncher being staged to make room");
@@ -2234,7 +2280,16 @@ impl SwarmActor {
         });
     }
 
-    async fn handle_server_event(&mut self, event: ServerEvent) {
+    /// Handle one server event. `backlog` is how many more are waiting unread:
+    /// past [`SHED_NEW_REQUESTS_AT`] a handshake, and a round for a session not
+    /// staged, is answered with no reply without being looked at, and past
+    /// [`SHED_ALL_REQUESTS_AT`] an event is dropped unread, as its requester
+    /// sends it again if it still wants it.
+    async fn handle_server_event(&mut self, event: ServerEvent, backlog: usize) {
+        let shed = Shed::at(backlog);
+        if shed == Shed::Everything {
+            return;
+        }
         match event {
             ServerEvent::PeerHandshake {
                 msg,
@@ -2243,7 +2298,8 @@ impl SwarmActor {
                 target: _,
                 reply_tx,
             } => {
-                self.handle_server_handshake(msg, from, peer_address, reply_tx).await;
+                self.handle_server_handshake(msg, from, peer_address, reply_tx, shed)
+                    .await;
             }
             ServerEvent::PeerHolepunch {
                 msg,
@@ -2252,6 +2308,10 @@ impl SwarmActor {
                 target: _,
                 reply_tx,
             } => {
+                if shed == Shed::NewRequests && !self.connects.contains_key(&msg.id) {
+                    let _ = reply_tx.send(None);
+                    return;
+                }
                 self.handle_peer_holepunch(msg, peer_address, reply_tx).await;
             }
             _ => {}
@@ -2264,6 +2324,7 @@ impl SwarmActor {
         from: Ipv4Peer,
         peer_address: Option<Ipv4Peer>,
         reply_tx: oneshot::Sender<Option<Vec<u8>>>,
+        shed: Shed,
     ) {
         let initial_client_address = peer_address.clone().unwrap_or_else(|| from.clone());
         let is_forwarded = peer_address.is_some();
@@ -2303,6 +2364,12 @@ impl SwarmActor {
                 }
                 return;
             }
+        }
+
+        if shed == Shed::NewRequests {
+            tracing::debug!("server handshake: too many unread requests; refusing");
+            let _ = reply_tx.send(None);
+            return;
         }
 
         let noise_kp = NoiseKeypair {
@@ -2380,9 +2447,12 @@ impl SwarmActor {
             queued_at: tokio::time::Instant::now(),
         };
         if path != ServerPath::Holepunch || !can_accept {
-            self.finish_server_handshake(handshake, false, None).await;
+            self.finish_server_handshake(handshake, false, None, None).await;
             return;
         }
+        // Those that waited too long are refused first, so that they do not
+        // keep the queue full for the requests that have not.
+        self.refuse_expired_stagings();
         if let Err(handshake) = self.staging.push(handshake) {
             tracing::debug!("server handshake: too many waiting to stage; refusing");
             handshake.refuse();
@@ -2391,17 +2461,33 @@ impl SwarmActor {
         // handshakes waiting before this one.
     }
 
+    /// Refuse the handshakes that have waited longer than
+    /// [`STAGING_QUEUE_MAX_WAIT`] to stage.
+    fn refuse_expired_stagings(&mut self) {
+        for handshake in self
+            .staging
+            .take_expired(|waiting| waiting.queued_at.elapsed() > STAGING_QUEUE_MAX_WAIT)
+        {
+            tracing::debug!("server handshake: waited too long to stage; refusing");
+            handshake.refuse();
+        }
+    }
+
     /// Start staging the handshakes that wait, in the order they came, while
-    /// there are places to stage in.
+    /// there are places to stage in and room for the puncher. Room is made by
+    /// closing other attempts, never a staging that is running: it is about
+    /// to give its answer, and closing it for a newer one would leave every
+    /// staging closed before it finished. A handshake that finds the room
+    /// held by stagings waits for one of them to end.
     async fn start_stagings(&mut self) {
+        self.refuse_expired_stagings();
         while let Some(handshake) = self.staging.next_to_start() {
-            if handshake.queued_at.elapsed() > STAGING_QUEUE_MAX_WAIT {
-                tracing::debug!("server handshake: waited too long to stage; refusing");
-                handshake.refuse();
-                continue;
-            }
-            if !self.make_room(None) {
-                self.finish_server_handshake(handshake, false, None).await;
+            if !self.make_room_keeping_stagings(None) {
+                if self.staging.running_len() > 0 {
+                    self.staging.push_front(handshake);
+                    return;
+                }
+                self.finish_server_handshake(handshake, false, None, None).await;
                 continue;
             }
             let attempt = self.next_attempt;
@@ -2411,7 +2497,7 @@ impl SwarmActor {
             let remote_udx = handshake.remote_payload.udx.as_ref();
             let remote_id = remote_udx.and_then(|udx| u32::try_from(udx.id).ok());
             let Some(remote_id) = remote_id else {
-                self.finish_server_handshake(handshake, false, None).await;
+                self.finish_server_handshake(handshake, false, None, None).await;
                 continue;
             };
             let params = StagingParams {
@@ -2451,7 +2537,7 @@ impl SwarmActor {
                 None
             }
         };
-        self.finish_server_handshake(running.handshake, true, setup).await;
+        self.finish_server_handshake(running.handshake, true, setup, Some(done.attempt)).await;
     }
 
     /// Close the staging `attempt` to make room: its task ends, and its
@@ -2467,12 +2553,15 @@ impl SwarmActor {
 
     /// Answer a handshake whose puncher is staged, or that stages none, and
     /// set up the connection a path that stages none makes. `staging_room`
-    /// is whether room was made for a puncher.
+    /// is whether room was made for a puncher, and `attempt` the number the
+    /// staging started as, which the committed puncher keeps, so that it is
+    /// as old as the attempt it came from when room is made.
     async fn finish_server_handshake(
         &mut self,
         handshake: ServerHandshake,
         staging_room: bool,
         holepunch_setup: Option<HolepunchSetup>,
+        attempt: Option<u64>,
     ) {
         let ServerHandshake {
             noise,
@@ -2571,6 +2660,10 @@ impl SwarmActor {
 
         let remote_pk = nw_result.remote_public_key;
 
+        // A setup that failed has let go of its slot in a message not read
+        // yet, which must not count against this peer.
+        self.reap_inbound_setups();
+
         // A handshake we would reject (already connected, at max_peers, no
         // UDX info) neither takes up cache space nor keeps a staged
         // holepunch: that session would only be dropped when its punch landed.
@@ -2605,7 +2698,7 @@ impl SwarmActor {
         // accounting (self.connections.add) is deferred until the firewall
         // hook fires — see `PassiveHolepunchEvent::Punched` handling.
         if let Some(setup) = holepunch_setup {
-            self.commit_passive_holepunch(setup, remote_pk, nw_result);
+            self.commit_passive_holepunch(setup, remote_pk, nw_result, attempt);
             return;
         }
 
@@ -2785,6 +2878,7 @@ impl SwarmActor {
         setup: HolepunchSetup,
         remote_pk: [u8; 32],
         noise_result: NoiseWrapResult,
+        staging_attempt: Option<u64>,
     ) {
         if let Some(old_id) = self.pending_handshakes.insert(remote_pk, setup.id) {
             if let Some(old_entry) = self.connects.remove(&old_id) {
@@ -2806,8 +2900,11 @@ impl SwarmActor {
         // Mirrors Node `hyperdht/lib/holepuncher.js:221-227`.
         let local_punch_addrs = setup.puncher.punch_addresses(setup.puncher_port);
 
-        let attempt = self.next_attempt;
-        self.next_attempt += 1;
+        let attempt = staging_attempt.unwrap_or_else(|| {
+            let attempt = self.next_attempt;
+            self.next_attempt += 1;
+            attempt
+        });
         // Given up if the client's first probe does not land in time.
         let abort_tx = self.passive_hp_event_tx.clone();
         let holepunch_id = setup.id;
@@ -3188,6 +3285,22 @@ impl<W, R> StagingLane<W, R> {
         }
         self.waiting.push_back(item);
         Ok(())
+    }
+
+    /// Put back an item taken by [`Self::next_to_start`] that could not start,
+    /// to be the next one taken.
+    fn push_front(&mut self, item: W) {
+        self.waiting.push_front(item);
+    }
+
+    /// Take the items from the front of the queue that `expired` picks out,
+    /// stopping at the first that is not: those behind arrived later.
+    fn take_expired(&mut self, expired: impl Fn(&W) -> bool) -> Vec<W> {
+        let mut taken = Vec::new();
+        while self.waiting.front().is_some_and(&expired) {
+            taken.extend(self.waiting.pop_front());
+        }
+        taken
     }
 
     /// The longest waiting item, when there is a place to run it in.
@@ -4395,8 +4508,9 @@ mod tests {
         assert!(m.peer_address.is_none());
     }
 
-    /// The staging lane keeps the bounds the swarm relies on for a flood of
-    /// handshakes: so many stagings at once, so many waiting, in order.
+    /// The staging lane keeps the bounds the swarm relies on: so many
+    /// stagings at once, so many waiting, in order, and a handshake that could
+    /// not start keeps its place at the front.
     #[test]
     fn staging_lane_runs_a_bounded_number_and_queues_a_bounded_number_in_order() {
         let mut lane: StagingLane<u32, u32> = StagingLane::new(2, 3);
@@ -4420,6 +4534,38 @@ mod tests {
 
         // Room in the queue again.
         assert!(lane.push(4).is_ok());
+
+        // One that could not start is the next taken, ahead of those behind it.
+        let next = lane.next_to_start().expect("a place is free");
+        assert_eq!(next, 4);
+        lane.push_front(next);
+        assert!(lane.push(5).is_ok());
+        assert_eq!(lane.next_to_start(), Some(4), "put back, it is taken again first");
+    }
+
+    /// Expired entries leave from the front only, and free their places in the
+    /// queue for later ones.
+    /// Server events are shed in two tiers by the unread backlog, as
+    /// `run_server` sheds them: new requests from 1,024, everything from 4,096.
+    #[test]
+    fn server_events_are_shed_in_two_tiers_by_backlog() {
+        assert_eq!(Shed::at(0), Shed::Nothing);
+        assert_eq!(Shed::at(1023), Shed::Nothing);
+        assert_eq!(Shed::at(1024), Shed::NewRequests);
+        assert_eq!(Shed::at(4095), Shed::NewRequests);
+        assert_eq!(Shed::at(4096), Shed::Everything);
+    }
+
+    #[test]
+    fn staging_lane_drops_the_expired_at_its_front_and_makes_room_for_newer() {
+        let mut lane: StagingLane<u32, u32> = StagingLane::new(1, 3);
+        for age in [9, 8, 1] {
+            assert!(lane.push(age).is_ok());
+        }
+        assert_eq!(lane.push(0), Err(0), "full");
+        assert_eq!(lane.take_expired(|age| *age > 5), vec![9, 8], "the old ones at the front");
+        assert!(lane.push(0).is_ok(), "the queue has room again");
+        assert!(lane.take_expired(|age| *age > 5).is_empty());
     }
 
     #[test]

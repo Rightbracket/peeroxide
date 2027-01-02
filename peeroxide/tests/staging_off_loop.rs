@@ -2,7 +2,7 @@
 //!
 //! Each handshake from a client behind a NAT gets a puncher staged for it: a
 //! socket bound and its NAT sampled with DHT pings. With the nodes it samples
-//! quiet, a staging takes seconds, and a flood of handshakes must neither
+//! quiet, a staging takes seconds, and a burst of handshakes must neither
 //! stop the server's other work nor queue without bound.
 
 use std::time::{Duration, Instant};
@@ -74,6 +74,7 @@ async fn wait_for<T>(what: &str, mut probe: impl AsyncFnMut() -> Option<T>) -> R
 
 struct Net {
     rt: UdxRuntime,
+    bootstrap: Vec<String>,
     bs: peeroxide_dht::hyperdht::HyperDhtHandle,
     nodes: Vec<peeroxide_dht::hyperdht::HyperDhtHandle>,
     server: SwarmHandle,
@@ -95,6 +96,14 @@ impl Net {
     /// which pings the nodes it knows, waits out its timeouts, as it does when
     /// the nodes it samples are quiet.
     async fn start_with_quiet_sampling(max_peers: usize) -> R<Self> {
+        let mut net = Self::start(max_peers).await?;
+        net.quiet().await?;
+        Ok(net)
+    }
+
+    /// A testnet whose server is firewalled and has announced to two relays,
+    /// with every node still answering.
+    async fn start(max_peers: usize) -> R<Self> {
         let rt = UdxRuntime::new()?;
         let (_, bs, _) = spawn(&rt, local_dht(vec![], false)).await?;
         let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
@@ -127,22 +136,28 @@ impl Net {
             (relays.len() >= 2).then_some(relays)
         })
         .await?;
-        let (_, client, _) = spawn(&rt, local_dht(bootstrap, true)).await?;
+        let (_, client, _) = spawn(&rt, local_dht(bootstrap.clone(), true)).await?;
         client.bootstrapped().await?;
+        let bootstrap_for_net = bootstrap;
+        Ok(Self { rt, bootstrap: bootstrap_for_net, bs, nodes, server, _server_conns: server_conns, client, relays, server_pk })
+    }
 
-        let relay_ports: Vec<u16> = relays.iter().take(2).map(|r| r.relay_address.port).collect();
+    /// Stop every node but the two relays.
+    async fn quiet(&mut self) -> R<()> {
+        let relay_ports: Vec<u16> = self.relays.iter().take(2).map(|r| r.relay_address.port).collect();
         let mut live = Vec::new();
-        for node in nodes {
+        for node in std::mem::take(&mut self.nodes) {
             if relay_ports.contains(&node.local_port().await?) {
                 live.push(node);
             } else {
                 node.destroy().await?;
             }
         }
-        if !relay_ports.contains(&bs.local_port().await?) {
-            bs.destroy().await?;
+        self.nodes = live;
+        if !relay_ports.contains(&self.bs.local_port().await?) {
+            self.bs.destroy().await?;
         }
-        Ok(Self { rt, bs, nodes: live, server, _server_conns: server_conns, client, relays, server_pk })
+        Ok(())
     }
 
     async fn request(&self, command: u64, value: Vec<u8>, relay: usize) -> R<Option<Vec<u8>>> {
@@ -222,7 +237,21 @@ async fn handshake_via(
     server_pk: [u8; 32],
     addr: &Ipv4Peer,
 ) -> R<Hs> {
-    let (request, mut nw) = fresh_handshake(server_pk)?;
+    handshake_as(client, server_pk, addr, KeyPair::generate()).await
+}
+
+/// A handshake from the client whose key is `kp`.
+async fn handshake_as(
+    client: &peeroxide_dht::hyperdht::HyperDhtHandle,
+    server_pk: [u8; 32],
+    addr: &Ipv4Peer,
+    kp: KeyPair,
+) -> R<Hs> {
+    let mut nw = NoiseWrap::new_initiator(
+        NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+        server_pk,
+    );
+    let request = Router::encode_client_handshake(nw.send(&client_noise_payload())?, None, None)?;
     let value = request_via(client, server_pk, addr, PEER_HANDSHAKE, request)
         .await?
         .ok_or("no handshake reply")?;
@@ -242,13 +271,13 @@ async fn with_timeout(name: &str, secs: u64, fut: impl std::future::Future<Outpu
 /// While handshakes wait for their punchers' NAT sampling, the server goes on
 /// with a swarm command and with a round of a client staged before them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_server_serves_while_a_flood_of_handshakes_is_staged() {
-    with_timeout("staging flood", 120, async {
+async fn the_server_serves_while_a_burst_of_handshakes_is_staged() {
+    with_timeout("staging burst", 120, async {
         let net = Net::start_with_quiet_sampling(64).await?;
         let victim = net.handshake(0).await?;
         let vid = victim.hp_id.ok_or("no holepunch offered")?;
 
-        let flood: Vec<_> = (0..STAGING_PLACES)
+        let burst: Vec<_> = (0..STAGING_PLACES)
             .map(|i| {
                 let client = net.client.clone();
                 let server_pk = net.server_pk;
@@ -256,7 +285,7 @@ async fn the_server_serves_while_a_flood_of_handshakes_is_staged() {
                 tokio::spawn(async move { handshake_via(&client, server_pk, &addr).await.map(|_| ()) })
             })
             .collect();
-        // Let the flood reach the server and start its stagings.
+        // Let the burst reach the server and start its stagings.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         let started = Instant::now();
@@ -278,7 +307,7 @@ async fn the_server_serves_while_a_flood_of_handshakes_is_staged() {
             started.elapsed()
         );
 
-        for task in flood {
+        for task in burst {
             task.abort();
         }
         net.destroy().await
@@ -356,17 +385,30 @@ fn event_log() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     .clone()
 }
 
+/// Clients of the testnet's own, so that a large burst of handshakes is not
+/// held back by the request rate of one DHT node.
+async fn more_clients(net: &Net, count: usize) -> R<Vec<peeroxide_dht::hyperdht::HyperDhtHandle>> {
+    let mut clients = Vec::new();
+    for _ in 0..count {
+        let (_, client, _) = spawn(&net.rt, local_dht(net.bootstrap.clone(), true)).await?;
+        client.bootstrapped().await?;
+        clients.push(client);
+    }
+    Ok(clients)
+}
+
 /// Handshakes past the places to stage in and the queue for them are
-/// refused at once, not held until their clients give up.
+/// refused as they arrive, not held until their clients give up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handshakes_past_the_queue_are_refused_at_once() {
     with_timeout("queue bound", 120, async {
         let log = event_log();
         let net = Net::start_with_quiet_sampling(1024).await?;
         let total = STAGING_PLACES + STAGING_QUEUE + 64;
+        let clients = more_clients(&net, 6).await?;
         let sent: Vec<_> = (0..total)
             .map(|i| {
-                let client = net.client.clone();
+                let client = clients[i % clients.len()].clone();
                 let server_pk = net.server_pk;
                 let addr = net.relays[i % 2].relay_address.clone();
                 tokio::spawn(async move {
@@ -377,13 +419,20 @@ async fn handshakes_past_the_queue_are_refused_at_once() {
             })
             .collect();
         let expected = total - STAGING_PLACES - STAGING_QUEUE;
-        // A client that hears nothing asks again, so a handshake may be
-        // refused more than once.
         let count = async || log.lock().unwrap().iter().filter(|l| l.contains("too many waiting to stage")).count();
+        // Within the time a request waits for a place, so before any of those
+        // waiting has been refused for waiting too long. A client that hears
+        // nothing asks again, so a handshake may be refused more than once.
+        let started = Instant::now();
         wait_for("the handshakes past the places and the queue to be refused", async || {
             (count().await >= expected).then_some(())
         })
         .await?;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the refusals took {:?}, so they waited for a place",
+            started.elapsed()
+        );
         for task in sent {
             task.abort();
         }
@@ -391,3 +440,103 @@ async fn handshakes_past_the_queue_are_refused_at_once() {
     })
     .await;
 }
+
+/// A handshake that cannot be staged for want of room waits for a staging
+/// that is running to end, and does not close it: the stagings that came first
+/// each finish and are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staging_that_is_running_is_not_closed_by_the_handshakes_after_it() {
+    with_timeout("running stagings", 120, async {
+        let places = 4;
+        let net = Net::start_with_quiet_sampling(places).await?;
+        let mut first = Vec::new();
+        for i in 0..places {
+            let client = net.client.clone();
+            let server_pk = net.server_pk;
+            let addr = net.relays[i % 2].relay_address.clone();
+            first.push(tokio::spawn(async move { handshake_via(&client, server_pk, &addr).await }));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // More handshakes than there is room for, while the first are sampling.
+        let later: Vec<_> = (0..places)
+            .map(|i| {
+                let client = net.client.clone();
+                let server_pk = net.server_pk;
+                let addr = net.relays[i % 2].relay_address.clone();
+                tokio::spawn(async move { handshake_via(&client, server_pk, &addr).await })
+            })
+            .collect();
+        for (i, task) in first.into_iter().enumerate() {
+            let staged = task.await?.map_err(|e| format!("handshake {i} was closed for a later one: {e}"))?;
+            assert!(staged.hp_id.is_some(), "handshake {i} was answered with its puncher");
+        }
+        for task in later {
+            task.abort();
+        }
+        net.destroy().await
+    })
+    .await;
+}
+
+/// A client admitted on a full server takes the place of a staging that is
+/// running, the one begun longest ago: the staging counts against
+/// `max_peers`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_admitted_on_a_full_server_closes_the_oldest_staging() {
+    with_timeout("closing a staging", 120, async {
+        let log = event_log();
+        let net = Net::start_with_quiet_sampling(2).await?;
+        let mut stagings = Vec::new();
+        for i in 0..2 {
+            let client = net.client.clone();
+            let server_pk = net.server_pk;
+            let addr = net.relays[i].relay_address.clone();
+            stagings.push(tokio::spawn(async move { handshake_via(&client, server_pk, &addr).await }));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // A client that claims an open firewall and listens where it says:
+        // the server dials it, which it does only for a client it admits.
+        let socket = net.client.server_socket().await?.ok_or("client has no socket")?;
+        let server_socket = net.server.dht().server_socket().await?.ok_or("server has no socket")?;
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], server_socket.local_addr().await?.port()));
+        let stream_id = peeroxide_dht::hyperdht::alloc_stream_id();
+        let stream = net.rt.create_stream(stream_id).await?;
+        let mut payload = client_noise_payload();
+        payload.firewall = peeroxide_dht::hyperdht_messages::FIREWALL_OPEN;
+        payload.udx = Some(UdxInfo { version: 1, reusable_socket: true, id: u64::from(stream_id), seq: 0 });
+        let kp = KeyPair::generate();
+        let mut nw = NoiseWrap::new_initiator(
+            NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+            net.server_pk,
+        );
+        let request = Router::encode_client_handshake(nw.send(&payload)?, None, None)?;
+        let value = net.request(PEER_HANDSHAKE, request, 0).await?.ok_or("no reply")?;
+        let reply = nw.recv(&decode_handshake_from_bytes(&value)?.noise)?;
+        let server_stream_id = u32::try_from(reply.udx.ok_or("no udx info")?.id)?;
+        stream.connect(&socket, server_stream_id, server_addr).await?;
+        // A stream the server made acknowledges the write.
+        tokio::time::timeout(Duration::from_secs(5), stream.write(b"hello"))
+            .await
+            .map_err(|_| "the server set up no stream for the client it should have admitted")??;
+
+        // The closed staging's client asks again, so what it is answered
+        // does not show the closing; the server's log does, once, for the
+        // oldest.
+        let closed: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("closing the oldest puncher being staged"))
+            .cloned()
+            .collect();
+        assert_eq!(closed.len(), 1, "one staging closed for the admitted client: {closed:?}");
+        assert!(closed[0].contains("attempt=0"), "the oldest was the one closed: {closed:?}");
+        for task in stagings {
+            task.abort();
+        }
+        net.destroy().await
+    })
+    .await;
+}
+
