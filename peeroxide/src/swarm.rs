@@ -72,6 +72,35 @@ const HANDSHAKE_REPLY_TTL: Duration = Duration::from_secs(20);
 /// handshakes. Legitimate traffic stays far below it (each entry lives 20 s).
 const HANDSHAKE_REPLY_CACHE_CAPACITY: usize = 1024;
 
+/// The most handshakes the swarm stages a passive puncher for at once. Each
+/// staging binds a socket and waits for its NAT sampling, which takes as long
+/// as the slowest of its pings, 2 s when the nodes sampled are quiet, so the
+/// staging runs in a task and this bounds the tasks and sockets a burst of
+/// handshakes can open. Stagings also count against `max_peers`.
+const MAX_CONCURRENT_STAGINGS: usize = 16;
+
+/// The most handshakes that wait for a place to stage in. A handshake past it
+/// is answered at once with no reply, as one the server could not take.
+/// Refusing is cheaper than holding a request whose client has given up.
+const MAX_QUEUED_STAGINGS: usize = 256;
+
+/// How long a handshake waits for a place to stage in. A request that
+/// waited this long has most likely been given up on by its client, so it is
+/// answered with no reply rather than staged.
+const STAGING_QUEUE_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// How long one staging has: its pings time out after 2 s, so this only
+/// frees a place held by a socket that will not bind.
+const STAGING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most copies of one handshake, sent through different relays, that wait
+/// for the same staging. A Node client sends at most two.
+const MAX_STAGING_WAITERS: usize = 8;
+
+/// How long a staged puncher waits for its client's first probe before it is
+/// given up and its slot freed.
+const PASSIVE_HOLEPUNCH_WINDOW: Duration = Duration::from_secs(10);
+
 /// How long a connection the server side accepts has to be set up: its
 /// stream connected and its setup exchanged, as long as `peeroxide-dht` gives
 /// a connect's stream setup, past the time a stream's transport takes to give
@@ -196,7 +225,9 @@ pub struct SwarmConfig {
     /// accepted longest ago whose peer has not connected, a staged holepunch
     /// before a connection being set up, so that a new peer is admitted. A
     /// holepunch that is running is not closed, and no one host runs more
-    /// than 4 at once.
+    /// than 4 at once. A staged holepunch counts from the moment its puncher
+    /// starts to be staged, which the swarm does in tasks, a bounded number at
+    /// once, while it goes on with its other work.
     pub max_peers: usize,
     /// Maximum concurrent outgoing connection attempts (default 3).
     pub max_parallel: usize,
@@ -773,6 +804,11 @@ struct SwarmActor {
     /// slot, by the attempt's number, oldest first.
     inbound_setups: BTreeMap<u64, InboundSetup>,
     passive_hp_event_tx: mpsc::UnboundedSender<PassiveHolepunchEvent>,
+    /// Handshakes whose passive puncher is being staged in a task, and those
+    /// waiting for a place to stage in. The running ones hold a slot each.
+    staging: StagingLane<ServerHandshake, RunningStaging>,
+    /// Where the staging tasks report to, once the actor runs.
+    staging_done_tx: mpsc::UnboundedSender<StagingDone>,
 
     // Noise replies to recent PEER_HANDSHAKEs, keyed by the client's Noise
     // message. A Node client sends the same message through up to two relays
@@ -1113,6 +1149,7 @@ struct Inbox {
     server_rx: mpsc::UnboundedReceiver<ServerEvent>,
     passive_hp_event_rx: mpsc::UnboundedReceiver<PassiveHolepunchEvent>,
     slot_release_rx: mpsc::UnboundedReceiver<SlotRelease>,
+    staging_done_rx: mpsc::UnboundedReceiver<StagingDone>,
 }
 
 async fn build(config: SwarmConfig) -> Result<Built, SwarmError> {
@@ -1149,6 +1186,7 @@ async fn build(config: SwarmConfig) -> Result<Built, SwarmError> {
     let (conn_tx, conn_rx) = mpsc::channel(64);
     let (discovery_event_tx, discovery_event_rx) = mpsc::unbounded_channel();
     let (passive_hp_event_tx, passive_hp_event_rx) = mpsc::unbounded_channel();
+    let (staging_done_tx, staging_done_rx) = mpsc::unbounded_channel();
     let (slot_release_tx, slot_release_rx) = mpsc::unbounded_channel();
 
     let handle_dht = dht.clone();
@@ -1197,6 +1235,8 @@ async fn build(config: SwarmConfig) -> Result<Built, SwarmError> {
         next_attempt: 0,
         inbound_setups: BTreeMap::new(),
         passive_hp_event_tx,
+        staging: StagingLane::new(MAX_CONCURRENT_STAGINGS, MAX_QUEUED_STAGINGS),
+        staging_done_tx,
         handshake_replies: HandshakeReplyCache::new(
             HANDSHAKE_REPLY_TTL,
             HANDSHAKE_REPLY_CACHE_CAPACITY,
@@ -1211,6 +1251,7 @@ async fn build(config: SwarmConfig) -> Result<Built, SwarmError> {
             server_rx,
             passive_hp_event_rx,
             slot_release_rx,
+            staging_done_rx,
         },
         handle: SwarmHandle {
             cmd_tx,
@@ -1236,6 +1277,7 @@ impl SwarmActor {
             mut server_rx,
             mut passive_hp_event_rx,
             mut slot_release_rx,
+            mut staging_done_rx,
         } = inbox;
         let (connect_result_tx, mut connect_result_rx) =
             mpsc::unbounded_channel::<ConnectAttemptResult>();
@@ -1260,6 +1302,7 @@ impl SwarmActor {
                 event = server_rx.recv() => {
                     if let Some(event) = event {
                         self.handle_server_event(event).await;
+                        self.start_stagings().await;
                         // A handshake or round that closed an attempt, or
                         // ended one, may have left a slot no one took.
                         if std::mem::take(&mut self.slots_freed) {
@@ -1282,8 +1325,19 @@ impl SwarmActor {
                 event = passive_hp_event_rx.recv() => {
                     if let Some(event) = event {
                         self.handle_passive_holepunch_event(event).await;
-                        // A staged holepunch given up frees its slot.
+                        // A staged holepunch given up frees its slot, and a
+                        // handshake waiting to stage may take it.
+                        self.start_stagings().await;
                         self.attempt_connections(&connect_result_tx);
+                    }
+                }
+                done = staging_done_rx.recv() => {
+                    if let Some(done) = done {
+                        self.handle_staging_done(done).await;
+                        self.start_stagings().await;
+                        if std::mem::take(&mut self.slots_freed) {
+                            self.attempt_connections(&connect_result_tx);
+                        }
                     }
                 }
                 _ = reply_sweep.tick() => {
@@ -1296,6 +1350,10 @@ impl SwarmActor {
             if let Some(cancel) = state.cancel_tx {
                 let _ = cancel.send(());
             }
+        }
+
+        for running in self.staging.drain() {
+            running.task.abort();
         }
 
         if self.server_registered {
@@ -1660,7 +1718,7 @@ impl SwarmActor {
             .values()
             .filter(|entry| promised(&entry.remote_pk))
             .count();
-        self.connections.len() + dialing + staged
+        self.connections.len() + dialing + staged + self.staging.running_len()
     }
 
     /// Whether a connection with `peer` fits under `max_peers`, counting
@@ -1673,8 +1731,9 @@ impl SwarmActor {
 
     /// Make room for a connection with `peer`, when it is known, by closing
     /// inbound attempts whose peers have not connected, the one made longest
-    /// ago first, a staged puncher that is not yet punching before a
-    /// connection being set up. A running punch is never closed. Returns
+    /// ago first, a staged puncher (or one being staged) that is not yet
+    /// punching before a connection being set up. A running punch is never
+    /// closed. Returns
     /// whether a connection with `peer` then fits under `max_peers`, the
     /// slots of dials in flight counted.
     fn make_room(&mut self, peer: Option<&[u8; 32]>) -> bool {
@@ -1733,6 +1792,15 @@ impl SwarmActor {
             })
             .min_by_key(|(_, entry)| entry.attempt)
             .map(|(id, _)| *id);
+        // A puncher still being staged is the same kind of attempt: its client
+        // is not known yet, so it is never the peer room is made for.
+        let staging = self.staging.oldest_running();
+        let staged_attempt = staged.and_then(|id| self.connects.get(&id)).map(|entry| entry.attempt);
+        if let Some(attempt) = staging.filter(|attempt| staged_attempt.is_none_or(|other| *attempt < other)) {
+            tracing::debug!(attempt, "server: closing the oldest puncher being staged to make room");
+            self.close_staging(attempt);
+            return true;
+        }
         if let Some(id) = staged {
             tracing::debug!(id, "server: closing the oldest staged holepunch to make room");
             self.drop_holepunch(id);
@@ -1830,7 +1898,8 @@ impl SwarmActor {
     /// counted once for a pass over the dial queue.
     fn occupancy(&self) -> Occupancy {
         let mut occupancy = Occupancy {
-            taken: self.connections.len(),
+            // A staging's client is not known yet: it is promised to no peer.
+            taken: self.connections.len() + self.staging.running_len(),
             promised_to: HashMap::new(),
             joined: self.joined.len(),
             unconnected_joined: 0,
@@ -2218,6 +2287,24 @@ impl SwarmActor {
             return;
         }
 
+        // The same request relayed by another node while its puncher is
+        // being staged, or waits to be: it gets the reply its staging gives.
+        if !self.staging.is_empty() {
+            let key = hash(&msg.noise);
+            if let Some(copy) = self.staging.find_mut(|waiting| waiting.noise_key == key) {
+                if copy.waiters.len() < MAX_STAGING_WAITERS {
+                    tracing::debug!(
+                        relay = %format!("{}:{}", from.host, from.port),
+                        "server handshake: duplicate of a handshake being staged, answering with its reply"
+                    );
+                    copy.waiters.push(Waiter { mode: msg.mode, peer_address, reply_tx });
+                } else {
+                    let _ = reply_tx.send(None);
+                }
+                return;
+            }
+        }
+
         let noise_kp = NoiseKeypair {
             public_key: self.key_pair.public_key,
             secret_key: self.key_pair.secret_key,
@@ -2264,43 +2351,142 @@ impl SwarmActor {
             is_forwarded,
         );
 
-        // Try to stage the passive Holepuncher up front so the reply we
-        // send in this handshake can advertise the puncher's bound port
-        // and the holepunch session id. If staging fails, fall back to a
-        // reply with `holepunch: None` (the existing direct path); a
-        // genuinely firewalled receiver will then time out and retry via
-        // discovery rather than getting stuck on a broken half-state.
-        // A handshake we will reject anyway (no free slot, no UDX info) is
-        // not worth a puncher socket or a sample; the already-connected check
-        // needs the client's key, which Noise only yields after the reply is
-        // sent. Before staging, room is made without the key, by closing an
-        // older attempt whose peer has not connected, so a handshake that
-        // finds none opens nothing. As the key is not known yet, the client's
-        // own dial or punch is counted as taken there. Paths that stage
-        // nothing make room once the key is known.
+        // Stage the passive Holepuncher up front so the reply we send in
+        // this handshake can advertise the puncher's bound port and the
+        // holepunch session id. Staging binds a socket and waits for NAT
+        // sampling, so it runs in a task, a bounded number at once, with the
+        // handshake waiting its turn in a bounded queue; the actor goes on
+        // with its other events meanwhile. A handshake we will reject anyway
+        // (no free slot, no UDX info) is not worth a puncher socket or a
+        // sample: room is made when staging starts, without the client's key,
+        // which Noise only yields after the reply, by closing an older attempt
+        // whose peer has not connected.
         let can_accept = remote_payload
             .udx
             .as_ref()
             .is_some_and(|udx| u32::try_from(udx.id).is_ok());
-        let staging_room = path == ServerPath::Holepunch && can_accept && self.make_room(None);
-        let holepunch_setup = if staging_room {
-            match self
-                .try_setup_passive_holepunch(
-                    remote_payload.firewall,
-                    local_stream_id,
-                    remote_payload.udx.as_ref(),
-                )
-                .await
-            {
-                Ok(setup) => Some(setup),
-                Err(e) => {
-                    tracing::debug!(err = %e, "passive holepunch setup failed; sending direct-path reply");
-                    None
-                }
-            }
-        } else {
-            None
+        let handshake = ServerHandshake {
+            noise: msg.noise.clone(),
+            noise_key: hash(&msg.noise),
+            waiters: vec![Waiter { mode: msg.mode, peer_address, reply_tx }],
+            nw,
+            remote_payload,
+            client_address,
+            local_stream_id,
+            relay_token,
+            relay_through_info,
+            path,
+            can_accept,
+            queued_at: tokio::time::Instant::now(),
         };
+        if path != ServerPath::Holepunch || !can_accept {
+            self.finish_server_handshake(handshake, false, None).await;
+            return;
+        }
+        if let Err(handshake) = self.staging.push(handshake) {
+            tracing::debug!("server handshake: too many waiting to stage; refusing");
+            handshake.refuse();
+        }
+        // Started by the caller's `start_stagings`, which also takes the
+        // handshakes waiting before this one.
+    }
+
+    /// Start staging the handshakes that wait, in the order they came, while
+    /// there are places to stage in.
+    async fn start_stagings(&mut self) {
+        while let Some(handshake) = self.staging.next_to_start() {
+            if handshake.queued_at.elapsed() > STAGING_QUEUE_MAX_WAIT {
+                tracing::debug!("server handshake: waited too long to stage; refusing");
+                handshake.refuse();
+                continue;
+            }
+            if !self.make_room(None) {
+                self.finish_server_handshake(handshake, false, None).await;
+                continue;
+            }
+            let attempt = self.next_attempt;
+            self.next_attempt += 1;
+            let holepunch_id = self.next_holepunch_id;
+            self.next_holepunch_id = self.next_holepunch_id.wrapping_add(1);
+            let remote_udx = handshake.remote_payload.udx.as_ref();
+            let remote_id = remote_udx.and_then(|udx| u32::try_from(udx.id).ok());
+            let Some(remote_id) = remote_id else {
+                self.finish_server_handshake(handshake, false, None).await;
+                continue;
+            };
+            let params = StagingParams {
+                dht: self.dht.clone(),
+                runtime_handle: self.runtime_handle.clone(),
+                limits: self.config.limits,
+                passive_tx: self.passive_hp_event_tx.clone(),
+                remote_firewall: handshake.remote_payload.firewall,
+                local_stream_id: handshake.local_stream_id,
+                remote_id,
+                holepunch_id,
+            };
+            let done_tx = self.staging_done_tx.clone();
+            let task = tokio::spawn(async move {
+                let result = within(STAGING_TIMEOUT, Self::stage_passive_holepunch(params)).await;
+                let _ = done_tx.send(StagingDone { attempt, result });
+            });
+            self.staging.start(attempt, RunningStaging { handshake, task });
+        }
+    }
+
+    /// A staging task is done: answer its handshake, and those that came
+    /// again while it ran, with the reply its puncher makes possible. One the
+    /// actor closed for room in the meantime is not answered, and its puncher
+    /// is closed.
+    async fn handle_staging_done(&mut self, done: StagingDone) {
+        let Some(running) = self.staging.finish(done.attempt) else {
+            if let Ok(setup) = done.result {
+                setup.release();
+            }
+            return;
+        };
+        let setup = match done.result {
+            Ok(setup) => Some(setup),
+            Err(e) => {
+                tracing::debug!(err = %e, "passive holepunch setup failed; sending direct-path reply");
+                None
+            }
+        };
+        self.finish_server_handshake(running.handshake, true, setup).await;
+    }
+
+    /// Close the staging `attempt` to make room: its task ends, and its
+    /// handshake is answered with no reply.
+    fn close_staging(&mut self, attempt: u64) {
+        let Some(running) = self.staging.finish(attempt) else {
+            return;
+        };
+        running.task.abort();
+        running.handshake.refuse();
+        self.slots_freed = true;
+    }
+
+    /// Answer a handshake whose puncher is staged, or that stages none, and
+    /// set up the connection a path that stages none makes. `staging_room`
+    /// is whether room was made for a puncher.
+    async fn finish_server_handshake(
+        &mut self,
+        handshake: ServerHandshake,
+        staging_room: bool,
+        holepunch_setup: Option<HolepunchSetup>,
+    ) {
+        let ServerHandshake {
+            noise,
+            waiters,
+            mut nw,
+            remote_payload,
+            client_address,
+            local_stream_id,
+            relay_token,
+            relay_through_info,
+            path,
+            can_accept,
+            ..
+        } = handshake;
 
         // addresses4 advertised in our noise reply: real LAN interfaces
         // (Node parity, `hyperdht/lib/server.js:277-284`). The port we
@@ -2366,7 +2552,7 @@ impl SwarmActor {
                 if let Some(setup) = holepunch_setup {
                     setup.release();
                 }
-                let _ = reply_tx.send(None);
+                answer_no_reply(waiters);
                 return;
             }
         };
@@ -2378,7 +2564,7 @@ impl SwarmActor {
                 if let Some(setup) = holepunch_setup {
                     setup.release();
                 }
-                let _ = reply_tx.send(None);
+                answer_no_reply(waiters);
                 return;
             }
         };
@@ -2402,13 +2588,17 @@ impl SwarmActor {
             setup => setup,
         };
         if eligible {
-            self.handshake_replies.insert(&msg.noise, noise_reply.clone());
+            self.handshake_replies.insert(&noise, noise_reply.clone());
         }
-        let _ = reply_tx.send(encode_server_handshake_reply(
-            msg.mode,
-            peer_address.clone(),
-            noise_reply,
-        ));
+        // Each copy of the handshake gets the same reply, in the envelope of
+        // the path it came by.
+        for waiter in waiters {
+            let _ = waiter.reply_tx.send(encode_server_handshake_reply(
+                waiter.mode,
+                waiter.peer_address,
+                noise_reply.clone(),
+            ));
+        }
 
         // If we staged a passive holepunch above, hand ownership of the
         // staged state into the actor's `connects` map and return. Slot
@@ -2502,32 +2692,25 @@ impl SwarmActor {
         }
     }
 
-    /// Stage a passive Holepuncher, create its listening UdxStream, wire
-    /// the firewall hook, and arm the 10s abort timer — all the work that
-    /// must happen *before* the handshake reply goes out (the reply has
-    /// to advertise the puncher's bound port and the session id).
-    async fn try_setup_passive_holepunch(
-        &mut self,
-        remote_firewall: u64,
-        local_stream_id: u32,
-        remote_udx: Option<&UdxInfo>,
-    ) -> Result<HolepunchSetup, SwarmError> {
-        use peeroxide_dht::hyperdht::HyperDhtError;
-
-        let remote_udx = remote_udx.ok_or_else(|| {
-            SwarmError::Dht(HyperDhtError::HandshakeFailed(
-                "passive holepunch: client did not advertise UDX info".into(),
-            ))
-        })?;
-
-        let remote_id = u32::try_from(remote_udx.id).map_err(|_| {
-            SwarmError::Dht(HyperDhtError::StreamEstablishment(
-                "remote UDX id out of u32 range".into(),
-            ))
-        })?;
+    /// Stage a passive Holepuncher, create its listening UdxStream and wire
+    /// the firewall hook: all the work that must happen *before* the
+    /// handshake reply goes out (the reply has to advertise the puncher's
+    /// bound port and the session id). Runs in a task of its own, since the
+    /// sampling waits for replies from other nodes.
+    async fn stage_passive_holepunch(params: StagingParams) -> Result<HolepunchSetup, SwarmError> {
+        let StagingParams {
+            dht,
+            runtime_handle,
+            limits,
+            passive_tx,
+            remote_firewall,
+            local_stream_id,
+            remote_id,
+            holepunch_id,
+        } = params;
 
         let pool = SocketPool::new("0.0.0.0".into());
-        let runtime = UdxRuntime::shared(self.runtime_handle.clone());
+        let runtime = UdxRuntime::shared(runtime_handle);
 
         // Per the Holepuncher contract this is_initiator=false, firewalled=true
         // construction is the passive side of the punch. The HolepunchEvent
@@ -2543,7 +2726,7 @@ impl SwarmActor {
                     "passive holepunch: socket pool acquire failed: {e}"
                 )))
             })?;
-        puncher.limit_random_punches(self.dht.dht());
+        puncher.limit_random_punches(dht.dht());
 
         // Seed the passive puncher's NAT BEFORE punch() can run. auto_sample
         // takes ownership of the puncher socket's dht_reply_rx and must be
@@ -2551,7 +2734,7 @@ impl SwarmActor {
         // the passive NAT stays UNKNOWN and the coerce_firewall revert
         // (removing UNKNOWN→CONSISTENT) would break the passive punch path.
         // Mirrors Node lib/holepuncher.js:13-20.
-        let _added = puncher.auto_sample(self.dht.dht()).await;
+        let _added = puncher.auto_sample(dht.dht()).await;
 
         let socket_ref = puncher.primary_socket().ok_or_else(|| {
             SwarmError::Dht(HyperDhtError::StreamEstablishment(
@@ -2567,31 +2750,21 @@ impl SwarmActor {
         let puncher_port = socket_addr.port();
 
         let udx_stream = runtime.create_stream(local_stream_id).await?;
-        apply_limits(&udx_stream, self.config.limits);
-
-        let holepunch_id = self.next_holepunch_id;
-        self.next_holepunch_id = self.next_holepunch_id.wrapping_add(1);
+        apply_limits(&udx_stream, limits);
 
         // Single-fire hook: the FIRST inbound packet whose 4-tuple matches
         // (local_id == this stream, source is currently unknown) commits
         // the remote address and unblocks the connection. The closure must
         // be FnOnce + Send + 'static, so we send the result to the actor
         // through an mpsc channel rather than awaiting anything inline.
-        let event_tx = self.passive_hp_event_tx.clone();
         udx_stream.set_firewall_hook(&socket, remote_id, move |_sock, port, ip| {
             let addr = SocketAddr::new(ip, port);
-            let _ = event_tx.send(PassiveHolepunchEvent::Punched {
+            let _ = passive_tx.send(PassiveHolepunchEvent::Punched {
                 id: holepunch_id,
                 addr,
             });
             true
         })?;
-
-        let abort_tx = self.passive_hp_event_tx.clone();
-        let abort_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            let _ = abort_tx.send(PassiveHolepunchEvent::Abort { id: holepunch_id });
-        });
 
         Ok(HolepunchSetup {
             id: holepunch_id,
@@ -2599,7 +2772,6 @@ impl SwarmActor {
             puncher,
             udx_stream,
             udx_socket: socket,
-            abort_task,
         })
     }
 
@@ -2636,6 +2808,13 @@ impl SwarmActor {
 
         let attempt = self.next_attempt;
         self.next_attempt += 1;
+        // Given up if the client's first probe does not land in time.
+        let abort_tx = self.passive_hp_event_tx.clone();
+        let holepunch_id = setup.id;
+        let abort_task = tokio::spawn(async move {
+            tokio::time::sleep(PASSIVE_HOLEPUNCH_WINDOW).await;
+            let _ = abort_tx.send(PassiveHolepunchEvent::Abort { id: holepunch_id });
+        });
         self.connects.insert(
             setup.id,
             InFlightHolepunch {
@@ -2650,7 +2829,7 @@ impl SwarmActor {
                 udx_socket: setup.udx_socket,
                 noise_result,
                 round: 0,
-                abort_task: Some(setup.abort_task),
+                abort_task: Some(abort_task),
                 local_punch_addrs,
             },
         );
@@ -2888,7 +3067,7 @@ fn select_server_path(
     }
 }
 
-/// Output of [`SwarmActor::try_setup_passive_holepunch`]. Holds everything
+/// Output of [`SwarmActor::stage_passive_holepunch`]. Holds everything
 /// the actor needs to (a) build the handshake reply and (b) install the
 /// in-flight entry once Noise finalisation has produced a `remote_pk` +
 /// holepunch secret.
@@ -2898,16 +3077,168 @@ struct HolepunchSetup {
     puncher: Holepuncher,
     udx_stream: UdxStream,
     udx_socket: UdxSocket,
-    abort_task: JoinHandle<()>,
 }
 
 impl HolepunchSetup {
-    /// Drop a staged holepunch that will not be committed: stop its abort
-    /// timer and close its puncher, as the timeout path does.
+    /// Drop a staged holepunch that will not be committed: close its
+    /// puncher, as the timeout path does.
     fn release(self) {
-        self.abort_task.abort();
         let mut puncher = self.puncher;
         puncher.destroy();
+    }
+}
+
+/// What a staging task needs of the actor, which it cannot borrow.
+struct StagingParams {
+    dht: HyperDhtHandle,
+    runtime_handle: Arc<RuntimeHandle>,
+    limits: StreamLimits,
+    passive_tx: mpsc::UnboundedSender<PassiveHolepunchEvent>,
+    remote_firewall: u64,
+    local_stream_id: u32,
+    remote_id: u32,
+    holepunch_id: u64,
+}
+
+/// A staging task's result, sent to the actor.
+struct StagingDone {
+    /// The attempt the staging was started as.
+    attempt: u64,
+    result: Result<HolepunchSetup, SwarmError>,
+}
+
+/// One copy of a handshake request, and where its reply goes.
+struct Waiter {
+    mode: u64,
+    peer_address: Option<Ipv4Peer>,
+    reply_tx: oneshot::Sender<Option<Vec<u8>>>,
+}
+
+/// Answer requests with no reply, as a server does that cannot take them.
+fn answer_no_reply(waiters: Vec<Waiter>) {
+    for waiter in waiters {
+        let _ = waiter.reply_tx.send(None);
+    }
+}
+
+/// A client's handshake, taken through the Noise exchange and ready to be
+/// answered once its passive puncher is staged.
+struct ServerHandshake {
+    /// The client's Noise message, which copies of one handshake share.
+    noise: Vec<u8>,
+    noise_key: [u8; 32],
+    /// The request and its copies that came while it waited to be answered,
+    /// which all get the same reply.
+    waiters: Vec<Waiter>,
+    nw: NoiseWrap,
+    remote_payload: NoisePayload,
+    client_address: Ipv4Peer,
+    local_stream_id: u32,
+    relay_token: Option<[u8; 32]>,
+    relay_through_info: Option<RelayThroughInfo>,
+    path: ServerPath,
+    can_accept: bool,
+    queued_at: tokio::time::Instant,
+}
+
+impl ServerHandshake {
+    /// Answer every copy with no reply.
+    fn refuse(self) {
+        answer_no_reply(self.waiters);
+    }
+}
+
+/// A handshake whose puncher is being staged by `task`, a place of its own.
+struct RunningStaging {
+    handshake: ServerHandshake,
+    task: JoinHandle<()>,
+}
+
+impl AsRef<ServerHandshake> for RunningStaging {
+    fn as_ref(&self) -> &ServerHandshake {
+        &self.handshake
+    }
+}
+
+impl AsMut<ServerHandshake> for RunningStaging {
+    fn as_mut(&mut self) -> &mut ServerHandshake {
+        &mut self.handshake
+    }
+}
+
+/// The places to stage in: a bounded number running, and a bounded queue of
+/// what waits for one, first come first served.
+struct StagingLane<W, R> {
+    max_running: usize,
+    max_waiting: usize,
+    waiting: VecDeque<W>,
+    /// By the attempt's number, oldest first.
+    running: BTreeMap<u64, R>,
+}
+
+impl<W, R> StagingLane<W, R> {
+    fn new(max_running: usize, max_waiting: usize) -> Self {
+        Self { max_running, max_waiting, waiting: VecDeque::new(), running: BTreeMap::new() }
+    }
+
+    /// Queue `item`, or give it back when the queue is full.
+    fn push(&mut self, item: W) -> Result<(), W> {
+        if self.waiting.len() >= self.max_waiting {
+            return Err(item);
+        }
+        self.waiting.push_back(item);
+        Ok(())
+    }
+
+    /// The longest waiting item, when there is a place to run it in.
+    fn next_to_start(&mut self) -> Option<W> {
+        if self.running.len() >= self.max_running {
+            return None;
+        }
+        self.waiting.pop_front()
+    }
+
+    fn start(&mut self, attempt: u64, item: R) {
+        self.running.insert(attempt, item);
+    }
+
+    /// Take a running item out, when it is still there.
+    fn finish(&mut self, attempt: u64) -> Option<R> {
+        self.running.remove(&attempt)
+    }
+
+    fn running_len(&self) -> usize {
+        self.running.len()
+    }
+
+    fn oldest_running(&self) -> Option<u64> {
+        self.running.keys().next().copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.running.is_empty() && self.waiting.is_empty()
+    }
+
+    /// The item, running or waiting, that `is` picks out.
+    fn find_mut(&mut self, is: impl Fn(&W) -> bool) -> Option<&mut W>
+    where
+        R: AsRef<W> + AsMut<W>,
+    {
+        if let Some(attempt) = self
+            .running
+            .iter()
+            .find(|(_, running)| is(running.as_ref()))
+            .map(|(attempt, _)| *attempt)
+        {
+            return self.running.get_mut(&attempt).map(AsMut::as_mut);
+        }
+        self.waiting.iter_mut().find(|waiting| is(waiting))
+    }
+
+    /// Everything, running and waiting, for the running to be stopped.
+    fn drain(&mut self) -> Vec<R> {
+        self.waiting.clear();
+        std::mem::take(&mut self.running).into_values().collect()
     }
 }
 
@@ -4062,6 +4393,61 @@ mod tests {
         let m = decode_handshake_from_bytes(&bytes).expect("decode");
         assert_eq!(m.mode, MODE_REPLY);
         assert!(m.peer_address.is_none());
+    }
+
+    /// The staging lane keeps the bounds the swarm relies on for a flood of
+    /// handshakes: so many stagings at once, so many waiting, in order.
+    #[test]
+    fn staging_lane_runs_a_bounded_number_and_queues_a_bounded_number_in_order() {
+        let mut lane: StagingLane<u32, u32> = StagingLane::new(2, 3);
+        for n in 0..3 {
+            assert!(lane.push(n).is_ok());
+        }
+        assert_eq!(lane.push(3), Err(3), "the fourth waiting is refused, and handed back");
+
+        let first = lane.next_to_start().expect("a place is free");
+        lane.start(10, first);
+        let second = lane.next_to_start().expect("a second place is free");
+        lane.start(11, second);
+        assert_eq!((first, second), (0, 1), "first come, first staged");
+        assert_eq!(lane.next_to_start(), None, "no third place");
+        assert_eq!(lane.running_len(), 2);
+
+        // A place freed is taken by the longest waiting.
+        assert_eq!(lane.finish(10), Some(0));
+        assert_eq!(lane.next_to_start(), Some(2));
+        assert_eq!(lane.finish(10), None, "an attempt finishes once");
+
+        // Room in the queue again.
+        assert!(lane.push(4).is_ok());
+    }
+
+    #[test]
+    fn staging_lane_tells_its_oldest_running_and_finds_a_copy_of_a_handshake() {
+        #[derive(Debug, PartialEq)]
+        struct Item(u32);
+        struct Run(Item);
+        impl AsRef<Item> for Run {
+            fn as_ref(&self) -> &Item {
+                &self.0
+            }
+        }
+        impl AsMut<Item> for Run {
+            fn as_mut(&mut self) -> &mut Item {
+                &mut self.0
+            }
+        }
+        let mut lane: StagingLane<Item, Run> = StagingLane::new(2, 4);
+        assert!(lane.is_empty());
+        lane.start(7, Run(Item(70)));
+        lane.start(5, Run(Item(50)));
+        assert!(lane.push(Item(90)).is_ok());
+        assert_eq!(lane.oldest_running(), Some(5), "the lowest attempt is the oldest");
+        assert_eq!(lane.find_mut(|item| item.0 == 70), Some(&mut Item(70)), "a running one");
+        assert_eq!(lane.find_mut(|item| item.0 == 90), Some(&mut Item(90)), "a waiting one");
+        assert_eq!(lane.find_mut(|item| item.0 == 1), None);
+        assert_eq!(lane.drain().len(), 2, "the running ones are handed back to be stopped");
+        assert!(lane.is_empty());
     }
 
     #[tokio::test]
