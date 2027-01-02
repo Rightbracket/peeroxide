@@ -1911,35 +1911,6 @@ impl SwarmActor {
         self.room_at(occupancy, occupancy.taken - own, false)
     }
 
-    /// Take out of the dial queue the peers not to be dialled, those that
-    /// have since connected, been banned, or lost the last topic they were
-    /// found on, and forget them if nothing else keeps them. Returns whether
-    /// there were any.
-    fn prune_queue(&mut self) -> bool {
-        let stale: HashSet<[u8; 32]> = self
-            .queue
-            .iter()
-            .filter(|pk| {
-                self.connections.has(pk)
-                    || self.peers.get(*pk).is_none_or(|info| {
-                        info.banned || (info.topics.is_empty() && !info.explicit)
-                    })
-            })
-            .copied()
-            .collect();
-        if stale.is_empty() {
-            return false;
-        }
-        self.queue.retain(|pk| !stale.contains(pk));
-        for pk in &stale {
-            if let Some(info) = self.peers.get_mut(pk) {
-                info.queued = false;
-            }
-            self.maybe_forget(pk);
-        }
-        true
-    }
-
     fn attempt_connections(
         &mut self,
         connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
@@ -1962,7 +1933,27 @@ impl SwarmActor {
             self.queue
                 .sort_by_key(|pk| std::cmp::Reverse(dial_order(peers, joined, pk)));
 
-            if self.prune_queue() {
+            // A peer that has since connected, been banned, or lost the last
+            // topic it was found on is not dialled.
+            let stale: HashSet<[u8; 32]> = self
+                .queue
+                .iter()
+                .filter(|pk| {
+                    self.connections.has(pk)
+                        || self.peers.get(*pk).is_none_or(|info| {
+                            info.banned || (info.topics.is_empty() && !info.explicit)
+                        })
+                })
+                .copied()
+                .collect();
+            if !stale.is_empty() {
+                self.queue.retain(|pk| !stale.contains(pk));
+                for pk in &stale {
+                    if let Some(info) = self.peers.get_mut(pk) {
+                        info.queued = false;
+                    }
+                    self.maybe_forget(pk);
+                }
                 continue;
             }
 
