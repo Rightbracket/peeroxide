@@ -695,6 +695,9 @@ struct SwarmActor {
     slots_freed: bool,
     /// Where the results of dials go, once the actor runs.
     connect_result_tx: Option<mpsc::UnboundedSender<ConnectAttemptResult>>,
+    /// The peer whose inbound handshake the actor is making room for, which
+    /// the dial queue leaves alone meanwhile.
+    admitting: Option<[u8; 32]>,
     /// The inbound attempts made so far, numbering each in turn.
     next_attempt: u64,
     /// Connections the server side is setting up that hold a `max_peers`
@@ -983,6 +986,7 @@ pub async fn spawn(
         next_holepunch_id: 0,
         slots_freed: false,
         connect_result_tx: None,
+        admitting: None,
         next_attempt: 0,
         inbound_setups: BTreeMap::new(),
         passive_hp_event_tx,
@@ -1444,7 +1448,11 @@ impl SwarmActor {
             // an attempt's timeout would hold them.
             if let Some(tx) = self.connect_result_tx.clone() {
                 self.slots_freed = false;
+                // `peer` connects to us now: dialling it as well would start a
+                // second connection to the same peer.
+                self.admitting = peer.copied();
                 self.attempt_connections(&tx);
+                self.admitting = None;
             }
         }
         true
@@ -1682,7 +1690,11 @@ impl SwarmActor {
                 let explicit = self.peers.get(pk).is_some_and(|info| info.explicit);
                 self.dial_has_room(&occupancy, pk, explicit)
             };
-            let Some(next) = self.queue.iter().position(room) else {
+            let Some(next) = self
+                .queue
+                .iter()
+                .position(|pk| Some(pk) != self.admitting.as_ref() && room(pk))
+            else {
                 break;
             };
             let pk = self.queue.remove(next);

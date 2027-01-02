@@ -136,13 +136,28 @@ impl Net {
     }
 
     async fn round(&self, id: u64, secure: &SecurePayload, relay: usize, punching: bool) -> R<Option<HolepunchPayload>> {
+        // A client that asks for a punch names an address to punch to.
+        let addresses = if punching { vec![Ipv4Peer { host: "127.0.0.1".into(), port: 9 }] } else { vec![] };
+        let firewall = if punching { FIREWALL_CONSISTENT } else { FIREWALL_UNKNOWN };
+        self.round_with(id, secure, relay, punching, addresses, firewall).await
+    }
+
+    async fn round_with(
+        &self,
+        id: u64,
+        secure: &SecurePayload,
+        relay: usize,
+        punching: bool,
+        addresses: Vec<Ipv4Peer>,
+        firewall: u64,
+    ) -> R<Option<HolepunchPayload>> {
         let probe = HolepunchPayload {
             error: ERROR_NONE,
-            firewall: FIREWALL_UNKNOWN,
+            firewall,
             round: 0,
             connected: false,
             punching,
-            addresses: Some(vec![]),
+            addresses: Some(addresses),
             remote_address: None,
             token: Some([7; 32]),
             remote_token: None,
@@ -210,7 +225,7 @@ async fn handshake_via(
 }
 
 async fn with_timeout(name: &str, secs: u64, fut: impl std::future::Future<Output = R<()>>) {
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = dial_log();
     match tokio::time::timeout(Duration::from_secs(secs), fut).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => panic!("{name} failed: {e}"),
@@ -475,9 +490,8 @@ async fn a_handshake_that_cannot_be_staged_closes_no_attempt() {
 }
 
 /// A handshake that stages no puncher from a peer already connected is
-/// refused, and closes no
-/// other attempt on the way: the peer holds a slot already, so closing
-/// another's attempt would free nothing it could take.
+/// refused, and closes no other attempt on the way: the peer holds a slot
+/// already, so closing another's attempt would free nothing it could take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_already_connected_peer_closes_no_attempt() {
     with_timeout("connected peer", 90, async {
@@ -618,6 +632,139 @@ async fn a_peer_the_swarm_is_dialling_is_accepted_on_its_last_slot() {
             .await
             .map_err(|_| "the server set up no stream for the peer it is dialling")??;
 
+        server.destroy().await?;
+        client.destroy().await?;
+        for node in nodes {
+            let _ = node.destroy().await;
+        }
+        bs.destroy().await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// Records the swarm's debug events as `message pk=...` lines, to see which
+/// peers it dials.
+struct DialLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+struct Line(String);
+
+impl tracing::field::Visit for Line {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={:?}", field.name(), value));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DialLog {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() != "peeroxide::swarm" {
+            return;
+        }
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        self.0.lock().unwrap().push(line.0);
+    }
+}
+
+fn dial_log() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    static LOG: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<String>>>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _ = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer())
+            .with(DialLog(log.clone()))
+            .try_init();
+        log
+    })
+    .clone()
+}
+
+/// A peer waiting in the dial queue that connects to the swarm itself, while
+/// its handshake closes an attempt to make room, is not dialled as well: the
+/// swarm ends up with the one connection it accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_peer_that_connects_in_is_not_dialled_as_well() {
+    with_timeout("queued peer", 90, async {
+        let dial_log = dial_log();
+        let rt = UdxRuntime::new()?;
+        let (_, bs, _) = spawn(&rt, local_dht(vec![], false)).await?;
+        let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            let (_, node, _) = spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
+            node.bootstrapped().await?;
+            nodes.push(node);
+        }
+        let mut config = SwarmConfig::default();
+        config.dht = local_dht(bootstrap.clone(), false);
+        config.max_peers = 1;
+        let (_, server, mut server_conns) = spawn_swarm(config).await?;
+        let server_pk = server.key_pair().public_key;
+        let server_addr = Ipv4Peer { host: "127.0.0.1".into(), port: server.dht().local_port().await? };
+        server.join([0x5a; 32], { let mut o = JoinOpts::default(); o.client = false; o }).await?;
+        server.flush().await?;
+
+        let mut peer_config = SwarmConfig::default();
+        peer_config.dht = local_dht(bootstrap.clone(), false);
+        let (_, peer, _peer_conns) = spawn_swarm(peer_config).await?;
+        let peer_pk = peer.key_pair().public_key;
+        peer.join([0x44; 32], JoinOpts::default()).await?;
+        peer.flush().await?;
+
+        // An attempt whose client listens at the address it claims holds the
+        // one slot.
+        let (_, client, _) = spawn(&rt, local_dht(bootstrap, true)).await?;
+        client.bootstrapped().await?;
+        let socket = client.server_socket().await?.ok_or("client has no socket")?;
+        let dial_addr = std::net::SocketAddr::from(([127, 0, 0, 1], server_addr.port));
+        let stream_id = peeroxide_dht::hyperdht::alloc_stream_id();
+        let stream = rt.create_stream(stream_id).await?;
+        let mut payload = client_noise_payload();
+        payload.firewall = FIREWALL_OPEN;
+        payload.udx = Some(UdxInfo { version: 1, reusable_socket: true, id: u64::from(stream_id), seq: 0 });
+        let kp = KeyPair::generate();
+        let mut nw = NoiseWrap::new_initiator(
+            NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+            server_pk,
+        );
+        let request = Router::encode_client_handshake(nw.send(&payload)?, None, Some(server_addr.clone()))?;
+        let value = request_via(&client, server_pk, &server_addr, PEER_HANDSHAKE, request)
+            .await?
+            .ok_or("no reply")?;
+        let reply = nw.recv(&decode_handshake_from_bytes(&value)?.noise)?;
+        let server_stream_id = u32::try_from(reply.udx.ok_or("no udx info")?.id)?;
+        stream.connect(&socket, server_stream_id, dial_addr).await?;
+
+        // The peer waits in the server's dial queue for a slot, and then
+        // connects in itself.
+        server.join_peer(peer_pk).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        peer.join_peer(server_pk).await?;
+
+        let mut from_peer = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while let Ok(Some(conn)) = tokio::time::timeout_at(deadline, server_conns.recv()).await {
+            if conn.remote_public_key() == &peer_pk {
+                from_peer += 1;
+            }
+        }
+        assert_eq!(from_peer, 1, "one connection with the peer");
+        // The queued dial to the peer may start once its connection is gone,
+        // not while the handshake that made room for it is being answered.
+        let peer_hex = hex::encode(&peer_pk[..4]);
+        let (dialled, closed) = {
+            let log = dial_log.lock().unwrap();
+            let first = |text: &str| log.iter().position(|l| l.contains(text) && l.contains(&peer_hex));
+            (first("connecting to peer"), first("connection closed"))
+        };
+        assert!(
+            dialled.is_none() || closed.zip(dialled).is_some_and(|(closed, dialled)| dialled > closed),
+            "the swarm dialled a peer that was connecting in: dial at {dialled:?}, connection closed at {closed:?}"
+        );
+
+        peer.destroy().await?;
         server.destroy().await?;
         client.destroy().await?;
         for node in nodes {
