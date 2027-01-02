@@ -17,6 +17,20 @@ fn bin_path() -> std::path::PathBuf {
     assert_cmd::cargo::cargo_bin("peeroxide")
 }
 
+/// Limit for a test that starts a bootstrap node on its own runtime and then
+/// runs one command against it.
+///
+/// The limit can end a bootstrap start that never finishes, but not the
+/// command: `#[tokio::test]` waits for `spawn_blocking` work when its runtime
+/// drops, so a command still running at the limit fails its test as timed out
+/// only once it exits. For the same reason, a test that only runs one command
+/// carries no limit. It sits far above the commands' own run time because a
+/// loaded machine can delay their end by many seconds, and so can another
+/// test's child that inherited one of their output pipes: on macOS, std marks a
+/// new pipe close-on-exec in a separate step, so a child spawned by another
+/// test thread in that gap holds the pipe open until it exits.
+const BOOTSTRAP_COMMAND_LIMIT: Duration = Duration::from_secs(60);
+
 async fn spawn_bootstrap() -> (u16, BootstrapNode) {
     let rt = UdxRuntime::new().unwrap();
     let mut dht_cfg = DhtConfig::default();
@@ -104,14 +118,16 @@ async fn test_node_starts_and_binds() {
         let found = tokio::time::timeout(Duration::from_secs(10), handle).await;
         kill_child(&mut child);
 
-        match found {
-            Ok(Ok(Some(line))) => {
-                assert!(line.contains("127.0.0.1:"), "expected address in: {line}");
-            }
-            _ => {
-                // Node ran without crashing — acceptable even if it didn't print to stdout
-            }
-        }
+        let line = match found {
+            Ok(Ok(Some(line))) => line,
+            other => panic!("node printed no 127.0.0.1:<port> line: {other:?}"),
+        };
+        let port: u16 = line
+            .trim()
+            .strip_prefix("127.0.0.1:")
+            .and_then(|p| p.parse().ok())
+            .unwrap_or_else(|| panic!("expected 127.0.0.1:<port>, got: {line}"));
+        assert_ne!(port, 0, "node reported port 0: {line}");
     })
     .await;
 
@@ -195,7 +211,7 @@ fn test_node_rejects_invalid_public_host() {
 
 #[tokio::test]
 async fn test_lookup_empty_topic() {
-    let result = tokio::time::timeout(Duration::from_secs(20), async {
+    let result = tokio::time::timeout(BOOTSTRAP_COMMAND_LIMIT, async {
         let (port, _bs) = spawn_bootstrap().await;
         let bs_addr = format!("127.0.0.1:{port}");
 
@@ -294,36 +310,33 @@ async fn test_announce_then_lookup() {
 
 #[tokio::test]
 async fn test_config_file_loading() {
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("test-config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("test-config.toml");
 
-        let mut f = std::fs::File::create(&config_path).unwrap();
-        writeln!(f, "[network]").unwrap();
-        writeln!(f, "bootstrap = [\"127.0.0.1:19999\"]").unwrap();
+    let mut f = std::fs::File::create(&config_path).unwrap();
+    writeln!(f, "[network]").unwrap();
+    writeln!(f, "bootstrap = \"127.0.0.1:19999\"").unwrap();
 
-        let config_str = config_path.to_str().unwrap().to_string();
-        let output = tokio::task::spawn_blocking(move || {
-            Command::new(bin_path())
-                .args([
-                    "--config", &config_str,
-                    "lookup", "--help",
-                ])
-                .output()
-                .expect("failed to run with --config")
-        })
-        .await
-        .unwrap();
-
-        assert!(
-            output.status.success(),
-            "config loading failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    let config_str = config_path.to_str().unwrap().to_string();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(bin_path())
+            .args([
+                "--config", &config_str,
+                "--no-public",
+                "lookup", "config-loading-topic",
+            ])
+            .output()
+            .expect("failed to run with --config")
     })
-    .await;
+    .await
+    .unwrap();
 
-    assert!(result.is_ok(), "test_config_file_loading timed out");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "a bootstrap string instead of a list was accepted");
+    assert!(
+        stderr.contains("invalid config file"),
+        "expected the config file to be rejected, got: {stderr}"
+    );
 }
 
 // ── Test: dd put then get (local DHT) ───────────────────────────────────────
@@ -409,62 +422,52 @@ async fn test_dd_local_roundtrip() {
 
 #[tokio::test]
 async fn test_dd_get_json_requires_output() {
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
-        let output = tokio::task::spawn_blocking(move || {
-            Command::new(bin_path())
-                .args(["dd", "get", "--json", "--passphrase", "x"])
-                .output()
-                .expect("failed to run dd get --json")
-        })
-        .await
-        .unwrap();
-
-        assert!(!output.status.success(), "command unexpectedly succeeded");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("--output") || stderr.contains("required"),
-            "expected validation message mentioning --output, got: {stderr}"
-        );
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(bin_path())
+            .args(["dd", "get", "--json", "--passphrase", "x"])
+            .output()
+            .expect("failed to run dd get --json")
     })
-    .await;
+    .await
+    .unwrap();
 
-    assert!(result.is_ok(), "test_dd_get_json_requires_output timed out");
+    assert!(!output.status.success(), "command unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--output") || stderr.contains("required"),
+        "expected validation message mentioning --output, got: {stderr}"
+    );
 }
 
 // ── Test: --help works for all subcommands ──────────────────────────────────
 
 #[tokio::test]
 async fn test_help_all_subcommands() {
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
-        let subcommands = ["init", "node", "lookup", "announce", "ping", "cp", "dd"];
+    let subcommands = ["init", "node", "lookup", "announce", "ping", "cp", "dd"];
 
-        for subcmd in subcommands {
-            let subcmd_owned = subcmd.to_string();
-            let output = tokio::task::spawn_blocking(move || {
-                Command::new(bin_path())
-                    .args([&subcmd_owned, "--help"])
-                    .output()
-                    .expect("failed to run --help")
-            })
-            .await
-            .unwrap();
+    for subcmd in subcommands {
+        let subcmd_owned = subcmd.to_string();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(bin_path())
+                .args([&subcmd_owned, "--help"])
+                .output()
+                .expect("failed to run --help")
+        })
+        .await
+        .unwrap();
 
-            assert!(
-                output.status.success(),
-                "{subcmd} --help failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        assert!(
+            output.status.success(),
+            "{subcmd} --help failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
 
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                !stdout.is_empty(),
-                "{subcmd} --help produced no output"
-            );
-        }
-    })
-    .await;
-
-    assert!(result.is_ok(), "test_help_all_subcommands timed out");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.is_empty(),
+            "{subcmd} --help produced no output"
+        );
+    }
 }
 
 // ── Test: init creates config file ──────────────────────────────────────────
@@ -998,7 +1001,7 @@ async fn test_global_help() {
 
 #[tokio::test]
 async fn test_ping_direct_json() {
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = tokio::time::timeout(BOOTSTRAP_COMMAND_LIMIT, async {
         let (port, _bs) = spawn_bootstrap().await;
         let target = format!("127.0.0.1:{port}");
 
@@ -1052,7 +1055,7 @@ async fn test_ping_direct_json() {
 
 #[tokio::test]
 async fn test_ping_count_repeated() {
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = tokio::time::timeout(BOOTSTRAP_COMMAND_LIMIT, async {
         let (port, _bs) = spawn_bootstrap().await;
         let target = format!("127.0.0.1:{port}");
 
@@ -1505,39 +1508,35 @@ async fn test_cp_no_public_flag_roundtrip() {
 
 #[tokio::test]
 async fn test_cp_isolated_no_bootstrap_times_out() {
-    let result = tokio::time::timeout(Duration::from_secs(20), async {
-        let dir = tempfile::tempdir().unwrap();
-        let dest_path = dir.path().join("should_not_exist.txt");
-        let dest_str = dest_path.to_str().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let dest_path = dir.path().join("should_not_exist.txt");
+    let dest_str = dest_path.to_str().unwrap().to_string();
 
-        let recv_output = tokio::task::spawn_blocking(move || {
-            Command::new(bin_path())
-                .args([
-                    "--no-default-config",
-                    "cp", "recv",
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    &dest_str,
-                    "--yes",
-                    "--force",
-                    "--timeout", "5",
-                ])
-                .output()
-                .expect("failed to run cp recv")
-        })
-        .await
-        .unwrap();
-
-        assert!(
-            !recv_output.status.success(),
-            "isolated cp recv should fail (no bootstrap → no discovery → timeout)"
-        );
-        assert!(
-            !dest_path.exists(),
-            "no file should be created when recv times out"
-        );
+    let recv_output = tokio::task::spawn_blocking(move || {
+        Command::new(bin_path())
+            .args([
+                "--no-default-config",
+                "cp", "recv",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                &dest_str,
+                "--yes",
+                "--force",
+                "--timeout", "5",
+            ])
+            .output()
+            .expect("failed to run cp recv")
     })
-    .await;
-    assert!(result.is_ok(), "test_cp_isolated_no_bootstrap_times_out timed out");
+    .await
+    .unwrap();
+
+    assert!(
+        !recv_output.status.success(),
+        "isolated cp recv should fail (no bootstrap → no discovery → timeout)"
+    );
+    assert!(
+        !dest_path.exists(),
+        "no file should be created when recv times out"
+    );
 }
 
 #[tokio::test]
@@ -1886,13 +1885,13 @@ async fn test_dd_wrong_passphrase_fails() {
 
         tokio::time::sleep(Duration::from_secs(3)).await;
 
-        let wrong_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let bs_addr_clone2 = bs_addr.clone();
         let pickup_output = tokio::task::spawn_blocking(move || {
             Command::new(bin_path())
                 .args([
                     "--no-default-config", "--no-public",
-                    "dd", "get", wrong_key,
+                    "dd", "get",
+                    "--passphrase", "wrong-secret-passphrase",
                     "--bootstrap", &bs_addr_clone2,
                     "--timeout", "8",
                     "--no-ack",
@@ -1907,7 +1906,12 @@ async fn test_dd_wrong_passphrase_fails() {
 
         assert!(
             !pickup_output.status.success(),
-            "get with wrong key should fail, but succeeded"
+            "get with the wrong passphrase found the drop"
+        );
+        let stderr = String::from_utf8_lossy(&pickup_output.stderr);
+        assert!(
+            stderr.contains("timeout") || stderr.contains("not found"),
+            "expected timeout/not-found in stderr, got: {stderr}"
         );
     })
     .await;
