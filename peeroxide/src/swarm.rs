@@ -143,7 +143,9 @@ pub struct SwarmConfig {
     /// until its stream closes, which can be after the [`SwarmConnection`]
     /// is dropped; see [`SwarmConnection`] for when the slot is freed. Peers
     /// joined with [`SwarmHandle::join_peer`] take slots too, and hold dials
-    /// of peers found on topics to a share of them.
+    /// of peers found on topics to a share of them. A peer found on a topic
+    /// while no slot is free waits in the dial queue, and is dialled once one
+    /// frees, as in Node.
     ///
     /// A connection the swarm accepts takes its slot before its peer has
     /// connected. When a new one finds no slot free, the swarm closes the one
@@ -1316,10 +1318,11 @@ impl SwarmActor {
                 if self.connections.has(&public_key) {
                     return;
                 }
-                if self.connections.len() >= self.config.max_peers {
-                    return;
-                }
 
+                // Recorded and queued however many slots are taken: the dial
+                // waits for room in `attempt_connections`, as Node's
+                // `_handlePeer` queues every peer found and its
+                // `_attemptClientConnections` waits for `_withinMaxPeers`.
                 let info = self
                     .peers
                     .entry(public_key)
