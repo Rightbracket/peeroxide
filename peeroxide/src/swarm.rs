@@ -3424,81 +3424,29 @@ mod tests {
         built.actor.dht.destroy().await.unwrap();
     }
 
-    /// A swarm actor as `spawn` makes one, over a DHT node on loopback that
+    /// A swarm actor as `build` makes one, over a DHT node on loopback that
     /// knows no other, with `held` of its `max_peers` slots taken by
     /// connections. The actor handles only what a test hands it.
     struct Actor {
         actor: SwarmActor,
         connect_result_tx: mpsc::UnboundedSender<ConnectAttemptResult>,
         held: Vec<ConnectionSlot>,
-        _runtime: UdxRuntime,
-        _server_rx: mpsc::UnboundedReceiver<ServerEvent>,
+        inbox: Inbox,
+        _handle: SwarmHandle,
         _conn_rx: mpsc::Receiver<SwarmConnection>,
-        _discovery_rx: mpsc::UnboundedReceiver<DiscoveryEvent>,
-        _passive_hp_rx: mpsc::UnboundedReceiver<PassiveHolepunchEvent>,
-        slot_release_rx: mpsc::UnboundedReceiver<SlotRelease>,
+        _runtime: UdxRuntime,
         _connect_result_rx: mpsc::UnboundedReceiver<ConnectAttemptResult>,
     }
 
     impl Actor {
         async fn start(max_peers: usize, held: usize) -> Self {
-            let runtime = UdxRuntime::new().unwrap();
-            let mut dht = HyperDhtConfig::default();
-            dht.dht.bootstrap = vec![];
-            dht.dht.host = "127.0.0.1".to_string();
-            dht.dht.port = 0;
-            let (_, dht, server_rx) = hyperdht::spawn(&runtime, dht).await.unwrap();
-            let (conn_tx, conn_rx) = mpsc::channel(64);
-            let (discovery_event_tx, discovery_rx) = mpsc::unbounded_channel();
-            let (passive_hp_event_tx, passive_hp_rx) = mpsc::unbounded_channel();
-            let (slot_release_tx, slot_release_rx) = mpsc::unbounded_channel();
+            let mut config = SwarmConfig { max_peers, ..SwarmConfig::default() };
+            config.dht.dht.host = "127.0.0.1".to_string();
+            let Built { mut actor, inbox, handle, conn_rx, runtime, .. } =
+                build(config).await.unwrap();
+            // As the actor's loop does before it handles anything.
             let (connect_result_tx, connect_result_rx) = mpsc::unbounded_channel();
-            let config = SwarmConfig { max_peers, ..SwarmConfig::default() };
-            let mut actor = SwarmActor {
-                key_pair: KeyPair::generate(),
-                dht,
-                config: ActorConfig {
-                    max_peers,
-                    max_parallel: config.max_parallel,
-                    firewall: config.firewall,
-                    relay_through: None,
-                    relay_address: None,
-                    local_connection: config.local_connection,
-                    limits: config.connection_limits(),
-                    relay_control_limits: config.relay_control_limits(),
-                },
-                runtime_handle: runtime.handle(),
-                local_port: 0,
-                topics: HashMap::new(),
-                discovery_event_tx,
-                peers: HashMap::new(),
-                connections: ConnectionSet::new(slot_release_tx),
-                queue: Vec::new(),
-                conn_tx,
-                server_registered: false,
-                relay_address: None,
-                dialing: HashSet::new(),
-                joined: HashMap::new(),
-                next_joined: 0,
-                flush_waiters: Vec::new(),
-                destroy_reply: None,
-                connects: HashMap::new(),
-                pending_handshakes: HashMap::new(),
-                retry_tokens: HashMap::new(),
-                next_retry_token: 0,
-                next_join: 0,
-                next_holepunch_id: 0,
-                slots_freed: false,
-                connect_result_tx: Some(connect_result_tx.clone()),
-                admitting: None,
-                next_attempt: 0,
-                inbound_setups: BTreeMap::new(),
-                passive_hp_event_tx,
-                handshake_replies: HandshakeReplyCache::new(
-                    HANDSHAKE_REPLY_TTL,
-                    HANDSHAKE_REPLY_CACHE_CAPACITY,
-                ),
-            };
+            actor.connect_result_tx = Some(connect_result_tx.clone());
             let held = (0..held)
                 .map(|_| actor.connections.add(rand::random(), false))
                 .collect();
@@ -3506,12 +3454,10 @@ mod tests {
                 actor,
                 connect_result_tx,
                 held,
-                _runtime: runtime,
-                _server_rx: server_rx,
+                inbox,
+                _handle: handle,
                 _conn_rx: conn_rx,
-                _discovery_rx: discovery_rx,
-                _passive_hp_rx: passive_hp_rx,
-                slot_release_rx,
+                _runtime: runtime,
                 _connect_result_rx: connect_result_rx,
             }
         }
@@ -3542,7 +3488,7 @@ mod tests {
         /// release of its slot.
         fn close_held(&mut self) {
             drop(self.held.pop().expect("a connection held"));
-            let released = self.slot_release_rx.try_recv().expect("its slot released");
+            let released = self.inbox.slot_release_rx.try_recv().expect("its slot released");
             let tx = self.connect_result_tx.clone();
             self.actor.handle_slot_released(released, &tx);
         }
