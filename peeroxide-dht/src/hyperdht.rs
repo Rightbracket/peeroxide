@@ -1856,6 +1856,11 @@ impl HyperDhtHandle {
         let handshake_value =
             Router::encode_client_handshake(noise_bytes, None, None)?;
 
+        // dht-rpc's defaults, 1 s a try and 3 resends of the same message, as
+        // Node's `router.peerHandshake` sends it. A server that sheds a
+        // handshake under load sends nothing back, so one long try would cost
+        // the dial its whole wait; a resend is answered once the burst passes,
+        // and servers answer a resend with the reply they gave the first.
         let resp = self
             .dht
             .request(
@@ -1864,8 +1869,8 @@ impl HyperDhtHandle {
                     command: PEER_HANDSHAKE,
                     target: Some(target),
                     value: Some(handshake_value),
-                    timeout_ms: Some(10000),
-                    retries: Some(0),
+                    timeout_ms: None,
+                    retries: None,
                 },
                 &relay.host,
                 relay.port,
