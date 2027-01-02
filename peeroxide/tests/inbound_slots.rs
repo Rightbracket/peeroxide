@@ -993,3 +993,39 @@ async fn a_waiting_dial_is_not_starved_by_arriving_clients() {
     })
     .await;
 }
+
+/// A peer found on a topic while the swarm's last slot is held by that
+/// peer's own staged holepunch is dialled at once: the slot it would take is
+/// its own. It is not left waiting for the holepunch to be given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_found_peer_whose_own_punch_holds_the_last_slot_is_dialled() {
+    with_timeout("own slot", 60, async {
+        let dial_log = dial_log();
+        let net = Net::start(1, 0).await?;
+        let kp = KeyPair::generate();
+        let topic = [0x5d; 32];
+        net.client.announce(topic, &kp, &[]).await?;
+        let staged = offer(&net, &kp, client_noise_payload(), 0).await?;
+        let id = staged.hp_id.ok_or("no holepunch offered")?;
+
+        net.server.join(topic, {
+            let mut opts = JoinOpts::default();
+            opts.server = false;
+            opts
+        })
+        .await?;
+        net.server.flush().await?;
+        let peer_hex = hex::encode(&kp.public_key[..4]);
+        wait_for("the dial of the peer found", async || {
+            let log = dial_log.lock().unwrap();
+            log.iter().any(|l| l.contains("connecting to peer") && l.contains(&peer_hex)).then_some(())
+        })
+        .await?;
+        assert!(
+            net.probe(id, &staged.secure, 0).await?.is_some(),
+            "the peer was dialled while its staged holepunch still held the slot"
+        );
+        net.destroy().await
+    })
+    .await;
+}

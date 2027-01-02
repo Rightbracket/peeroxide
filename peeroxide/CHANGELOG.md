@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A swarm connection sends a keep-alive 5 s after its last write, as Node's Hyperswarm does, so one whose remote vanished while idle ends and frees its `max_peers` slot. It is sent while the application waits in `peer.stream.read()` or runs a `Mux` over the stream, and after `into_split` only when the application calls `write_keep_alive_when_idle`; a connection held without either keeps its slot (see the `peeroxide-dht` changelog). `peer.stream.set_keep_alive(..)` changes the interval or turns it off. Item 2 of issue #62.
 
+### Changed
+
+- While no peer in the dial queue can have a `max_peers` slot, the swarm does not sort or read the queue, as Node's hyperswarm stops its dial loop at once; the slots in use are counted from the dials in flight and the peers joined by hand, not from every peer the swarm knows.
+
 ### Fixed
 
 - When a swarm has no free `max_peers` slot, a new peer that connects to it is admitted by closing the connection the swarm accepted longest ago whose peer has not yet connected: a staged holepunch first, then a connection being set up. A holepunch that is running is not closed, and no one host runs more than 4 at once; a handshake that finds no room stages no puncher. A dial waiting for a slot takes one freed for a new client before that client does.

@@ -717,7 +717,14 @@ struct SwarmActor {
     server_registered: bool,
     relay_address: Option<Ipv4Peer>,
 
-    active_connects: usize,
+    /// The peers being dialled, one dial each: the dials in flight, at most
+    /// `max_parallel`. The slots promised to dials are counted from it, and
+    /// the peers joined by hand from `joined`, rather than by walking every
+    /// peer known, so that counting costs the same however many peers were
+    /// found.
+    dialing: HashSet<[u8; 32]>,
+    /// The peers joined with `join_peer`.
+    joined: HashSet<[u8; 32]>,
     flush_waiters: Vec<oneshot::Sender<Result<(), SwarmError>>>,
     /// The caller of the `destroy()` that ended the actor, answered once
     /// the swarm has shut down.
@@ -1158,7 +1165,8 @@ async fn build(config: SwarmConfig) -> Result<Built, SwarmError> {
             host: addr.ip().to_string(),
             port: addr.port(),
         }),
-        active_connects: 0,
+        dialing: HashSet::new(),
+        joined: HashSet::new(),
         flush_waiters: Vec::new(),
         destroy_reply: None,
         connects: HashMap::new(),
@@ -1444,6 +1452,7 @@ impl SwarmActor {
             return;
         }
         let connected = self.connections.has(&public_key);
+        self.joined.insert(public_key);
         let info = self
             .peers
             .entry(public_key)
@@ -1473,6 +1482,7 @@ impl SwarmActor {
             return;
         };
         info.explicit = false;
+        self.joined.remove(&public_key);
         // Kept for nothing else, it is not dialled again, and a later
         // `join_peer` starts afresh.
         if info.topics.is_empty() && info.queued {
@@ -1623,11 +1633,7 @@ impl SwarmActor {
     /// [`Self::slots_taken`] for a peer that may not be known yet.
     fn slots_taken_excluding(&self, peer: Option<&[u8; 32]>) -> usize {
         let promised = |pk: &[u8; 32]| Some(pk) != peer && !self.connections.has(pk);
-        let dialing = self
-            .peers
-            .values()
-            .filter(|info| info.connecting && promised(&info.public_key))
-            .count();
+        let dialing = self.dialing.iter().filter(|pk| promised(pk)).count();
         let staged = self
             .connects
             .values()
@@ -1805,7 +1811,7 @@ impl SwarmActor {
         let mut occupancy = Occupancy {
             taken: self.connections.len(),
             promised_to: HashMap::new(),
-            joined: 0,
+            joined: self.joined.len(),
             unconnected_joined: 0,
         };
         let mut promise = |pk: [u8; 32]| {
@@ -1814,15 +1820,13 @@ impl SwarmActor {
                 *occupancy.promised_to.entry(pk).or_insert(0) += 1;
             }
         };
-        for info in self.peers.values().filter(|info| info.connecting) {
-            promise(info.public_key);
+        for pk in &self.dialing {
+            promise(*pk);
         }
         for entry in self.connects.values() {
             promise(entry.remote_pk);
         }
-        for info in self.peers.values().filter(|info| info.explicit) {
-            occupancy.joined += 1;
-            let pk = &info.public_key;
+        for pk in &self.joined {
             if !occupancy.promised_to.contains_key(pk) && !self.connections.has(pk) {
                 occupancy.unconnected_joined += 1;
             }
@@ -1836,8 +1840,15 @@ impl SwarmActor {
     /// `_withinMaxPeers`, and leaves a slot for each such peer not yet
     /// connected, which Node lets past `max_peers`.
     fn dial_has_room(&self, occupancy: &Occupancy, peer: &[u8; 32], explicit: bool) -> bool {
-        let max = self.config.max_peers;
         let taken = occupancy.taken - occupancy.promised_to.get(peer).copied().unwrap_or(0);
+        self.room_at(occupancy, taken, explicit)
+    }
+
+    /// [`Self::dial_has_room`] for a peer that sees `taken` slots taken. It
+    /// never holds for fewer slots than for more, and it holds for a peer
+    /// joined by hand wherever it does for one found on a topic.
+    fn room_at(&self, occupancy: &Occupancy, taken: usize, explicit: bool) -> bool {
+        let max = self.config.max_peers;
         if explicit {
             return taken < max;
         }
@@ -1850,38 +1861,80 @@ impl SwarmActor {
         factor * taken < max && taken + occupancy.unconnected_joined < max
     }
 
+    /// Whether a peer in the dial queue may have room for a dial, judged
+    /// without reading the queue, in time that does not grow with it: from
+    /// the fewest slots any queued peer sees taken, which leaves out the
+    /// promises to that peer, under the rule for peers joined by hand when
+    /// one is queued, and for peers found on topics when none is. It holds
+    /// whenever [`Self::dial_has_room`] holds for a peer the pass may dial.
+    fn queue_may_have_room(&self, occupancy: &Occupancy) -> bool {
+        let candidate = |pk: &[u8; 32]| {
+            Some(pk) != self.admitting.as_ref()
+                && self.peers.get(pk).is_some_and(|info| info.queued)
+        };
+        let own = occupancy
+            .promised_to
+            .iter()
+            .filter(|(pk, _)| candidate(pk))
+            .map(|(_, promised)| *promised)
+            .max()
+            .unwrap_or(0);
+        let explicit = self.joined.iter().any(candidate);
+        self.room_at(occupancy, occupancy.taken - own, explicit)
+    }
+
+    /// Take out of the dial queue the peers not to be dialled, those that
+    /// have since connected, been banned, or lost the last topic they were
+    /// found on, and forget them if nothing else keeps them. Returns whether
+    /// there were any.
+    fn prune_queue(&mut self) -> bool {
+        let stale: HashSet<[u8; 32]> = self
+            .queue
+            .iter()
+            .filter(|pk| {
+                self.connections.has(pk)
+                    || self.peers.get(*pk).is_none_or(|info| {
+                        info.banned || (info.topics.is_empty() && !info.explicit)
+                    })
+            })
+            .copied()
+            .collect();
+        if stale.is_empty() {
+            return false;
+        }
+        self.queue.retain(|pk| !stale.contains(pk));
+        for pk in &stale {
+            if let Some(info) = self.peers.get_mut(pk) {
+                info.queued = false;
+            }
+            self.maybe_forget(pk);
+        }
+        true
+    }
+
     fn attempt_connections(
         &mut self,
         connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
     ) {
-        while self.active_connects < self.config.max_parallel && !self.queue.is_empty() {
+        while self.dialing.len() < self.config.max_parallel && !self.queue.is_empty() {
+            // A full swarm keeps every peer it finds queued, and this runs on
+            // almost every event: while no peer in the queue can have room,
+            // the queue is not read, as Node's `_attemptClientConnections`
+            // stops at once while `_shouldConnect` is false. A queued peer
+            // that has connected in meanwhile stays queued until a pass reads
+            // it, as Node skips one only when it comes to dial it.
+            let occupancy = self.occupancy();
+            if !self.queue_may_have_room(&occupancy) {
+                break;
+            }
+
             // Peers joined by hand first, as Node dials them ahead of its
             // queue; then by priority, descending.
             let peers = &self.peers;
             self.queue
                 .sort_by_key(|pk| std::cmp::Reverse(dial_order(peers, pk)));
 
-            // A peer that has since connected, been banned, or lost the last
-            // topic it was found on is not dialled.
-            let stale: HashSet<[u8; 32]> = self
-                .queue
-                .iter()
-                .filter(|pk| {
-                    self.connections.has(pk)
-                        || self.peers.get(*pk).is_none_or(|info| {
-                            info.banned || (info.topics.is_empty() && !info.explicit)
-                        })
-                })
-                .copied()
-                .collect();
-            if !stale.is_empty() {
-                self.queue.retain(|pk| !stale.contains(pk));
-                for pk in &stale {
-                    if let Some(info) = self.peers.get_mut(pk) {
-                        info.queued = false;
-                    }
-                    self.maybe_forget(pk);
-                }
+            if self.prune_queue() {
                 continue;
             }
 
@@ -1889,7 +1942,6 @@ impl SwarmActor {
             // (one joined by hand, or one found on a topic past its share)
             // does not hold up one that has, such as a peer with a slot
             // staged for it already.
-            let occupancy = self.occupancy();
             let room = |pk: &[u8; 32]| {
                 let explicit = self.peers.get(pk).is_some_and(|info| info.explicit);
                 self.dial_has_room(&occupancy, pk, explicit)
@@ -1912,7 +1964,7 @@ impl SwarmActor {
                 vec![]
             };
 
-            self.active_connects += 1;
+            self.dialing.insert(pk);
             let dht = self.dht.clone();
             let key_pair = self.key_pair.clone();
             let result_tx = connect_result_tx.clone();
@@ -1966,7 +2018,7 @@ impl SwarmActor {
         result: ConnectAttemptResult,
         connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
     ) {
-        self.active_connects = self.active_connects.saturating_sub(1);
+        self.dialing.remove(&result.public_key);
 
         if let Some(info) = self.peers.get_mut(&result.public_key) {
             info.connecting = false;
@@ -3341,6 +3393,199 @@ mod tests {
         assert!(actor.peers[&by_hand].explicit);
         assert!(actor.retry_tokens.contains_key(&by_hand));
         built.actor.dht.destroy().await.unwrap();
+    }
+
+    /// A swarm actor as `spawn` makes one, over a DHT node on loopback that
+    /// knows no other, with `held` of its `max_peers` slots taken by
+    /// connections. The actor handles only what a test hands it.
+    struct Actor {
+        actor: SwarmActor,
+        connect_result_tx: mpsc::UnboundedSender<ConnectAttemptResult>,
+        _held: Vec<ConnectionSlot>,
+        _runtime: UdxRuntime,
+        _server_rx: mpsc::UnboundedReceiver<ServerEvent>,
+        _conn_rx: mpsc::Receiver<SwarmConnection>,
+        _discovery_rx: mpsc::UnboundedReceiver<DiscoveryEvent>,
+        _passive_hp_rx: mpsc::UnboundedReceiver<PassiveHolepunchEvent>,
+        _slot_release_rx: mpsc::UnboundedReceiver<SlotRelease>,
+        _connect_result_rx: mpsc::UnboundedReceiver<ConnectAttemptResult>,
+    }
+
+    impl Actor {
+        async fn start(max_peers: usize, held: usize) -> Self {
+            let runtime = UdxRuntime::new().unwrap();
+            let mut dht = HyperDhtConfig::default();
+            dht.dht.bootstrap = vec![];
+            dht.dht.host = "127.0.0.1".to_string();
+            dht.dht.port = 0;
+            let (_, dht, server_rx) = hyperdht::spawn(&runtime, dht).await.unwrap();
+            let (conn_tx, conn_rx) = mpsc::channel(64);
+            let (discovery_event_tx, discovery_rx) = mpsc::unbounded_channel();
+            let (passive_hp_event_tx, passive_hp_rx) = mpsc::unbounded_channel();
+            let (slot_release_tx, slot_release_rx) = mpsc::unbounded_channel();
+            let (connect_result_tx, connect_result_rx) = mpsc::unbounded_channel();
+            let config = SwarmConfig { max_peers, ..SwarmConfig::default() };
+            let mut actor = SwarmActor {
+                key_pair: KeyPair::generate(),
+                dht,
+                config: ActorConfig {
+                    max_peers,
+                    max_parallel: config.max_parallel,
+                    firewall: config.firewall,
+                    relay_through: None,
+                    relay_address: None,
+                    local_connection: config.local_connection,
+                    limits: config.connection_limits(),
+                    relay_control_limits: config.relay_control_limits(),
+                },
+                runtime_handle: runtime.handle(),
+                local_port: 0,
+                topics: HashMap::new(),
+                discovery_event_tx,
+                peers: HashMap::new(),
+                connections: ConnectionSet::new(slot_release_tx),
+                queue: Vec::new(),
+                conn_tx,
+                server_registered: false,
+                relay_address: None,
+                dialing: HashSet::new(),
+                joined: HashSet::new(),
+                flush_waiters: Vec::new(),
+                connects: HashMap::new(),
+                pending_handshakes: HashMap::new(),
+                retry_tokens: HashMap::new(),
+                next_retry_token: 0,
+                next_join: 0,
+                next_holepunch_id: 0,
+                slots_freed: false,
+                connect_result_tx: Some(connect_result_tx.clone()),
+                admitting: None,
+                next_attempt: 0,
+                inbound_setups: BTreeMap::new(),
+                passive_hp_event_tx,
+                handshake_replies: HandshakeReplyCache::new(
+                    HANDSHAKE_REPLY_TTL,
+                    HANDSHAKE_REPLY_CACHE_CAPACITY,
+                ),
+            };
+            let held = (0..held)
+                .map(|_| actor.connections.add(rand::random(), false))
+                .collect();
+            Self {
+                actor,
+                connect_result_tx,
+                _held: held,
+                _runtime: runtime,
+                _server_rx: server_rx,
+                _conn_rx: conn_rx,
+                _discovery_rx: discovery_rx,
+                _passive_hp_rx: passive_hp_rx,
+                _slot_release_rx: slot_release_rx,
+                _connect_result_rx: connect_result_rx,
+            }
+        }
+
+        /// Join `topic` as a client, as `SwarmHandle::join` does.
+        fn join(&mut self, topic: [u8; 32]) {
+            self.actor.do_join(topic, false, true).unwrap();
+        }
+
+        /// A lookup of `topic` that finds `peers`, as the topic's discovery
+        /// reports a lookup: each peer found, then the refresh done.
+        fn find(&mut self, topic: [u8; 32], peers: &[[u8; 32]]) {
+            let join = self.actor.topics[&topic].join;
+            let tx = self.connect_result_tx.clone();
+            for &public_key in peers {
+                let found = DiscoveryEvent::PeerFound { public_key, relay_addresses: vec![], topic, join };
+                self.actor.handle_discovery_event(found, &tx);
+            }
+            self.actor.handle_discovery_event(DiscoveryEvent::RefreshComplete { topic, join }, &tx);
+        }
+
+        fn join_peer(&mut self, public_key: [u8; 32]) {
+            let tx = self.connect_result_tx.clone();
+            self.actor.do_join_peer(public_key, &tx);
+        }
+
+        fn queued(&self) -> HashSet<[u8; 32]> {
+            self.actor.queue.iter().copied().collect()
+        }
+    }
+
+    fn keys(n: usize) -> Vec<[u8; 32]> {
+        (0..n).map(|_| rand::random()).collect()
+    }
+
+    /// How long `rounds` events take, each the slot checks a handshake from a
+    /// client not known makes and the dial pass after it: the fastest of
+    /// three tries, so that a stall of the machine does not count.
+    fn time_events(swarm: &mut Actor, rounds: usize) -> Duration {
+        let client = rand::random();
+        let tx = swarm.connect_result_tx.clone();
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                for _ in 0..rounds {
+                    assert!(!swarm.actor.make_room(Some(&client)), "nothing to close");
+                    assert!(!swarm.actor.has_room_for(&client));
+                    swarm.actor.attempt_connections(&tx);
+                }
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    /// With every slot taken, the dial pass an event runs and the slot checks
+    /// a handshake makes take no longer for the peers found and waiting in
+    /// the dial queue, however many there are: Node's
+    /// `_attemptClientConnections` stops at once while `_shouldConnect` is
+    /// false.
+    #[tokio::test]
+    async fn a_full_swarm_spends_no_longer_on_an_event_for_the_peers_it_has_found() {
+        let mut swarm = Actor::start(64, 64).await;
+        let topic = [0x70; 32];
+        swarm.join(topic);
+
+        swarm.find(topic, &keys(1));
+        let one = time_events(&mut swarm, 200);
+        swarm.find(topic, &keys(20_000));
+        let many = time_events(&mut swarm, 200);
+
+        assert_eq!(swarm.actor.queue.len(), 20_001, "no peer was dialled");
+        // The bound leaves room for a busy machine: reading the queue, or
+        // walking every peer known, on each of these events takes over
+        // 100 ms more in a debug build.
+        assert!(
+            many < one * 8 + Duration::from_millis(25),
+            "200 events took {one:?} with one peer queued and {many:?} with 20001"
+        );
+    }
+
+    /// With peers joined by hand, a peer found on a topic is dialled only
+    /// within its share of `max_peers`, half of them for one peer joined
+    /// (Node's `_withinMaxPeers`): the peers found wait while a peer joined by
+    /// hand is still dialled on a free slot.
+    #[tokio::test]
+    async fn a_peer_joined_by_hand_is_dialled_while_the_peers_found_wait_for_their_share() {
+        // Four slots, two taken: room for two dials of peers joined by hand;
+        // once one is joined, peers found have room only while fewer than
+        // two slots are taken.
+        let mut swarm = Actor::start(4, 2).await;
+        let first = rand::random();
+        swarm.join_peer(first);
+        assert_eq!(swarm.actor.dialing, HashSet::from([first]), "a free slot: dialled");
+
+        let topic = [0x73; 32];
+        swarm.join(topic);
+        let found = keys(3);
+        swarm.find(topic, &found);
+        assert_eq!(swarm.queued(), found.iter().copied().collect(), "past their share: all wait");
+
+        let second = rand::random();
+        swarm.join_peer(second);
+        assert_eq!(swarm.actor.dialing, HashSet::from([first, second]), "a free slot: dialled");
+        assert_eq!(swarm.queued(), found.iter().copied().collect(), "the peers found still wait");
     }
 
     #[test]
