@@ -1364,6 +1364,11 @@ impl SwarmActor {
                 event = passive_hp_event_rx.recv() => {
                     if let Some(event) = event {
                         self.handle_passive_holepunch_event(event).await;
+                        // A punch given up at its window frees the slot of a
+                        // running punch, which a handshake waiting behind a
+                        // staging cannot close for itself; it is not staged
+                        // before the next event restarts the queue otherwise.
+                        self.start_stagings().await;
                         self.attempt_connections(&connect_result_tx);
                     }
                 }

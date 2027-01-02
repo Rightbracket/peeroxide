@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use libudx::UdxRuntime;
 use peeroxide::{spawn as spawn_swarm, JoinOpts, SwarmConfig, SwarmConnection, SwarmHandle};
 use peeroxide_dht::crypto::hash;
-use peeroxide_dht::hyperdht::{spawn, HyperDhtConfig, KeyPair};
+use peeroxide_dht::hyperdht::{spawn, HyperDhtConfig, KeyPair, ServerEvent};
 use peeroxide_dht::hyperdht_messages::{
     decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, HolepunchPayload, NoisePayload,
     RelayInfo, UdxInfo, ERROR_NONE, FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
@@ -400,61 +400,6 @@ fn event_log() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     .clone()
 }
 
-/// Clients of the testnet's own, so that a large burst of handshakes is not
-/// held back by the request rate of one DHT node.
-async fn more_clients(net: &Net, count: usize) -> R<Vec<peeroxide_dht::hyperdht::HyperDhtHandle>> {
-    let mut clients = Vec::new();
-    for _ in 0..count {
-        let (_, client, _) = spawn(&net.rt, local_dht(net.bootstrap.clone(), true)).await?;
-        client.bootstrapped().await?;
-        clients.push(client);
-    }
-    Ok(clients)
-}
-
-/// Handshakes that cannot be staged in time, for want of a place in the
-/// queue or because they waited too long in it, are refused by the server
-/// and not held. How many reach the queue at once depends on how fast the
-/// relays pass them on, so which of the two refuses them is not fixed; the
-/// queue's bound is owned by the `staging_lane_*` unit tests.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn handshakes_that_cannot_be_staged_in_time_are_refused_not_held() {
-    with_timeout("refusals", 120, async {
-        let log = event_log();
-        let net = Net::start_with_quiet_sampling(1024).await?;
-        let total = STAGING_PLACES + STAGING_QUEUE + 64;
-        let clients = more_clients(&net, 6).await?;
-        let sent: Vec<_> = (0..total)
-            .map(|i| {
-                let client = clients[i % clients.len()].clone();
-                let server_pk = net.server_pk;
-                let addr = net.relays[i % 2].relay_address.clone();
-                tokio::spawn(async move {
-                    let (request, _) = fresh_handshake(server_pk)?;
-                    let _ = request_via(&client, server_pk, &addr, PEER_HANDSHAKE, request).await;
-                    R::Ok(())
-                })
-            })
-            .collect();
-        let expected = total - STAGING_PLACES - STAGING_QUEUE;
-        let count = async || {
-            let refused = |l: &String| l.contains("too many waiting to stage") || l.contains("waited too long to stage");
-            log.lock().unwrap().iter().filter(|l| refused(l)).count()
-        };
-        // A client that hears nothing asks again, so a handshake may be
-        // refused more than once and the count is a floor.
-        wait_for("the handshakes that cannot be staged to be refused", async || {
-            (count().await >= expected).then_some(())
-        })
-        .await?;
-        for task in sent {
-            task.abort();
-        }
-        net.destroy().await
-    })
-    .await;
-}
-
 /// A handshake that cannot be staged for want of room waits for a staging
 /// that is running to end, and does not close it: the stagings that came first
 /// each finish and are answered, and those that waited are staged in their
@@ -612,6 +557,107 @@ async fn a_dial_waits_for_a_running_staging_and_goes_ahead_when_it_ends_with_no_
         })
         .await;
         assert!(woken.is_ok(), "the dial did not start within 1.5 s of the staging's end");
+        net.destroy().await
+    })
+    .await;
+}
+
+/// A handshake as the server's DHT node would hand it to the swarm, and the
+/// channel its reply comes back on. It reaches the swarm's event queue
+/// directly, so a burst arrives as fast as it is sent.
+fn prepared_handshake(
+    net: &Net,
+    n: usize,
+) -> R<(ServerEvent, tokio::sync::oneshot::Receiver<Option<Vec<u8>>>)> {
+    let (request, _) = fresh_handshake(net.server_pk)?;
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let port = 20_000 + u16::try_from(n % 40_000)?;
+    let event = ServerEvent::PeerHandshake {
+        msg: decode_handshake_from_bytes(&request)?,
+        from: net.relays[0].relay_address.clone(),
+        peer_address: Some(Ipv4Peer { host: "127.0.0.1".into(), port }),
+        target: None,
+        reply_tx,
+    };
+    Ok((event, reply_rx))
+}
+
+/// Past the places to stage in and the queue for them, a handshake is
+/// answered at once with no reply, while those before it still wait.
+/// (Node has no such bound; it is the swarm's own.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handshake_past_the_queue_is_answered_at_once_with_no_reply() {
+    with_timeout("queue bound", 120, async {
+        let net = Net::start_with_quiet_sampling(1024).await?;
+        let past = 64;
+        let total = STAGING_PLACES + STAGING_QUEUE + past;
+        let mut replies = Vec::new();
+        for n in 0..total {
+            let (event, reply_rx) = prepared_handshake(&net, n)?;
+            net.server.dht().server_sender().send(event).map_err(|_| "the swarm reads no events")?;
+            replies.push(reply_rx);
+        }
+        let waiting = replies.split_off(total - past);
+        for (i, mut reply_rx) in waiting.into_iter().enumerate() {
+            let reply = tokio::time::timeout(Duration::from_millis(1500), &mut reply_rx)
+                .await
+                .map_err(|_| format!("handshake {i} past the queue was not answered at once"))??;
+            assert!(reply.is_none(), "handshake {i} past the queue gets no reply");
+        }
+        for (i, reply_rx) in replies.iter_mut().enumerate() {
+            assert!(
+                matches!(reply_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+                "handshake {i} within the places and the queue is still being staged or waiting"
+            );
+        }
+        net.destroy().await
+    })
+    .await;
+}
+
+/// With the swarm's unread events past 1,024 a new handshake is answered
+/// with no reply without being looked at, and past 4,096 an event is dropped
+/// unread. The events are all sent before the swarm's first await, so the
+/// counts are exact: with 4,106 sent, the first 10 are dropped, the next
+/// 3,072 refused and the last 1,024 handled.
+#[tokio::test(flavor = "current_thread")]
+async fn unread_events_are_refused_from_1024_and_dropped_from_4096() {
+    with_timeout("shedding", 120, async {
+        let log = event_log();
+        let net = Net::start(1024).await?;
+        let (dropped, refused, handled) = (10, 3072, 1024);
+        let mut prepared = Vec::new();
+        for n in 0..dropped + refused + handled {
+            prepared.push(prepared_handshake(&net, n)?);
+        }
+        let refusals = |log: &std::sync::Mutex<Vec<String>>| {
+            log.lock().unwrap().iter().filter(|l| l.contains("too many unread requests")).count()
+        };
+        let before = refusals(&log);
+        let mut replies = Vec::new();
+        for (event, reply_rx) in prepared {
+            net.server.dht().server_sender().send(event).map_err(|_| "the swarm reads no events")?;
+            replies.push(reply_rx);
+        }
+        wait_for("the refusals", async || (refusals(&log) >= before + refused).then_some(())).await?;
+        // Those handled cannot add to the count, so it is exact once they are.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(refusals(&log) - before, refused, "the events refused unread");
+        let closed = replies
+            .iter_mut()
+            .take(dropped)
+            .filter_map(|reply_rx| reply_rx.try_recv().err())
+            .filter(|e| matches!(e, tokio::sync::oneshot::error::TryRecvError::Closed))
+            .count();
+        assert_eq!(closed, dropped, "the events dropped unread have their reply channels closed");
+        let none = replies
+            .iter_mut()
+            .skip(dropped)
+            .take(refused)
+            .filter_map(|reply_rx| reply_rx.try_recv().ok())
+            .filter(|reply| reply.is_none())
+            .count();
+        assert_eq!(none, refused, "the events refused get no reply");
         net.destroy().await
     })
     .await;
