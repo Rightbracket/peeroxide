@@ -447,8 +447,9 @@ async fn a_request_the_server_does_not_answer_gets_no_response() {
     .await;
 }
 
-/// A request the router drops, as one whose value does not decode or a
-/// relayed round for a server the node does not run, gets no response, not
+/// A request the router drops, as one with no value or whose value does not
+/// decode, or a relayed round for a server the node does not run, gets no
+/// response, not
 /// the unknown-command error it got before, as Node's router sends none. A
 /// client's handshake for a target the node has no route to is still
 /// answered, with the nodes closer to it, as in Node.
@@ -473,16 +474,32 @@ async fn a_request_the_router_drops_gets_no_response() {
             payload: vec![9u8; 48],
             peer_address: Some(client_address),
         })?;
+        let mut valueless_handshake = request(PEER_HANDSHAKE, target, Vec::new());
+        valueless_handshake.value = None;
+        let mut valueless_round = request(PEER_HOLEPUNCH, target, Vec::new());
+        valueless_round.value = None;
 
-        let (unrouted, truncated_handshake, truncated_round, relayed_round) = tokio::join!(
+        let (
+            unrouted,
+            truncated_handshake,
+            truncated_round,
+            relayed_round,
+            valueless_handshake,
+            valueless_round,
+        ) = tokio::join!(
             response_to(&client, &node_address, request(PEER_HANDSHAKE, target, handshake)),
             response_to(&client, &node_address, request(PEER_HANDSHAKE, target, truncated_handshake)),
             response_to(&client, &node_address, request(PEER_HOLEPUNCH, target, truncated_round)),
             response_to(&client, &node_address, request(PEER_HOLEPUNCH, target, relayed_round)),
+            response_to(&client, &node_address, valueless_handshake),
+            response_to(&client, &node_address, valueless_round),
         );
         let unrouted = unrouted?.ok_or("a handshake with no route is answered")?;
         assert_eq!(unrouted.error, 0, "a handshake with no route is answered without an error");
-        assert!(unrouted.value.is_none(), "a handshake with no route is answered with closer nodes only");
+        assert!(
+            unrouted.value.is_none(),
+            "a handshake with no route is answered with no value, only closer nodes"
+        );
         let truncated_handshake = truncated_handshake?;
         assert!(
             truncated_handshake.is_none(),
@@ -495,9 +512,126 @@ async fn a_request_the_router_drops_gets_no_response() {
             relayed_round.is_none(),
             "a relayed round for a server the node does not run gets no response: {relayed_round:?}"
         );
+        let valueless_handshake = valueless_handshake?;
+        assert!(
+            valueless_handshake.is_none(),
+            "a handshake with no value gets no response: {valueless_handshake:?}"
+        );
+        let valueless_round = valueless_round?;
+        assert!(valueless_round.is_none(), "a round with no value gets no response: {valueless_round:?}");
 
         client.destroy().await?;
         dht_node.destroy().await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// A direct handshake, a relayed handshake and a relayed round for the
+/// server with `server_public_key`, a round naming handshake id 1.
+fn server_requests(
+    server_public_key: [u8; 32],
+    client_address: &Ipv4Peer,
+) -> Result<(UserRequestParams, UserRequestParams, UserRequestParams), Box<dyn std::error::Error>> {
+    let target = hash(&server_public_key);
+    let (_, hello) = hello_to(server_public_key)?;
+    let direct = Router::encode_client_handshake(hello.clone(), None, None)?;
+    let relayed = encode_handshake_to_bytes(&HandshakeMessage {
+        mode: MODE_FROM_RELAY,
+        noise: hello,
+        peer_address: Some(client_address.clone()),
+        relay_address: None,
+    })?;
+    let round = encode_holepunch_msg_to_bytes(&HolepunchMessage {
+        mode: MODE_FROM_RELAY,
+        id: 1,
+        payload: vec![9u8; 48],
+        peer_address: Some(client_address.clone()),
+    })?;
+    Ok((
+        request(PEER_HANDSHAKE, target, direct),
+        request(PEER_HANDSHAKE, target, relayed),
+        request(PEER_HOLEPUNCH, target, round),
+    ))
+}
+
+/// A server that drops a request without answering it, as one does when it
+/// stops with requests unread, leaves it with no response, as Node's router
+/// does when its server fails, not the error it was answered with before.
+#[tokio::test]
+async fn a_request_the_server_drops_unanswered_gets_no_response() {
+    within_30_s(async {
+        let rt = UdxRuntime::new()?;
+        let (server, server_address, mut server_events) = node(&rt, false).await?;
+        let (client, client_address, _client_events) = node(&rt, false).await?;
+
+        let server_key_pair = KeyPair::generate();
+        server.register_server(&hash(&server_key_pair.public_key));
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_task = tokio::spawn({
+            let dropped = dropped.clone();
+            async move {
+                while let Some(event) = server_events.recv().await {
+                    drop(event);
+                    dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+
+        let (direct, relayed, round) = server_requests(server_key_pair.public_key, &client_address)?;
+        let (direct, relayed, round) = tokio::join!(
+            response_to(&client, &server_address, direct),
+            response_to(&client, &server_address, relayed),
+            response_to(&client, &server_address, round),
+        );
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 3, "the server was given each request");
+        let direct = direct?;
+        assert!(direct.is_none(), "a direct handshake the server drops gets no response: {direct:?}");
+        let relayed = relayed?;
+        assert!(relayed.is_none(), "a relayed handshake the server drops gets no response: {relayed:?}");
+        let round = round?;
+        assert!(round.is_none(), "a relayed round the server drops gets no response: {round:?}");
+
+        server_task.abort();
+        let _ = server_task.await;
+        client.destroy().await?;
+        server.destroy().await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// Once nothing reads a node's server events, a request for its server is
+/// answered as by a node with no server for the target, as Node's router
+/// answers once a server is gone: a direct handshake gets closer nodes, and
+/// a relayed handshake or round no response.
+#[tokio::test]
+async fn a_request_for_a_server_no_longer_read_is_answered_as_with_no_server() {
+    within_30_s(async {
+        let rt = UdxRuntime::new()?;
+        let (server, server_address, server_events) = node(&rt, false).await?;
+        let (client, client_address, _client_events) = node(&rt, false).await?;
+
+        let server_key_pair = KeyPair::generate();
+        server.register_server(&hash(&server_key_pair.public_key));
+        drop(server_events);
+
+        let (direct, relayed, round) = server_requests(server_key_pair.public_key, &client_address)?;
+        let (direct, relayed, round) = tokio::join!(
+            response_to(&client, &server_address, direct),
+            response_to(&client, &server_address, relayed),
+            response_to(&client, &server_address, round),
+        );
+        let direct = direct?.ok_or("a direct handshake is answered")?;
+        assert_eq!(direct.error, 0, "a direct handshake is answered without an error");
+        assert!(direct.value.is_none(), "a direct handshake is answered with no value, only closer nodes");
+        let relayed = relayed?;
+        assert!(relayed.is_none(), "a relayed handshake gets no response: {relayed:?}");
+        let round = round?;
+        assert!(round.is_none(), "a relayed round gets no response: {round:?}");
+
+        client.destroy().await?;
+        server.destroy().await?;
         Ok(())
     })
     .await;

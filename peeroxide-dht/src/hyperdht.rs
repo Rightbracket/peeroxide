@@ -318,9 +318,9 @@ pub enum ServerEvent {
         peer_address: Option<Ipv4Peer>,
         /// Optional DHT target associated with the request.
         target: Option<NodeId>,
-        /// Reply channel for the generated response. `None` leaves the
-        /// request unanswered: nothing is sent back, as Node's router does
-        /// when its server has no reply.
+        /// Reply channel for the generated response. `None`, or dropping
+        /// the sender, leaves the request unanswered: nothing is sent back,
+        /// as Node's router does when its server has no reply.
         reply_tx: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// A peer holepunch request that may need local server handling.
@@ -333,8 +333,8 @@ pub enum ServerEvent {
         peer_address: Ipv4Peer,
         /// Optional DHT target associated with the request.
         target: Option<NodeId>,
-        /// Reply channel for the generated response. `None` leaves the
-        /// request unanswered, as for a handshake.
+        /// Reply channel for the generated response. `None`, or dropping
+        /// the sender, leaves the request unanswered, as for a handshake.
         reply_tx: oneshot::Sender<Option<Vec<u8>>>,
     },
 }
@@ -3156,9 +3156,8 @@ impl Answer {
 }
 
 impl Drop for Answer {
-    /// A request dropped unanswered is answered with no reply, as one past a
-    /// bound is, rather than ending its reply task with the error a dropped
-    /// channel gives.
+    /// A request dropped unanswered is answered `None`, as one past a bound
+    /// is, whatever the request's handler makes of a dropped channel.
     fn drop(&mut self) {
         if let Some(reply_tx) = self.0.take() {
             let _ = reply_tx.send(None);
@@ -4110,8 +4109,10 @@ fn handle_peer_handshake(
     router: &Arc<Mutex<Router>>,
     server_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
+    // With no value there is nothing to route, and Node's router sends
+    // nothing, as for a value that does not decode.
     let Some(value) = &req.value else {
-        req.error(1);
+        req.release();
         return;
     };
 
@@ -4262,16 +4263,23 @@ fn handle_peer_handshake(
                             _ => req.reply(Some(value)),
                         },
                         // The server has no answer, as for a handshake it
-                        // could not read or one shed under load. Node's
-                        // router then sends nothing: a direct client takes
-                        // it as a lost packet, and a relay is sent no
-                        // response it did not ask for.
-                        Ok(None) => req.release(),
-                        Err(_) => req.error(1),
+                        // could not read or one shed under load, or it
+                        // dropped the request, as when it stops with
+                        // requests unread. Node's router then sends
+                        // nothing: a direct client takes it as a lost
+                        // packet, and a relay is sent no response it did
+                        // not ask for.
+                        Ok(None) | Err(_) => req.release(),
                     }
                 });
-            } else {
+            } else if inbound_mode == crate::hyperdht_messages::MODE_FROM_CLIENT {
+                // No server reads the request. A direct client gets closer
+                // nodes, as from a Node router with no server for the
+                // target, and a relayed request nothing, as from one whose
+                // server is closing.
                 req.reply(None);
+            } else {
+                req.release();
             }
         }
         HandshakeAction::CloserNodes => {
@@ -4293,8 +4301,10 @@ fn handle_peer_holepunch(
     router: &Arc<Mutex<Router>>,
     server_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
+    // With no value there is nothing to route, and Node's router sends
+    // nothing, as for a value that does not decode.
     let Some(value) = &req.value else {
-        req.error(1);
+        req.release();
         return;
     };
 
@@ -4460,12 +4470,13 @@ fn handle_peer_holepunch(
                         },
                         // As for a handshake: with no answer from the
                         // server, Node's router sends nothing.
-                        Ok(None) => req.release(),
-                        Err(_) => req.error(1),
+                        Ok(None) | Err(_) => req.release(),
                     }
                 });
             } else {
-                req.reply(None);
+                // Only a relayed round is handled locally, and a node with
+                // no server sends nothing for one.
+                req.release();
             }
         }
         HolepunchAction::Drop => {
