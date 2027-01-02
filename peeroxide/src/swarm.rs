@@ -734,9 +734,9 @@ struct SwarmActor {
     /// found.
     dialing: HashSet<[u8; 32]>,
     /// The peers joined with `join_peer`, each numbered from `next_joined`
-    /// when it was joined: they are dialled in that order, as Node dials its
-    /// `explicitPeers`, though a pass that can start no dial does not sort
-    /// the queue.
+    /// when it was joined: at one priority they are dialled in that order, as
+    /// Node dials its `explicitPeers`, though a pass that can start no dial
+    /// does not sort the queue.
     joined: HashMap<[u8; 32], u64>,
     next_joined: u64,
     flush_waiters: Vec<oneshot::Sender<Result<(), SwarmError>>>,
@@ -3663,11 +3663,11 @@ mod tests {
         );
     }
 
-    /// Peers joined by hand are dialled in the order they were joined, as
-    /// Node dials its `explicitPeers`, though the passes while every slot
-    /// was taken did not sort the queue: here the one joined second was found
-    /// on a topic and queued before the first was joined, and the first,
-    /// joined again, keeps its place.
+    /// Peers joined by hand at one priority are dialled in the order they
+    /// were joined, as Node dials its `explicitPeers`, though the passes
+    /// while every slot was taken did not sort the queue: here the one joined
+    /// second was found on a topic and queued before the first was joined,
+    /// and the first, joined again, keeps its place.
     #[tokio::test]
     async fn peers_joined_by_hand_are_dialled_in_the_order_they_were_joined() {
         let mut swarm = Actor::start(2, 2).await;
