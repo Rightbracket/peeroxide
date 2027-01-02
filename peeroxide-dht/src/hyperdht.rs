@@ -1,5 +1,6 @@
 #![deny(clippy::all)]
 
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1594,14 +1595,22 @@ impl HyperDhtHandle {
     /// Connect to a remote peer, optionally using known relay addresses first.
     ///
     /// Connection strategy (matches Node.js `findAndConnect` in
-    /// `hyperdht/lib/connect.js`):
-    /// 1. Try provided `relay_addresses` first (optimistic pre-connect).
-    /// 2. Run FIND_PEER on hash(remote_pk); each responder is an FE-holder
-    ///    (it returned a stored peer record), making it a known-good
-    ///    PEER_HANDSHAKE forwarder. Try each `reply.from`, and additionally
-    ///    each `peer.relay_addresses` entry from the stored records.
-    /// 3. Fallback to FIND_NODE walk on hash(remote_pk) for nodes the DHT
-    ///    routing table knows about but didn't store an FE.
+    /// `hyperdht/lib/connect.js`): the dial writes one handshake and sends
+    /// that same message through each relay it tries, up to two at once.
+    /// 1. The provided `relay_addresses` (optimistic pre-connect) are tried
+    ///    one at a time, beside the relays found below, up to three relays at
+    ///    once in all.
+    /// 2. FIND_PEER on hash(remote_pk), run from the start: each responder
+    ///    that returned a stored peer record is an FE-holder, a known-good
+    ///    PEER_HANDSHAKE forwarder. Each `reply.from` is tried, then each
+    ///    `peer.relay_addresses` entry from the stored records.
+    /// 3. Fallback to a FIND_NODE walk on hash(remote_pk), once nothing else
+    ///    is left to try, for nodes the DHT routing table knows about but
+    ///    that didn't store an FE.
+    ///
+    /// The first reply that reads ends the other relays' requests. If the
+    /// connection then fails, the relays left, those still waiting for an
+    /// answer then among them, are tried with a new handshake.
     pub async fn connect_with_nodes(
         &self,
         key_pair: &KeyPair,
@@ -1619,7 +1628,8 @@ impl HyperDhtHandle {
         .await
     }
 
-    /// Connect through the given addresses only, without looking the peer up.
+    /// Connect through the given addresses only, one at a time, without
+    /// looking the peer up.
     async fn connect_through_hints(
         &self,
         key_pair: &KeyPair,
@@ -1628,14 +1638,17 @@ impl HyperDhtHandle {
         runtime: &UdxRuntime,
         opts: &ConnectOpts,
     ) -> Result<PeerConnection, HyperDhtError> {
-        let mut last_err = HyperDhtError::NoRelayNodes;
-        for hint in hints {
-            match self.connect_through_node(key_pair, &remote_public_key, hint, runtime, opts).await {
-                Ok(conn) => return Ok(conn),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        let mut relays = DialRelays::new(hints);
+        let mut lookup = DialLookup::none();
+        self.dial(
+            key_pair,
+            remote_public_key,
+            &mut relays,
+            &mut lookup,
+            runtime,
+            opts,
+        )
+        .await
     }
 
     /// Like [`Self::connect_with_nodes`] but accepts a [`ConnectOpts`] options bag.
@@ -1650,169 +1663,18 @@ impl HyperDhtHandle {
         runtime: &UdxRuntime,
         opts: ConnectOpts,
     ) -> Result<PeerConnection, HyperDhtError> {
-        let mut last_err = HyperDhtError::NoRelayNodes;
-        let mut tried: Vec<(String, u16)> = Vec::new();
-
-        // Phase 1: Optimistic pre-connect through provided relay addresses.
-        for relay in relay_addresses {
-            tried.push((relay.host.clone(), relay.port));
-            match self.connect_through_node(key_pair, &remote_public_key, relay, runtime, &opts)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    tracing::debug!(relay = %format!("{}:{}", relay.host, relay.port), err = %e, "pre-connect relay attempt failed");
-                    last_err = e;
-                }
-            }
-        }
-
-        let target = hash(&remote_public_key);
-
-        // Phase 2: FIND_PEER on hash(pk). Responders are FE-holders (they
-        // returned a stored peer record under this target). Their `reply.from`
-        // address is a verified PEER_HANDSHAKE forwarder. This mirrors Node's
-        // `findAndConnect` which does `dht.findPeer(c.target)` and tries each
-        // `data.from`.
-        let peer_replies = self
-            .query_find_peer(target)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::debug!(err = %e, "connect_with_nodes: FIND_PEER query failed");
-                Vec::new()
-            });
-        tracing::debug!(
-            reply_count = peer_replies.len(),
-            "connect_with_nodes: FIND_PEER completed"
-        );
-
-        for reply in &peer_replies {
-            if reply.value.is_none() {
-                continue;
-            }
-            if tried
-                .iter()
-                .any(|(h, p)| h == &reply.from.host && *p == reply.from.port)
-            {
-                continue;
-            }
-            tried.push((reply.from.host.clone(), reply.from.port));
-            tracing::debug!(
-                relay = %format!("{}:{}", reply.from.host, reply.from.port),
-                "connect_with_nodes: trying FE-holder"
-            );
-            match self.connect_through_node(key_pair, &remote_public_key, &reply.from, runtime, &opts)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    tracing::debug!(
-                        relay = %format!("{}:{}", reply.from.host, reply.from.port),
-                        err = %e,
-                        "FE-holder relay attempt failed"
-                    );
-                    last_err = e;
-                }
-            }
-        }
-
-        for reply in &peer_replies {
-            if let Some(value) = &reply.value {
-                if let Ok(peer) = decode_hyper_peer_from_bytes(value) {
-                    for relay in &peer.relay_addresses {
-                        if tried
-                            .iter()
-                            .any(|(h, p)| h == &relay.host && *p == relay.port)
-                        {
-                            continue;
-                        }
-                        tried.push((relay.host.clone(), relay.port));
-                        match self.connect_through_node(key_pair, &remote_public_key, relay, runtime, &opts)
-                            .await
-                        {
-                            Ok(result) => return Ok(result),
-                            Err(e) => {
-                                tracing::debug!(
-                                    relay = %format!("{}:{}", relay.host, relay.port),
-                                    err = %e,
-                                    "peer-record relay attempt failed"
-                                );
-                                last_err = e;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Phase 3: Fallback to FIND_NODE walk for closer nodes the DHT routing
-        // table reaches but that didn't return an FE record (e.g. mid-refresh).
-        let table_size = self.dht.table_size().await.unwrap_or(0);
-        tracing::debug!(
-            table_size,
-            "connect_with_nodes: routing table size before FIND_NODE"
-        );
-        let node_replies = self.dht.find_node(target).await.map_err(HyperDhtError::Dht)?;
-        tracing::debug!(
-            reply_count = node_replies.len(),
-            "connect_with_nodes: FIND_NODE completed"
-        );
-
-        if relay_addresses.is_empty() && peer_replies.is_empty() && node_replies.is_empty() {
-            return Err(HyperDhtError::PeerNotFound);
-        }
-
-        let mut candidates: Vec<Ipv4Peer> = Vec::new();
-        for reply in &node_replies {
-            candidates.push(reply.from.clone());
-            for cn in &reply.closer_nodes {
-                if !candidates
-                    .iter()
-                    .any(|c| c.host == cn.host && c.port == cn.port)
-                {
-                    candidates.push(cn.clone());
-                }
-            }
-        }
-        tracing::debug!(
-            candidate_count = candidates.len(),
-            "connect_with_nodes: total FIND_NODE candidates (replies + closer_nodes)"
-        );
-
-        for (i, candidate) in candidates.iter().enumerate() {
-            let skip = tried
-                .iter()
-                .any(|(h, p)| h == &candidate.host && *p == candidate.port);
-            tracing::debug!(
-                i,
-                candidate = %format!("{}:{}", candidate.host, candidate.port),
-                skip,
-                "connect_with_nodes: candidate check"
-            );
-            if skip {
-                continue;
-            }
-            tried.push((candidate.host.clone(), candidate.port));
-            tracing::debug!(
-                candidate = %format!("{}:{}", candidate.host, candidate.port),
-                "connect_with_nodes: trying node candidate"
-            );
-            match self.connect_through_node(key_pair, &remote_public_key, candidate, runtime, &opts)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    tracing::debug!(
-                        relay = %format!("{}:{}", candidate.host, candidate.port),
-                        err = %e,
-                        "find_node candidate attempt failed"
-                    );
-                    last_err = e;
-                }
-            }
-        }
-
-        Err(last_err)
+        let mut relays = DialRelays::new(relay_addresses);
+        let mut lookup =
+            DialLookup::find_peer(self, hash(&remote_public_key), !relay_addresses.is_empty());
+        self.dial(
+            key_pair,
+            remote_public_key,
+            &mut relays,
+            &mut lookup,
+            runtime,
+            &opts,
+        )
+        .await
     }
 
     /// Connect directly to a peer at a known address, bypassing DHT routing.
@@ -1832,22 +1694,71 @@ impl HyperDhtHandle {
             host: target_addr.ip().to_string(),
             port: target_addr.port(),
         };
-        self.connect_through_node(key_pair, &remote_public_key, &relay, runtime, &ConnectOpts::default())
-            .await
+        self.connect_through_hints(
+            key_pair,
+            remote_public_key,
+            &[relay],
+            runtime,
+            &ConnectOpts::default(),
+        )
+        .await
     }
 
-    async fn connect_through_node(
+    /// Dial `remote_public_key` through `relays` and those `lookup` finds,
+    /// one handshake at a time.
+    async fn dial(
         &self,
         key_pair: &KeyPair,
-        remote_public_key: &[u8; 32],
-        relay: &Ipv4Peer,
+        remote_public_key: [u8; 32],
+        relays: &mut DialRelays,
+        lookup: &mut DialLookup,
         runtime: &UdxRuntime,
         opts: &ConnectOpts,
     ) -> Result<PeerConnection, HyperDhtError> {
-        let target = hash(remote_public_key);
+        let target = hash(&remote_public_key);
+        let mut last_err = HyperDhtError::NoRelayNodes;
+        while !(relays.is_empty() && lookup.is_done()) {
+            let handshake = Arc::new(
+                self.new_dial_handshake(key_pair, &remote_public_key)
+                    .await?,
+            );
+            let Some(reply) = self
+                .send_dial_handshake(&handshake, target, relays, lookup, &mut last_err)
+                .await?
+            else {
+                break;
+            };
+            // Node's `connect.js` ends the connect here when the connection
+            // fails. This dial goes on to the relays left instead, with a new
+            // handshake, since the server has answered this one.
+            match self
+                .finish_dial(
+                    key_pair,
+                    &target,
+                    reply,
+                    handshake.local_stream_id,
+                    runtime,
+                    opts,
+                )
+                .await
+            {
+                Ok(connection) => return Ok(connection),
+                Err(e) => {
+                    tracing::debug!(err = %e, "dial: the connection after the handshake failed");
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
 
-        // Phase 1: Noise IK handshake via PEER_HANDSHAKE relay
-        let mut nw = NoiseWrap::new_initiator(key_pair.to_noise_keypair(), *remote_public_key);
+    /// The handshake a dial sends through each relay, until one answers it.
+    async fn new_dial_handshake(
+        &self,
+        key_pair: &KeyPair,
+        remote_public_key: &[u8; 32],
+    ) -> Result<DialHandshake, HyperDhtError> {
+        let mut noise = NoiseWrap::new_initiator(key_pair.to_noise_keypair(), *remote_public_key);
 
         let local_stream_id = next_stream_id();
 
@@ -1878,10 +1789,169 @@ impl HyperDhtHandle {
             relay_addresses: None,
         };
 
-        let noise_bytes = nw.send(&local_payload)?;
-        let handshake_value =
-            Router::encode_client_handshake(noise_bytes, None, None)?;
+        let noise_bytes = noise.send(&local_payload)?;
+        let value = Router::encode_client_handshake(noise_bytes, None, None)?;
+        Ok(DialHandshake {
+            noise,
+            value,
+            local_stream_id,
+        })
+    }
 
+    /// Send `handshake` through the dial's relays, up to `relays.at_once` of
+    /// them at once, while `lookup` finds more, until a reply reads. `None`
+    /// once no relay is left to try. The requests of the relays still
+    /// waiting when a reply reads are ended, and those relays put back.
+    async fn send_dial_handshake(
+        &self,
+        handshake: &Arc<DialHandshake>,
+        target: [u8; 32],
+        relays: &mut DialRelays,
+        lookup: &mut DialLookup,
+        last_err: &mut HyperDhtError,
+    ) -> Result<Option<DialHandshakeReply>, HyperDhtError> {
+        // Dropping the set aborts the attempts still in it, which ends their
+        // requests, as Node's connect destroys its session's once a relay's
+        // answer is read.
+        let mut attempts = tokio::task::JoinSet::new();
+        // The relays sent the handshake and not yet heard from, in the order
+        // they were sent it.
+        let mut waiting: Vec<(tokio::task::Id, DialLane, Ipv4Peer)> = Vec::new();
+        loop {
+            let given_busy = waiting.iter().any(|(_, lane, _)| *lane == DialLane::Given);
+            if !given_busy {
+                if let Some(relay) = relays.given.pop_front() {
+                    waiting.push(self.spawn_dial_attempt(
+                        &mut attempts,
+                        handshake,
+                        target,
+                        DialLane::Given,
+                        relay,
+                    ));
+                }
+            }
+            let given_busy = waiting.iter().any(|(_, lane, _)| *lane == DialLane::Given);
+            let room = relays.at_once - usize::from(given_busy);
+            while waiting
+                .iter()
+                .filter(|(_, lane, _)| *lane == DialLane::Found)
+                .count()
+                < room
+            {
+                let Some(relay) = relays.found.pop_front() else {
+                    break;
+                };
+                waiting.push(self.spawn_dial_attempt(
+                    &mut attempts,
+                    handshake,
+                    target,
+                    DialLane::Found,
+                    relay,
+                ));
+            }
+
+            if waiting.is_empty() && lookup.find_peer.is_none() && lookup.find_node.is_none() {
+                if !lookup.find_node_due {
+                    return Ok(None);
+                }
+                lookup.start_find_node(self, target);
+            }
+
+            tokio::select! {
+                Some(joined) = attempts.join_next_with_id() => {
+                    let (id, outcome) = match joined {
+                        Ok((id, outcome)) => (id, outcome),
+                        Err(e) => (
+                            e.id(),
+                            Err(HyperDhtError::HandshakeFailed(format!("handshake attempt ended: {e}"))),
+                        ),
+                    };
+                    let Some(at) = waiting.iter().position(|(sent, _, _)| *sent == id) else {
+                        continue;
+                    };
+                    let (_, lane, relay) = waiting.remove(at);
+                    match outcome {
+                        Ok(reply) => {
+                            for (_, lane, relay) in waiting.into_iter().rev() {
+                                relays.put_back(lane, relay);
+                            }
+                            return Ok(Some(reply));
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                relay = %format!("{}:{}", relay.host, relay.port),
+                                ?lane,
+                                err = %e,
+                                "dial: no handshake reply read through the relay"
+                            );
+                            *last_err = e;
+                        }
+                    }
+                }
+                replies = when_some(lookup.find_peer.as_mut()) => {
+                    lookup.find_peer = None;
+                    tracing::debug!(reply_count = replies.len(), "dial: FIND_PEER completed");
+                    lookup.found_any |= !replies.is_empty();
+                    for reply in replies.iter().filter(|reply| reply.value.is_some()) {
+                        relays.add_found(&reply.from);
+                    }
+                    for value in replies.iter().filter_map(|reply| reply.value.as_ref()) {
+                        if let Ok(peer) = decode_hyper_peer_from_bytes(value) {
+                            for relay in &peer.relay_addresses {
+                                relays.add_found(relay);
+                            }
+                        }
+                    }
+                }
+                result = when_some(lookup.find_node.as_mut()) => {
+                    lookup.find_node = None;
+                    let node_replies = result.map_err(HyperDhtError::Dht)?;
+                    tracing::debug!(reply_count = node_replies.len(), "dial: FIND_NODE completed");
+                    if !lookup.found_any && node_replies.is_empty() {
+                        return Err(HyperDhtError::PeerNotFound);
+                    }
+                    for reply in &node_replies {
+                        relays.add_found(&reply.from);
+                        for node in &reply.closer_nodes {
+                            relays.add_found(node);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send `handshake` through `relay` in a task of `attempts`, and return
+    /// what the dial waits on for it.
+    fn spawn_dial_attempt(
+        &self,
+        attempts: &mut tokio::task::JoinSet<Result<DialHandshakeReply, HyperDhtError>>,
+        handshake: &Arc<DialHandshake>,
+        target: [u8; 32],
+        lane: DialLane,
+        relay: Ipv4Peer,
+    ) -> (tokio::task::Id, DialLane, Ipv4Peer) {
+        tracing::debug!(
+            relay = %format!("{}:{}", relay.host, relay.port),
+            ?lane,
+            "dial: sending the handshake through a relay"
+        );
+        let dht = self.clone();
+        let handshake = Arc::clone(handshake);
+        let to = relay.clone();
+        let id = attempts
+            .spawn(async move { dht.send_handshake_through(&handshake, target, to).await })
+            .id();
+        (id, lane, relay)
+    }
+
+    /// Send `handshake` through `relay`, and read the reply.
+    async fn send_handshake_through(
+        &self,
+        handshake: &DialHandshake,
+        target: [u8; 32],
+        relay: Ipv4Peer,
+    ) -> Result<DialHandshakeReply, HyperDhtError> {
         // dht-rpc's defaults, 1 s a try and 3 resends of the same message, as
         // Node's `router.peerHandshake` sends it. A server that sheds a
         // handshake under load sends nothing back, so one long try would cost
@@ -1889,12 +1959,12 @@ impl HyperDhtHandle {
         // and servers answer a resend with the reply they gave the first.
         let resp = self
             .dht
-            .request(
+            .request_ending_on_drop(
                 UserRequestParams {
                     token: None,
                     command: PEER_HANDSHAKE,
                     target: Some(target),
-                    value: Some(handshake_value),
+                    value: Some(handshake.value.clone()),
                     timeout_ms: None,
                     retries: None,
                 },
@@ -1915,12 +1985,36 @@ impl HyperDhtHandle {
             .ok_or_else(|| HyperDhtError::HandshakeFailed("empty reply".into()))?;
 
         let hs_result = {
-            let router = self.router.lock().map_err(|_| HyperDhtError::ChannelClosed)?;
-            router.validate_handshake_reply(&reply_value, relay, &resp.from)?
+            let router = self
+                .router
+                .lock()
+                .map_err(|_| HyperDhtError::ChannelClosed)?;
+            router.validate_handshake_reply(&reply_value, &relay, &resp.from)?
         };
 
-        let remote_payload = nw.recv(&hs_result.noise)?;
-        let nw_result = nw.finalize()?;
+        let (remote_payload, noise) = handshake.noise.recv_on_copy(&hs_result.noise)?;
+        Ok(DialHandshakeReply {
+            relay,
+            hs_result,
+            remote_payload,
+            noise,
+        })
+    }
+
+    /// Connect to the server whose reply to the dial's handshake came
+    /// through `reply.relay`.
+    async fn finish_dial(
+        &self,
+        key_pair: &KeyPair,
+        target: &[u8; 32],
+        reply: DialHandshakeReply,
+        local_stream_id: u32,
+        runtime: &UdxRuntime,
+        opts: &ConnectOpts,
+    ) -> Result<PeerConnection, HyperDhtError> {
+        let DialHandshakeReply { relay, hs_result, remote_payload, noise } = reply;
+        let relay = &relay;
+        let nw_result = noise.finalize()?;
 
         if remote_payload.error != 0 {
             return Err(HyperDhtError::FirewallRejected);
@@ -2049,7 +2143,7 @@ impl HyperDhtHandle {
                 &nw_result,
                 &remote_payload,
                 relay,
-                &target,
+                target,
                 &server_address,
                 runtime,
                 local_stream_id,
@@ -2925,6 +3019,166 @@ async fn establish_stream_limited(
         socket,
         _relay_task: None,
     })
+}
+
+/// How many relays a dial sends its handshake through at once: Node's
+/// `findAndConnect` runs `connectThroughNode` under a `Semaphore(2)`.
+const DIAL_RELAYS_AT_ONCE: usize = 2;
+
+/// How many a dial given pre-connect relays sends it through at once: Node's
+/// `Semaphore(3)`, one place of which its pre-connect relays hold while they
+/// are tried, one after another.
+const DIAL_RELAYS_AT_ONCE_WITH_GIVEN: usize = 3;
+
+/// The one handshake a dial sends through every relay it tries, until one
+/// answers it, as Node's `connectThroughNode` writes `c.request` once for the
+/// connect. A server keys a handshake on its Noise message, so copies of it
+/// through several relays are one handshake there.
+struct DialHandshake {
+    /// The initiator, once it wrote the message. Each reply is read on a
+    /// copy of it, so that a reply that does not read, such as one a relay
+    /// made up, leaves it able to read the server's.
+    noise: NoiseWrap,
+    /// The PEER_HANDSHAKE value carrying the message.
+    value: Vec<u8>,
+    local_stream_id: u32,
+}
+
+/// A reply to a dial's handshake, read.
+struct DialHandshakeReply {
+    /// The relay the reply came through.
+    relay: Ipv4Peer,
+    hs_result: crate::router::HandshakeResult,
+    remote_payload: NoisePayload,
+    /// The copy of the handshake that read the reply.
+    noise: NoiseWrap,
+}
+
+/// Where a relay came from, which decides how it takes its turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialLane {
+    /// Given to the dial: tried one at a time, as Node's
+    /// `connectThroughNodes` tries its pre-connect relays.
+    Given,
+    /// Found by looking the peer up: tried as many at once as there is room.
+    Found,
+}
+
+/// The relays a dial has yet to send a handshake through.
+struct DialRelays {
+    given: VecDeque<Ipv4Peer>,
+    found: VecDeque<Ipv4Peer>,
+    /// Every relay queued so far, so that none is queued twice.
+    queued: HashSet<(String, u16)>,
+    /// How many relays are sent the handshake at once.
+    at_once: usize,
+}
+
+impl DialRelays {
+    fn new(given: &[Ipv4Peer]) -> Self {
+        let mut relays = DialRelays {
+            given: VecDeque::new(),
+            found: VecDeque::new(),
+            queued: HashSet::new(),
+            at_once: if given.is_empty() {
+                DIAL_RELAYS_AT_ONCE
+            } else {
+                DIAL_RELAYS_AT_ONCE_WITH_GIVEN
+            },
+        };
+        for relay in given {
+            if relays.queued.insert((relay.host.clone(), relay.port)) {
+                relays.given.push_back(relay.clone());
+            }
+        }
+        relays
+    }
+
+    fn add_found(&mut self, relay: &Ipv4Peer) {
+        if self.queued.insert((relay.host.clone(), relay.port)) {
+            self.found.push_back(relay.clone());
+        }
+    }
+
+    /// Put a relay the dial stopped waiting on back at the front of its lane.
+    fn put_back(&mut self, lane: DialLane, relay: Ipv4Peer) {
+        match lane {
+            DialLane::Given => self.given.push_front(relay),
+            DialLane::Found => self.found.push_front(relay),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.given.is_empty() && self.found.is_empty()
+    }
+}
+
+type DialLookupFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// The lookups that find a dial its relays.
+struct DialLookup {
+    /// FIND_PEER on the target, run from the start of the dial, beside the
+    /// relays given to it, as in Node.
+    find_peer: Option<DialLookupFuture<Vec<QueryReply>>>,
+    /// The FIND_NODE walk on the target, once started.
+    find_node: Option<DialLookupFuture<Result<Vec<QueryReply>, DhtError>>>,
+    /// Whether the FIND_NODE walk is still to start: it starts once nothing
+    /// else is left to try. Node's dial has no such fallback.
+    find_node_due: bool,
+    /// Whether the dial was given relays or a node answered its FIND_PEER:
+    /// with neither, a FIND_NODE that finds no node either means the peer is
+    /// not found.
+    found_any: bool,
+}
+
+impl DialLookup {
+    /// No lookup: the dial tries only the relays it was given.
+    fn none() -> Self {
+        DialLookup {
+            find_peer: None,
+            find_node: None,
+            find_node_due: false,
+            found_any: true,
+        }
+    }
+
+    fn find_peer(dht: &HyperDhtHandle, target: [u8; 32], given: bool) -> Self {
+        let dht = dht.clone();
+        let find_peer = Box::pin(async move {
+            dht.query_find_peer(target).await.unwrap_or_else(|e| {
+                tracing::debug!(err = %e, "dial: FIND_PEER query failed");
+                Vec::new()
+            })
+        });
+        DialLookup {
+            find_peer: Some(find_peer),
+            find_node: None,
+            find_node_due: true,
+            found_any: given,
+        }
+    }
+
+    fn start_find_node(&mut self, dht: &HyperDhtHandle, target: [u8; 32]) {
+        let dht = dht.dht.clone();
+        self.find_node_due = false;
+        self.find_node = Some(Box::pin(async move {
+            let table_size = dht.table_size().await.unwrap_or(0);
+            tracing::debug!(table_size, "dial: routing table size before FIND_NODE");
+            dht.find_node(target).await
+        }));
+    }
+
+    fn is_done(&self) -> bool {
+        self.find_peer.is_none() && self.find_node.is_none() && !self.find_node_due
+    }
+}
+
+/// What `future` gives, or never anything when there is no future.
+async fn when_some<F: std::future::Future + Unpin>(future: Option<&mut F>) -> F::Output {
+    match future {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The server declined to punch (`ERROR_TRY_LATER` when its node's

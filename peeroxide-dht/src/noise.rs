@@ -147,6 +147,7 @@ pub fn ed25519_dh(secret_key: &[u8; 64], public_key: &[u8; 32]) -> Result<[u8; 3
 ///
 /// Nonce layout (12 bytes): `[0x00; 4] || nonce.to_le_bytes()`.
 /// When no key is set, encrypt/decrypt are identity operations.
+#[derive(Clone)]
 struct CipherState {
     key: Option<[u8; 32]>,
     nonce: u64,
@@ -219,6 +220,7 @@ impl CipherState {
 
 /// Noise SymmetricState: tracks `ck` (chaining key), `h` (running hash),
 /// and an embedded CipherState.
+#[derive(Clone)]
 struct SymmetricState {
     chaining_key: [u8; 64],
     digest: [u8; 64],
@@ -690,6 +692,22 @@ impl HandshakeIK {
     /// Returns the remote peer's static public key, if known.
     pub fn remote_static_key(&self) -> Option<&[u8; 32]> {
         self.rs.as_ref()
+    }
+
+    /// A copy of this handshake at the same step, so that a message can be
+    /// read on the copy while this one stays as it is: a message that fails
+    /// to read has already mixed its key into the state that read it.
+    pub(crate) fn fork(&self) -> Self {
+        HandshakeIK {
+            is_initiator: self.is_initiator,
+            step: self.step,
+            symmetric: self.symmetric.clone(),
+            s: self.s.clone(),
+            e: self.e.clone(),
+            re: self.re,
+            rs: self.rs,
+            result: self.result.clone(),
+        }
     }
 
     /// Send the next handshake message carrying `payload`.

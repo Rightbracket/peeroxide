@@ -479,6 +479,18 @@ impl Io {
         events
     }
 
+    /// Stop the request with `tid`: it is not sent again, and a reply that
+    /// still comes for it is not matched. It leaves the congestion window as
+    /// an answered one does, as dht-rpc's `Request.destroy` leaves it.
+    pub(crate) fn cancel_request(&mut self, tid: u16) {
+        if let Some(pos) = self.inflight.iter().position(|e| e.tid == tid) {
+            self.inflight.swap_remove(pos);
+            self.congestion.recv();
+            self.stats.active = self.stats.active.saturating_sub(1);
+        }
+        self.pending.retain(|p| p.tid != tid);
+    }
+
     /// Create an outgoing request.
     /// Returns the assigned TID, or `None` if the IO is destroying or the
     /// destination address is invalid.

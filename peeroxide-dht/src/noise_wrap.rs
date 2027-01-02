@@ -123,6 +123,22 @@ impl NoiseWrap {
         Ok(payload)
     }
 
+    /// Read a Noise IK message on a copy of this handshake, leaving this one
+    /// as it was, and return the payload with the copy that read it.
+    ///
+    /// An initiator that sent its one message through several relays reads
+    /// each reply this way: a reply that does not read, such as one a relay
+    /// made up, would otherwise leave the handshake unable to read the
+    /// server's own.
+    pub(crate) fn recv_on_copy(&self, buf: &[u8]) -> Result<(NoisePayload, Self), NoiseWrapError> {
+        let mut copy = NoiseWrap {
+            handshake: self.handshake.fork(),
+            is_initiator: self.is_initiator,
+        };
+        let payload = copy.recv(buf)?;
+        Ok((payload, copy))
+    }
+
     /// Finalise the handshake and derive the holepunch secret.
     ///
     /// Must be called after both `send` and `recv` have completed (in either

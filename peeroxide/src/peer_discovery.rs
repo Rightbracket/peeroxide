@@ -191,17 +191,17 @@ async fn do_refresh(
     if config.is_server {
         // Run topic-announce and self-announce on hash(pk) in parallel.
         // - Self-announce stores ForwardEntries on hash(pk)-close nodes,
-        //   making them PEER_HANDSHAKE FE-holders for receivers' Phase 2
-        //   (query_find_peer in connect_with_nodes).
+        //   making them PEER_HANDSHAKE FE-holders for the FIND_PEER a
+        //   receiver's dial runs (query_find_peer in connect_with_nodes).
         // - Topic-announce stores peer records on topic-close nodes, which
         //   are returned by `lookup(topic)` to discover this peer.
         // Both are independent queries and parallelizing halves refresh
         // latency on first start (which matters for short test windows).
         //
         // On first refresh `current_relay_addresses` is empty — the topic
-        // record then carries no relay hints; receivers fall through Phase 1
-        // immediately into Phase 2 which queries FE-holders directly via
-        // FIND_PEER on hash(pk). On subsequent refreshes the prior cycle's
+        // record then carries no relay hints; receivers reach this peer
+        // through the FE-holders their dial's FIND_PEER on hash(pk) finds.
+        // On subsequent refreshes the prior cycle's
         // self-announce will have populated `current_relay_addresses` from
         // the hash(pk) acker set, which the topic-announce then propagates.
         // Mirrors Node's `Announcer.relayAddresses` semantics.
@@ -276,10 +276,10 @@ async fn do_refresh(
                         // topic, not on hash(peer.public_key). PEER_HANDSHAKE
                         // targets the latter, so using a topic-relay as a
                         // PEER_HANDSHAKE forwarder is guaranteed to fail with
-                        // CLOSER_NODES → empty-reply. An empty relay list lets
-                        // connect_with_nodes drop straight into its Phase 2
-                        // FIND_NODE walk on hash(peer.public_key), which finds
-                        // the nodes the sender actually self-announced to.
+                        // CLOSER_NODES → empty-reply. With an empty relay list,
+                        // connect_with_nodes finds the nodes the sender
+                        // actually self-announced to by its FIND_PEER, and
+                        // then its FIND_NODE walk, on hash(peer.public_key).
                         let _ = event_tx.send(DiscoveryEvent::PeerFound {
                             public_key: peer.public_key,
                             relay_addresses: peer.relay_addresses,

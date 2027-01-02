@@ -86,12 +86,13 @@ const SERVER_RELAY_SETUP_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// How long a dial has, all of it, before it counts as failed and is tried
 /// again later. Each step of one has its own limit (a handshake about 4 s,
-/// sent up to 4 times 1 s apart, the holepunch 30 s, a relay 15 s from its
-/// connection to its pairing, the stream's setup 20 s), but a dial goes
-/// through as many candidates as it finds, one after another, so this is a
-/// policy rather than a bound on a dial that would succeed: it keeps a dial
-/// from holding one of the `max_parallel` dials, and a `max_peers` slot, for
-/// longer.
+/// sent up to 4 times 1 s apart through two or three relays at once, the
+/// holepunch 30 s, a relay 15 s from its connection to its pairing, the
+/// stream's setup 20 s), but a dial goes through as many candidates as it
+/// finds, and tries the ones left again after a connection that fails, so
+/// this is a policy rather than a bound on a dial that would succeed: it
+/// keeps a dial from holding one of the `max_parallel` dials, and a
+/// `max_peers` slot, for longer.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(90);
 
 // ── Retry backoff tiers (matching Node.js lib/retry-timer.js) ────────────────
