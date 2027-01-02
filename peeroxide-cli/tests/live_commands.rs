@@ -4,7 +4,8 @@
 
 #![deny(clippy::all)]
 
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
@@ -305,12 +306,22 @@ async fn test_live_cp_send_recv() {
 }
 
 /// Honest non-LAN gate: forces `local_connection=false` so the receiver
-/// cannot fall back to the same-host loopback shortcut. With Phase 3 hole-
-/// punching landed, two peers on the same host must complete the transfer
-/// via the holepunched path over the receiver's puncher socket. This test
-/// verifies the toggle engaged AND the transfer succeeded AND the received
-/// bytes match the sent bytes — proving the Phase 3 holepunch flow works
-/// end-to-end on the public DHT.
+/// cannot fall back to the same-host loopback shortcut, so the two peers on
+/// this host must connect through a holepunch over the public DHT. On a
+/// network where that can work the test requires the toggle to engage, the
+/// transfer to succeed and the received bytes to match the sent ones,
+/// proving the Phase 3 holepunch flow end-to-end on the public DHT.
+///
+/// Both peers sit behind this host's NAT. Where that NAT gives each
+/// destination a new port, as some VPN exits do, both are behind
+/// random-class NATs, a pair no holepunch can join: Node's `hyperdht` gives
+/// such a dial up with `HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`. There the test
+/// instead requires each punch to be given up at once, by the receiver as
+/// Node does or by the sender first, and the receiver to end on its own
+/// timeout, and passes with a notice that no holepunch was proven. It takes that
+/// branch only when the relays reported the sender at more than one port,
+/// which the NAT classifier under test does not decide, so a classifier that
+/// wrongly finds a port-keeping NAT random still fails the test.
 #[tokio::test]
 #[ignore = "requires internet — non-LAN holepunch gate, Phase 3"]
 async fn test_live_cp_send_recv_no_lan() {
@@ -393,11 +404,43 @@ async fn test_live_cp_send_recv_no_lan() {
              or non-loopback `connect_addr` in stderr.\n--- stderr ---\n{recv_stderr}"
         );
 
-        // Phase 3 holepunch landed — recv MUST succeed.
-        assert!(
-            recv_output.status.success(),
-            "live cp recv (no-LAN, Phase 3 holepunch) failed.\n--- stderr ---\n{recv_stderr}"
-        );
+        if !recv_output.status.success() {
+            let sender_ports = sender_ports_by_host(&recv_stderr);
+            assert!(
+                sender_ports.values().any(|ports| ports.len() > 1),
+                "live cp recv (no-LAN, Phase 3 holepunch) failed.\n--- stderr ---\n{recv_stderr}"
+            );
+            // A server behind a random-class NAT may give the punch up first,
+            // as Node's `server.js` does when its own NAT will not settle.
+            assert!(
+                recv_stderr.contains("double randomized NATs, giving up the holepunch")
+                    || recv_stderr.contains("server aborted the holepunch"),
+                "the relays reported the sender at {sender_ports:?}, so both peers are behind \
+                 this host's port-randomizing NAT, but the receiver did not give its punch up \
+                 as Node does.\n--- stderr ---\n{recv_stderr}"
+            );
+            assert!(
+                !recv_stderr.contains("punch deadline elapsed"),
+                "the receiver waited out its punch deadline on a pair that cannot punch.\n\
+                 --- stderr ---\n{recv_stderr}"
+            );
+            assert!(
+                recv_stderr.contains("error: sender not found within")
+                    && !recv_stderr.contains("panicked"),
+                "cp recv failed for another reason than finding no sender it could reach.\n\
+                 --- stderr ---\n{recv_stderr}"
+            );
+            // The test harness holds back a passing test's printed output;
+            // this goes to stderr itself so the suite's output shows it.
+            let _ = writeln!(
+                std::io::stderr(),
+                "note: test_live_cp_send_recv_no_lan proved no holepunch: the relays \
+                 reported the sender at {sender_ports:?}, so this host's NAT gives each \
+                 destination a new port, and the receiver gave its punches up as Node's \
+                 hyperdht does"
+            );
+            return;
+        }
 
         let received = std::fs::read(&recv_path_for_assert)
             .expect("recv output file not found despite recv exiting 0");
@@ -409,6 +452,30 @@ async fn test_live_cp_send_recv_no_lan() {
     .await;
 
     assert!(result.is_ok(), "test_live_cp_send_recv_no_lan timed out after 90s");
+}
+
+/// The ports the relays reported the sender at, by host, from the
+/// receiver's `handshake complete` debug lines.
+fn sender_ports_by_host(recv_stderr: &str) -> BTreeMap<String, BTreeSet<u16>> {
+    let mut seen: BTreeMap<String, BTreeSet<u16>> = BTreeMap::new();
+    for line in recv_stderr
+        .lines()
+        .filter(|line| line.contains("handshake complete, deciding connection path"))
+    {
+        let Some(address) = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("server_address="))
+        else {
+            continue;
+        };
+        let Some((host, port)) = address.rsplit_once(':') else {
+            continue;
+        };
+        if let Ok(port) = port.parse() {
+            seen.entry(host.to_string()).or_default().insert(port);
+        }
+    }
+    seen
 }
 
 /// Force the data path through a blind-relay by advertising `relay_through` from the
