@@ -6468,15 +6468,16 @@ mod server_session_tests {
     #[tokio::test]
     async fn past_the_bound_behind_it_a_request_is_refused_unless_its_puncher_is_staged() {
         let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
-        let (client, client_secret) = server.handshake().await;
-        server.round(client, client_secret).await.expect("the client is answered");
-        let (fresh, fresh_secret) = server.handshake().await;
         // Built before any is sent, so the server reads none until all are
-        // sent: this test runs on one thread. This many Noise messages take
-        // about a second in a debug build.
+        // sent: this test runs on one thread. Built before the handshakes
+        // too: this many Noise messages take about a second in a debug build
+        // on a Mac, and on a busy CI runner longer than a handshake's window.
         let past = 8;
         let hellos: Vec<_> =
             (0..MAX_WAITING_REQUESTS + past).map(|_| client_hello(server.key).1).collect();
+        let (client, client_secret) = server.handshake().await;
+        server.round(client, client_secret).await.expect("the client is answered");
+        let (fresh, fresh_secret) = server.handshake().await;
 
         let punch = server.send_round_request(client, client_secret, PUNCH);
         let first_round = server.send_round_request(fresh, fresh_secret, PROBE);
@@ -6530,12 +6531,13 @@ mod server_session_tests {
     #[tokio::test]
     async fn a_staged_puncher_is_given_while_requests_wait_to_be_read() {
         let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
-        let (id, secret) = server.handshake().await;
         // Built before any is sent, so the server reads none until all are
-        // sent: this test runs on one thread. Fewer than the bound wait
-        // behind the first round, so none is refused.
+        // sent: this test runs on one thread. Built before the handshake too,
+        // since on a busy CI runner they take longer than its window. Fewer
+        // than the bound wait behind the first round, so none is refused.
         let hellos: Vec<_> =
             (0..MAX_WAITING_REQUESTS - 1).map(|_| client_hello(server.key).1).collect();
+        let (id, secret) = server.handshake().await;
 
         let first = server.send_round_request(id, secret, PROBE);
         let mut answers: Vec<_> = hellos.into_iter().map(|msg| server.send_hello(msg)).collect();
