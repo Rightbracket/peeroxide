@@ -1069,6 +1069,26 @@ pub struct HolepunchPayload {
     pub remote_token: Option<[u8; 32]>,
 }
 
+impl HolepunchPayload {
+    /// The payload a peer sends to give up a holepunch at `round` with
+    /// `error`, as Node's `hyperdht` builds it (`abort` in `connect.js`,
+    /// `_abort` in `server.js`): no firewall class, no addresses and no
+    /// tokens.
+    pub fn aborted(error: u64, round: u64) -> Self {
+        Self {
+            error,
+            firewall: FIREWALL_UNKNOWN,
+            round,
+            connected: false,
+            punching: false,
+            addresses: None,
+            remote_address: None,
+            token: None,
+            remote_token: None,
+        }
+    }
+}
+
 const HP_FLAG_CONNECTED: u64 = 1;
 const HP_FLAG_PUNCHING: u64 = 2;
 const HP_FLAG_ADDRESSES: u64 = 4;

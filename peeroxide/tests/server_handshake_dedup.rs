@@ -22,6 +22,9 @@
 //!   its handshake straight to a firewalled swarm server (no relay). The
 //!   server now dials such a client, as Node does; this guards that Rust to
 //!   Rust direct connections still work with that dial (data flows both ways).
+//! - `swarm_server_aborts_a_probe_when_its_punchers_nat_stays_unknown`: a
+//!   server whose staged puncher could not sample its NAT answers a relayed
+//!   probe round as Node's server aborts it, and then answers no more.
 
 use std::time::Duration;
 
@@ -32,7 +35,7 @@ use peeroxide_dht::holepuncher::Holepuncher;
 use peeroxide_dht::hyperdht::{spawn, HyperDhtConfig, KeyPair};
 use peeroxide_dht::hyperdht_messages::{
     decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, HolepunchPayload, NoisePayload,
-    RelayInfo, UdxInfo, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
+    RelayInfo, UdxInfo, ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
     PEER_HANDSHAKE, PEER_HOLEPUNCH,
 };
 use peeroxide_dht::messages::Ipv4Peer;
@@ -186,7 +189,7 @@ async fn relays_of(server: &SwarmHandle) -> Option<Vec<RelayInfo>> {
 /// through two of its announce relays.
 struct RelayedTestnet {
     _rt: UdxRuntime,
-    bs: peeroxide_dht::hyperdht::HyperDhtHandle,
+    /// The reachable nodes, the bootstrap node first.
     nodes: Vec<peeroxide_dht::hyperdht::HyperDhtHandle>,
     server: SwarmHandle,
     server_conns: tokio::sync::mpsc::Receiver<SwarmConnection>,
@@ -204,7 +207,7 @@ impl RelayedTestnet {
         // NAT samples it needs to classify itself.
         let (_, bs, _) = spawn(&rt, local_dht(vec![], false)).await?;
         let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
-        let mut nodes = Vec::new();
+        let mut nodes = vec![bs];
         for _ in 0..3 {
             let (_, node, _) = spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
             node.bootstrapped().await?;
@@ -237,7 +240,6 @@ impl RelayedTestnet {
 
         Ok(Self {
             _rt: rt,
-            bs,
             nodes,
             server,
             server_conns,
@@ -355,8 +357,23 @@ impl RelayedTestnet {
         for node in self.nodes {
             node.destroy().await?;
         }
-        self.bs.destroy().await?;
         Ok(())
+    }
+
+    /// Stop every reachable node but the server's relay `relay`, and
+    /// return how many are left.
+    async fn stop_all_but_relay(&mut self, relay: usize) -> Result<usize, Box<dyn std::error::Error>> {
+        let kept = self.relays[relay].relay_address.port;
+        let mut left = Vec::new();
+        for node in std::mem::take(&mut self.nodes) {
+            if node.local_port().await? == kept {
+                left.push(node);
+            } else {
+                node.destroy().await?;
+            }
+        }
+        self.nodes = left;
+        Ok(self.nodes.len())
     }
 }
 
@@ -559,6 +576,50 @@ async fn run_busy_slot() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("no reply after the slot was freed")?;
     assert_eq!(admitted.error, ERROR_NONE);
     assert!(admitted.punching);
+
+    net.destroy().await
+}
+
+/// Node's server aborts a probe round whose puncher's NAT is still unknown
+/// once sampling is over (`_onpeerholepunch` in `server.js`), whatever the
+/// class of the DHT node it runs on: it answers `ERROR_ABORTED` with no
+/// firewall, address or token, and drops the holepunch, so the next round
+/// gets no answer.
+#[tokio::test]
+async fn swarm_server_aborts_a_probe_when_its_punchers_nat_stays_unknown() {
+    with_timeout("swarm probe abort test", run_unknown_puncher_nat()).await;
+}
+
+async fn run_unknown_puncher_nat() -> Result<(), Box<dyn std::error::Error>> {
+    let mut net = RelayedTestnet::start(64).await?;
+    // The server's node has classified its NAT from all four nodes. With
+    // only the relay the client goes through left, a new handshake's puncher
+    // gets one sample, fewer than a classification needs.
+    assert_eq!(net.stop_all_but_relay(0).await?, 1, "the relay is left");
+    let mut nw = net.noise_initiator();
+    let request = Router::encode_client_handshake(nw.send(&client_noise_payload())?, None, None)?;
+    let reply = net
+        .request(PEER_HANDSHAKE, request, 0)
+        .await?
+        .ok_or("handshake reply without a value")?;
+    let payload = nw.recv(&decode_handshake_from_bytes(&reply)?.noise)?;
+    let holepunch = payload.holepunch.ok_or("the server should offer a holepunch")?;
+    let secure = SecurePayload::new(nw.finalize()?.holepunch_secret);
+
+    let aborted = net
+        .probe_holepunch(holepunch.id, &secure)
+        .await?
+        .ok_or("no reply: the probe was not answered")?;
+    assert_eq!(aborted.error, ERROR_ABORTED);
+    assert_eq!(aborted.firewall, FIREWALL_UNKNOWN);
+    assert!(!aborted.punching, "the server does not punch");
+    assert_eq!(aborted.addresses, None, "no address to punch at");
+    assert_eq!(aborted.token, None);
+    assert_eq!(aborted.remote_token, None);
+    assert!(
+        net.probe_holepunch(holepunch.id, &secure).await?.is_none(),
+        "the holepunch has been dropped"
+    );
 
     net.destroy().await
 }

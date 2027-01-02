@@ -287,7 +287,18 @@ impl Holepuncher {
             .await
     }
 
-    fn unstable(&self) -> bool {
+    /// This side's NAT class as sampled so far, one of the `FIREWALL_*`
+    /// constants: what a server answers its client's holepunch rounds with,
+    /// as Node's server answers `p.nat.firewall`.
+    pub fn local_firewall(&self) -> u64 {
+        self.nat.firewall
+    }
+
+    /// Whether no punch can join this pair as things stand: this side's NAT
+    /// is still unknown, or both sides are behind random-class NATs. This is
+    /// Node's `_unstable()`, which [`Self::analyze`] checks once sampling is
+    /// over.
+    pub fn is_unstable(&self) -> bool {
         let fw = self.nat.firewall;
         (self.remote_firewall >= FIREWALL_RANDOM && fw >= FIREWALL_RANDOM)
             || fw == FIREWALL_UNKNOWN
@@ -295,7 +306,7 @@ impl Holepuncher {
 
     pub async fn analyze(&mut self, allow_reopen: bool) -> bool {
         self.nat.analyzing().await;
-        if !self.unstable() {
+        if !self.is_unstable() {
             return true;
         }
         if !allow_reopen {
@@ -303,11 +314,11 @@ impl Holepuncher {
         }
         // Phase 3 MVP divergence from Node `_reopen()`: we do not destroy
         // the NAT and rebuild the socket pool. We give the sampler a
-        // brief grace window and re-check `unstable()`. The outer probe
+        // brief grace window and re-check `is_unstable()`. The outer probe
         // loop in `run_holepunch_rounds` provides retry coverage; full
         // reopen is a future extension if real-world peers need it.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        !self.unstable()
+        !self.is_unstable()
     }
 
     pub async fn punch(

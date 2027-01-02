@@ -20,7 +20,8 @@ use peeroxide_dht::hyperdht::{
 use peeroxide_dht::hyperdht_messages::{
     encode_handshake_to_bytes, encode_holepunch_msg_to_bytes, HandshakeMessage, HolepunchInfo,
     HolepunchMessage, HolepunchPayload, NoisePayload, RelayThroughInfo, SecretStreamInfo, UdxInfo,
-    ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
+    ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM,
+    FIREWALL_UNKNOWN,
     MODE_FROM_RELAY, MODE_FROM_SECOND_RELAY, MODE_FROM_SERVER, MODE_REPLY,
 };
 use peeroxide_dht::messages::Ipv4Peer;
@@ -921,13 +922,21 @@ struct InFlightHolepunch {
     round: u64,
     /// 10s deadline. Cancelled when the firewall hook fires, or when the
     /// entry is closed: replaced by a new handshake from the same
-    /// remote_pk, for room, for a host's share of the punches, or as the
-    /// swarm shuts down.
+    /// remote_pk, for room, for a host's share of the punches, when a probe
+    /// is aborted because no punch could join the pair, or as the swarm
+    /// shuts down.
     abort_task: Option<JoinHandle<()>>,
     /// Pre-computed addresses advertised in PEER_HOLEPUNCH reply
     /// `addresses`. MUST point at OUR puncher socket, not echo back the
     /// initiator's reflexive address (Phase 3 MVP: loopback only).
     local_punch_addrs: Vec<Ipv4Peer>,
+    /// The NAT class the PEER_HOLEPUNCH replies give, as Node's server
+    /// answers with its puncher's: the puncher's, read as it was staged,
+    /// once `auto_sample` had run to its end. An aborted probe's reply gives
+    /// `FIREWALL_UNKNOWN` instead. Nothing samples a passive puncher's NAT
+    /// after that, so it still holds once a punch's task has taken the
+    /// puncher.
+    firewall: u64,
 }
 
 impl InFlightHolepunch {
@@ -2182,7 +2191,7 @@ impl SwarmActor {
                 target: _,
                 reply_tx,
             } => {
-                self.handle_peer_holepunch(msg, peer_address, reply_tx).await;
+                self.handle_peer_holepunch(msg, peer_address, reply_tx);
             }
             _ => {}
         }
@@ -2632,6 +2641,7 @@ impl SwarmActor {
         // back to local LAN interfaces when autoSample produced none.
         // Mirrors Node `hyperdht/lib/holepuncher.js:221-227`.
         let local_punch_addrs = setup.puncher.punch_addresses(setup.puncher_port);
+        let firewall = setup.puncher.local_firewall();
 
         let attempt = self.next_attempt;
         self.next_attempt += 1;
@@ -2651,11 +2661,12 @@ impl SwarmActor {
                 round: 0,
                 abort_task: Some(setup.abort_task),
                 local_punch_addrs,
+                firewall,
             },
         );
     }
 
-    async fn handle_peer_holepunch(
+    fn handle_peer_holepunch(
         &mut self,
         msg: HolepunchMessage,
         peer_address: Ipv4Peer,
@@ -2697,18 +2708,33 @@ impl SwarmActor {
                     Some(peer_address.host.as_str()),
                 );
             }
-            // The passive puncher's NAT sampler is never fed (only the
-            // active/initiator side's `run_holepunch_rounds` calls
-            // `puncher.nat.add(...)` from PEER_HOLEPUNCH replies), so
-            // `puncher.analyze(false).await` would deadlock forever
-            // here, blocking the entire SwarmActor event loop. The
-            // passive side's success signal is the firewall hook on
-            // the puncher's primary UDX stream firing when the punch
-            // probe lands — not a NAT classification gate.
         }
 
         if remote_hp.round > entry.round {
             entry.round = remote_hp.round;
+        }
+
+        // Node's server aborts a round that does not ask it to punch when no
+        // punch could join the pair once its puncher's sampling is over
+        // (`_onpeerholepunch` in `server.js`), and destroys the puncher, so
+        // the handshake is answered no more. The class is read directly, not
+        // through `Holepuncher::analyze`: `auto_sample` ran to its end as the
+        // holepunch was staged, and nothing samples a passive puncher's NAT
+        // after that, so this is the class Node's `analyze(false)` waits for,
+        // while `analyze`'s own wait never ends when sampling stopped short
+        // of `NAT_MIN_SAMPLES` without a consistent result, and would hold up
+        // this actor. Node's `analyze(true)` would first reopen the socket
+        // and sample again, which `Holepuncher` cannot do, so this gives up
+        // where Node's server might still recover.
+        let abort = !remote_hp.punching
+            && entry.puncher.as_ref().is_some_and(Holepuncher::is_unstable);
+        if abort {
+            tracing::debug!(
+                id = msg.id,
+                firewall = entry.firewall,
+                remote_firewall = remote_hp.firewall,
+                "peer holepunch: no punch can join the pair, aborting"
+            );
         }
 
         // Spawn the active probe task only on the first round where the
@@ -2737,17 +2763,20 @@ impl SwarmActor {
             }
         }
 
-        let server_firewall = self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
-        let reply_hp = HolepunchPayload {
-            error: if try_later { ERROR_TRY_LATER } else { ERROR_NONE },
-            firewall: server_firewall,
-            round: remote_hp.round,
-            connected: false,
-            punching: remote_hp.punching && !try_later,
-            addresses: Some(entry.local_punch_addrs.clone()),
-            remote_address: Some(peer_address.clone()),
-            token: Some(entry.payload.token(&peer_address.host)),
-            remote_token: remote_hp.token,
+        let reply_hp = if abort {
+            HolepunchPayload::aborted(ERROR_ABORTED, remote_hp.round)
+        } else {
+            HolepunchPayload {
+                error: if try_later { ERROR_TRY_LATER } else { ERROR_NONE },
+                firewall: entry.firewall,
+                round: remote_hp.round,
+                connected: false,
+                punching: remote_hp.punching && !try_later,
+                addresses: Some(entry.local_punch_addrs.clone()),
+                remote_address: Some(peer_address.clone()),
+                token: Some(entry.payload.token(&peer_address.host)),
+                remote_token: remote_hp.token,
+            }
         };
 
         let encrypted = match entry.payload.encrypt(&reply_hp) {
@@ -2770,7 +2799,7 @@ impl SwarmActor {
             _ => MODE_REPLY,
         };
 
-        if past_share {
+        if past_share || abort {
             self.drop_holepunch(msg.id);
         }
 
@@ -3927,6 +3956,7 @@ mod tests {
         let timer = tokio::spawn(tokio::time::sleep(Duration::from_secs(10)));
         let timer_watch = timer.abort_handle();
         let (punch_done, punch_done_rx) = oneshot::channel();
+        let firewall = puncher.local_firewall();
         let entry = InFlightHolepunch {
             remote_pk: client_keys.public_key,
             attempt: 0,
@@ -3939,6 +3969,7 @@ mod tests {
             udx_socket: server_socket,
             noise_result,
             round: 1,
+            firewall,
             abort_task: Some(timer),
             local_punch_addrs: vec![],
         };

@@ -584,7 +584,9 @@ impl fmt::Debug for PeerConnection {
 pub struct ServerConfig {
     /// Server identity key pair.
     pub key_pair: KeyPair,
-    /// Firewall mode advertised to connecting peers.
+    /// Firewall mode the handshake reply advertises to connecting peers.
+    /// [`run_server`] answers a PEER_HOLEPUNCH round with its puncher's own
+    /// NAT class instead, as Node's server does.
     pub firewall: u64,
 }
 
@@ -2134,17 +2136,7 @@ impl HyperDhtHandle {
         /// dial waits for it, over one try.
         const ABORT_ROUND_TIMEOUT_MS: u64 = 500;
 
-        let abort = HolepunchPayload {
-            error: ERROR_ABORTED,
-            firewall: FIREWALL_UNKNOWN,
-            round,
-            connected: false,
-            punching: false,
-            addresses: None,
-            remote_address: None,
-            token: None,
-            remote_token: None,
-        };
+        let abort = HolepunchPayload::aborted(ERROR_ABORTED, round);
         let Ok(payload) = sp.encrypt(&abort) else {
             return;
         };
@@ -3170,14 +3162,22 @@ impl Drop for Answer {
 /// opens no more sockets.
 struct PassivePunch {
     /// The staged puncher; `None` once a punching round has taken it, once
-    /// it was closed to make room under the cap, or when the handshake's
-    /// first round was refused before one was staged.
+    /// it was closed to make room under the cap or when a probe was aborted
+    /// because no punch could join the pair, or when the handshake's first
+    /// round was refused before one was staged.
     puncher: Option<StagedPuncher>,
     /// The puncher's place in the order the session staged its punchers,
     /// read only while it is staged.
     staged: u64,
-    /// The addresses every reply for the handshake advertises.
+    /// The addresses the handshake's replies advertise. An aborted probe's
+    /// reply advertises none.
     local_addrs: Vec<Ipv4Peer>,
+    /// The NAT class the handshake's replies give: its puncher's, read once
+    /// staging's sampling has ended. An aborted probe's reply gives
+    /// `FIREWALL_UNKNOWN` instead. Nothing samples a passive puncher's NAT
+    /// after that, so it still holds once a punching round has taken the
+    /// puncher.
+    firewall: u64,
     /// The task running the taken puncher.
     task: Option<PunchTask>,
 }
@@ -3280,6 +3280,13 @@ impl Drop for PunchTask {
 /// puncher and closes none. Once a punch
 /// has ended, or could not start, its handshake is no longer answered. A
 /// punch runs on past its handshake's window and ends when the server stops.
+///
+/// A round is answered with its puncher's NAT class, sampled as the puncher
+/// was staged, not `config.firewall`, as Node's server answers it. A round
+/// that does not ask the server to punch, when the puncher's NAT is still
+/// unknown or both it and the client's are random-class, is answered
+/// `ERROR_ABORTED` with no firewall class, address or token, as Node's server
+/// aborts it, and its puncher closes, so its handshake is answered no more.
 pub async fn run_server(
     event_rx: mpsc::UnboundedReceiver<ServerEvent>,
     config: ServerConfig,
@@ -3322,7 +3329,7 @@ async fn serve(
                 // the rounds held for one that panicked get no reply when its
                 // window ends.
                 if let Ok((id, staged)) = ended {
-                    finish_staging(&config, session, id, staged);
+                    finish_staging(session, id, staged);
                 }
                 start_stagings(session, &mut stagings, &runtime, &dht);
             }
@@ -3383,7 +3390,7 @@ fn receive(
                 return false;
             }
             let answer = Answer(Some(reply_tx));
-            receive_round(config, session, msg, from, peer_address, answer, overloaded)
+            receive_round(session, msg, from, peer_address, answer, overloaded)
         }
     }
 }
@@ -3393,7 +3400,6 @@ fn receive(
 /// `peer_address` as its client. Dropped unanswered, it gets no reply.
 /// Whether it is a first round held for a staging to start.
 fn receive_round(
-    config: &ServerConfig,
     session: &mut ServerSession,
     msg: HolepunchMessage,
     from: Ipv4Peer,
@@ -3416,7 +3422,7 @@ fn receive_round(
     };
     let round = HeldRound { payload, from, peer_address, mode: msg.mode, answer };
     if has_puncher {
-        let reply = answer_round(config, session, index, &round);
+        let reply = answer_round(session, index, &round);
         round.answer.send(reply);
         return false;
     }
@@ -3437,11 +3443,16 @@ fn receive_round(
         // other handshake's puncher to make room, and is answered even while
         // every place is punching. With no puncher, the handshake gets no
         // more answers, as after a refusal in `answer_round`.
-        state.passive =
-            Some(PassivePunch { puncher: None, staged: 0, local_addrs: Vec::new(), task: None });
+        state.passive = Some(PassivePunch {
+            puncher: None,
+            staged: 0,
+            local_addrs: Vec::new(),
+            firewall: FIREWALL_UNKNOWN,
+            task: None,
+        });
         let sp = SecurePayload::new(state.holepunch_secret);
         let reply = encode_passive_reply(
-            config.firewall,
+            FIREWALL_UNKNOWN,
             &sp,
             &round.peer_address,
             &round.payload,
@@ -3534,7 +3545,6 @@ async fn stage(
 /// rounds held for it, in the order they came. With no puncher, or with the
 /// handshake's window ended, they get no reply.
 fn finish_staging(
-    config: &ServerConfig,
     session: &mut ServerSession,
     id: u64,
     staged: Option<(StagedPuncher, Vec<Ipv4Peer>)>,
@@ -3545,6 +3555,7 @@ fn finish_staging(
     staging.task = None;
     let Some((puncher, local_addrs)) = staged else { return };
     state.passive = Some(PassivePunch {
+        firewall: puncher.puncher.local_firewall(),
         puncher: Some(puncher),
         staged: session.stagings,
         local_addrs,
@@ -3552,7 +3563,7 @@ fn finish_staging(
     });
     session.stagings += 1;
     for round in std::mem::take(&mut staging.rounds) {
-        let reply = answer_round(config, session, index, &round);
+        let reply = answer_round(session, index, &round);
         round.answer.send(reply);
     }
 }
@@ -3560,7 +3571,6 @@ fn finish_staging(
 /// Answer `round`, a PEER_HOLEPUNCH round for the handshake held at `index`
 /// that has its puncher, or nothing.
 fn answer_round(
-    config: &ServerConfig,
     session: &mut ServerSession,
     index: usize,
     round: &HeldRound,
@@ -3584,6 +3594,23 @@ fn answer_round(
         return None;
     }
 
+    // Node's server aborts a round that does not ask it to punch when no
+    // punch could join the pair once its puncher's sampling is over
+    // (`_onpeerholepunch` in `server.js`), and destroys the puncher, so the
+    // handshake is answered no more. Staging's sampling has ended here, so
+    // this is the class Node's `analyze(false)` waits for. Node's
+    // `analyze(true)` would first reopen the puncher's socket and sample
+    // again, which `Holepuncher` cannot do, so this gives up where Node's
+    // server might still recover.
+    if !remote_hp.punching {
+        if let Some(mut staged) = passive.puncher.take_if(|staged| staged.puncher.is_unstable()) {
+            staged.puncher.destroy();
+            let aborted = HolepunchPayload::aborted(ERROR_ABORTED, remote_hp.round);
+            return seal_round_reply(&sp, peer_address, &aborted, server_reply_mode(round.mode), id)
+                .ok();
+        }
+    }
+
     let mut try_later = false;
     if remote_hp.punching {
         if let Some(mut staged) = passive.puncher.take() {
@@ -3604,7 +3631,7 @@ fn answer_round(
     let (error, punching) =
         if try_later { (ERROR_TRY_LATER, false) } else { (ERROR_NONE, remote_hp.punching) };
     encode_passive_reply(
-        config.firewall,
+        passive.firewall,
         &sp,
         peer_address,
         remote_hp,
@@ -3858,10 +3885,11 @@ async fn stage_passive_puncher(
     Ok((puncher, local_punch_addrs))
 }
 
-/// Encode a passive puncher's reply to a client's holepunch payload.
+/// Encode a passive puncher's reply to a client's holepunch payload,
+/// giving `firewall` as the server's NAT class.
 #[allow(clippy::too_many_arguments)]
 fn encode_passive_reply(
-    config_firewall: u64,
+    firewall: u64,
     sp: &SecurePayload,
     peer_address: &Ipv4Peer,
     remote_hp: &HolepunchPayload,
@@ -3873,7 +3901,7 @@ fn encode_passive_reply(
 ) -> Result<Vec<u8>, HyperDhtError> {
     let reply_hp = HolepunchPayload {
         error,
-        firewall: config_firewall,
+        firewall,
         round: remote_hp.round,
         connected: false,
         punching,
@@ -3882,13 +3910,22 @@ fn encode_passive_reply(
         token: Some(sp.token(&peer_address.host)),
         remote_token: remote_hp.token,
     };
+    seal_round_reply(sp, peer_address, &reply_hp, mode, msg_id)
+}
 
-    let encrypted_reply = sp.encrypt(&reply_hp)?;
-
+/// Encrypt `payload` as the server's reply to a holepunch round from the
+/// client at `peer_address`, for the handshake `msg_id` names.
+fn seal_round_reply(
+    sp: &SecurePayload,
+    peer_address: &Ipv4Peer,
+    payload: &HolepunchPayload,
+    mode: u64,
+    msg_id: u64,
+) -> Result<Vec<u8>, HyperDhtError> {
     let reply_msg = HolepunchMessage {
         mode,
         id: msg_id,
-        payload: encrypted_reply,
+        payload: sp.encrypt(payload)?,
         peer_address: Some(peer_address.clone()),
     };
 
@@ -6076,7 +6113,9 @@ mod dial_final_reply_tests {
 /// fresh keys as fast as it likes, so the state for them must end with each
 /// handshake's window and stay under a cap, and a round must be matched to
 /// its handshake by the id the handshake's reply gave it, as Node's server
-/// does, rather than by trying every secret held.
+/// does, rather than by trying every secret held. A round is answered as
+/// Node's server answers it, with its puncher's NAT class, or aborted when
+/// the pair cannot be punched.
 #[cfg(test)]
 mod server_session_tests {
     use super::*;
@@ -6086,6 +6125,12 @@ mod server_session_tests {
         MODE_FROM_SERVER, MODE_REPLY,
     };
     use std::time::Duration;
+
+    /// The firewall the test servers are configured with, as a server on a
+    /// host with a public address would configure it. A passive puncher is
+    /// always firewalled, so its NAT never reads as open: a reply that says
+    /// open gives the configured firewall, not the puncher's.
+    const CONFIGURED_FIREWALL: u64 = FIREWALL_OPEN;
 
     fn client_address() -> Ipv4Peer {
         Ipv4Peer { host: "127.0.0.1".into(), port: 40000 }
@@ -6108,6 +6153,101 @@ mod server_session_tests {
             pinged_tick: 0,
             down_hints: 0,
         });
+    }
+
+    /// Where the stand-in sampling nodes say they saw a ping come from.
+    #[derive(Clone, Copy)]
+    enum Seen {
+        /// At the port it was sent from, as every node sees a host on
+        /// loopback or behind a consistent NAT.
+        AsSent,
+        /// Each node at a port of its own, as nodes see a host behind a NAT
+        /// that gives each destination a new port.
+        AtOwnPort,
+    }
+
+    /// Stand-ins for the DHT nodes a puncher pings to sample its NAT, as many
+    /// as a classification needs. Each answers a ping as a DHT node does,
+    /// with the address it saw the ping come from, or, while held, keeps the
+    /// pings it gets and answers them once told to: a puncher staged
+    /// meanwhile waits on them, as on nodes slow to answer.
+    struct Samplers {
+        answering: tokio::sync::watch::Sender<bool>,
+        tasks: Vec<JoinHandle<()>>,
+    }
+
+    impl Samplers {
+        /// Samplers in `dht`'s routing table, answering at once if
+        /// `answering`, or held.
+        async fn start(dht: &DhtHandle, seen: Seen, answering: bool) -> Self {
+            use crate::messages::{decode_message, encode_response_to_bytes, Message, Response};
+
+            let (answering, _) = tokio::sync::watch::channel(answering);
+            let mut tasks = Vec::new();
+            for own_port in 20_000..20_000 + crate::nat::NAT_MIN_SAMPLES as u16 {
+                let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind sampler");
+                add_node(dht, socket.local_addr().expect("sampler address").port());
+                let mut answering = answering.subscribe();
+                tasks.push(tokio::spawn(async move {
+                    let mut pings = Vec::new();
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        tokio::select! {
+                            received = socket.recv_from(&mut buf) => {
+                                let Ok((len, from)) = received else { return };
+                                if let Ok(Message::Request(ping)) = decode_message(&buf[..len]) {
+                                    pings.push((ping.tid, from));
+                                }
+                            }
+                            changed = answering.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        if !*answering.borrow_and_update() {
+                            continue;
+                        }
+                        for (tid, from) in pings.drain(..) {
+                            let port = match seen {
+                                Seen::AsSent => from.port(),
+                                Seen::AtOwnPort => own_port,
+                            };
+                            let pong = Response {
+                                tid,
+                                to: Ipv4Peer { host: from.ip().to_string(), port },
+                                id: None,
+                                token: None,
+                                closer_nodes: vec![],
+                                error: 0,
+                                value: None,
+                            };
+                            let pong = encode_response_to_bytes(&pong).expect("encode pong");
+                            let _ = socket.send_to(&pong, from).await;
+                        }
+                    }
+                }));
+            }
+            Self { answering, tasks }
+        }
+
+        /// Keep the pings that come from here on, unanswered.
+        fn hold(&self) {
+            self.answering.send_replace(false);
+        }
+
+        /// Answer the pings kept, and those that come from here on.
+        fn answer(&self) {
+            self.answering.send_replace(true);
+        }
+    }
+
+    impl Drop for Samplers {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
     }
 
     /// A fresh client's first Noise message to the server `server_pk`, as a
@@ -6261,6 +6401,9 @@ mod server_session_tests {
     }
 
     impl Server {
+        /// A server whose DHT node knows no node to ping, so its punchers'
+        /// NAT stays unknown and it aborts their probe rounds, until a test
+        /// gives it nodes.
         async fn start(window: Duration, capacity: usize) -> Self {
             Self::start_with(window, capacity, false, 0).await
         }
@@ -6304,7 +6447,7 @@ mod server_session_tests {
             }
             let key_pair = KeyPair::generate();
             let key = key_pair.public_key;
-            let config = ServerConfig::new(key_pair, FIREWALL_CONSISTENT);
+            let config = ServerConfig::new(key_pair, CONFIGURED_FIREWALL);
             let (events, event_rx) = mpsc::unbounded_channel();
             let server_runtime = UdxRuntime::new().expect("server runtime");
             let server_dht = dht.clone();
@@ -6374,11 +6517,7 @@ mod server_session_tests {
                 .send_round_request_from(id, secret, round, source)
                 .await
                 .expect("server answers")?;
-            let reply = decode_holepunch_msg_from_bytes(&reply).expect("decode round reply");
-            let mode = reply.mode;
-            let reply = SecurePayload::new(secret)
-                .decrypt(&reply.payload)
-                .expect("the reply is encrypted for this handshake");
+            let (mode, reply) = open_reply(&reply, secret);
             assert_eq!(reply.remote_token, Some(ROUND_TOKEN), "the reply answers this round");
             Some((mode, reply))
         }
@@ -6451,7 +6590,7 @@ mod server_session_tests {
     #[tokio::test]
     async fn a_round_for_an_expired_handshake_gets_no_reply() {
         let window = Duration::from_secs(1);
-        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
         let (id, secret) = server.handshake().await;
         assert!(server.round(id, secret).await.is_some(), "answered within its window");
 
@@ -6462,7 +6601,7 @@ mod server_session_tests {
 
     #[tokio::test]
     async fn a_round_for_an_evicted_handshake_gets_no_reply() {
-        let server = Server::start(SERVER_HANDSHAKE_WINDOW, 2).await;
+        let server = Server::start_sampled(SERVER_HANDSHAKE_WINDOW, 2).await;
         let (oldest, oldest_secret) = server.handshake().await;
         let (middle, middle_secret) = server.handshake().await;
         let (newest, newest_secret) = server.handshake().await;
@@ -6476,7 +6615,7 @@ mod server_session_tests {
     /// round costs one decrypt however many handshakes are held.
     #[tokio::test]
     async fn a_round_is_tried_only_against_the_handshake_its_id_names() {
-        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let server = Server::start_sampled(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
         let (first, _) = server.handshake().await;
         let (second, second_secret) = server.handshake().await;
         assert!(
@@ -6497,6 +6636,70 @@ mod server_session_tests {
         tokio::time::sleep(window).await;
         let session = server.stop().await;
         assert!(session.handshakes.is_empty());
+    }
+
+    /// The mode of the server's reply to a round, and its payload, decrypted
+    /// with the handshake's `secret`.
+    fn open_reply(reply: &[u8], secret: [u8; 32]) -> (u64, HolepunchPayload) {
+        let reply = decode_holepunch_msg_from_bytes(reply).expect("decode round reply");
+        let payload = SecurePayload::new(secret)
+            .decrypt(&reply.payload)
+            .expect("the reply is encrypted for this handshake");
+        (reply.mode, payload)
+    }
+
+    /// Node's server answers a round with its puncher's NAT class
+    /// (`p.nat.firewall` in `server.js`), not a firewall its caller set:
+    /// consistent when the nodes the puncher sampled saw it at one port, and
+    /// random-class when each saw it at a port of its own.
+    #[tokio::test]
+    async fn a_probe_is_answered_with_its_punchers_nat_class() {
+        let consistent = Server::start_sampled(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let random = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let _samplers = Samplers::start(&random.dht, Seen::AtOwnPort, true).await;
+        for (server, class) in [(&consistent, FIREWALL_CONSISTENT), (&random, FIREWALL_RANDOM)] {
+            let (id, secret) = server.handshake().await;
+            let (_, reply) = server.send_round(id, secret, PROBE).await.expect("answered");
+            assert_eq!(reply.error, ERROR_NONE);
+            assert_eq!(reply.firewall, class, "the puncher's class, not the configured firewall");
+        }
+        consistent.stop().await;
+        random.stop().await;
+    }
+
+    /// Node's server aborts a probe round when its puncher's NAT is still
+    /// unknown once sampling is over, or random-class while the client's is
+    /// too (`_unstable()` in `holepuncher.js`), since no punch could join
+    /// them: `_abort` answers `ERROR_ABORTED` with no firewall, address or
+    /// token, and destroys the puncher, so the handshake is answered no more.
+    #[tokio::test]
+    async fn a_probe_is_aborted_when_the_pair_cannot_be_punched() {
+        // With no node to ping, the puncher's NAT stays unknown.
+        let unknown = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let random = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let _samplers = Samplers::start(&random.dht, Seen::AtOwnPort, true).await;
+        let random_client = Round { firewall: FIREWALL_RANDOM, ..PROBE };
+        for (server, probe) in [(&unknown, PROBE), (&random, random_client)] {
+            let (id, secret) = server.handshake().await;
+            let reply = server
+                .send_round_request(id, secret, probe)
+                .await
+                .expect("server answers")
+                .expect("the probe is answered");
+            let (mode, reply) = open_reply(&reply, secret);
+            assert_eq!(reply.error, ERROR_ABORTED);
+            assert_eq!(reply.firewall, FIREWALL_UNKNOWN);
+            assert!(!reply.punching, "the server does not punch");
+            assert_eq!(reply.addresses, None, "no address to punch at");
+            assert_eq!(reply.token, None);
+            assert_eq!(reply.remote_token, None);
+            assert_eq!(mode, MODE_FROM_SERVER, "in the mode a relay passes on");
+            assert!(server.round(id, secret).await.is_none(), "the handshake has ended");
+        }
+        for server in [unknown, random] {
+            let session = server.stop().await;
+            assert_eq!(session.punchers_open(), 0, "the aborted puncher has closed");
+        }
     }
 
     /// The port of the puncher a reply advertises.
@@ -6652,10 +6855,10 @@ mod server_session_tests {
     #[tokio::test]
     async fn past_the_bound_a_round_waiting_for_its_puncher_is_refused() {
         let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
-        // A node that never answers holds the puncher's staging until the
-        // ping to it times out.
-        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        add_node(&server.dht, silent.local_addr().expect("silent address").port());
+        // Held samplers hold the puncher's staging until they answer, which
+        // must be within the DHT's 1 s ping timeout for the puncher to read
+        // its NAT, and so to answer the rounds rather than abort them.
+        let samplers = Samplers::start(&server.dht, Seen::AsSent, false).await;
         let (id, secret) = server.handshake().await;
 
         let mut first = server.send_round_request(id, secret, PROBE);
@@ -6669,6 +6872,7 @@ mod server_session_tests {
         let refused = waiting.pop().expect("one past the bound");
         assert_eq!(refused.await.expect("server answers"), None, "past the bound, no reply");
         assert!(unanswered(&mut first), "given while the puncher is still being staged");
+        samplers.answer();
         for answer in std::iter::once(first).chain(waiting) {
             let reply = answer.await.expect("server answers");
             assert!(reply.is_some(), "each waiting round is answered once the puncher is staged");
@@ -6690,6 +6894,7 @@ mod server_session_tests {
         let held = MAX_PASSIVE_PUNCHERS - MAX_STAGINGS - 1;
         let window = Duration::from_secs(60 * 60);
         let server = Server::start_with(window, MAX_SERVER_HANDSHAKES, false, held).await;
+        let samplers = Samplers::start(&server.dht, Seen::AsSent, true).await;
         for _ in 0..MAX_STAGINGS {
             let (id, secret) = server.handshake().await;
             server.round(id, secret).await.expect("answered");
@@ -6700,10 +6905,9 @@ mod server_session_tests {
         for _ in 0..2 * MAX_STAGINGS {
             burst.push(server.handshake().await);
         }
-        // From here a staging waits on a node that never answers, so none of
-        // the burst's ends while the client is answered.
-        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        add_node(&server.dht, silent.local_addr().expect("silent address").port());
+        // From here a staging waits on the held samplers, so none of the
+        // burst's ends while the client is answered.
+        samplers.hold();
 
         let mut staging: Vec<_> =
             burst.iter().map(|&(id, secret)| server.send_round_request(id, secret, PROBE)).collect();
@@ -6727,7 +6931,7 @@ mod server_session_tests {
     /// for a handshake that has its puncher is still answered.
     #[tokio::test]
     async fn past_the_bound_behind_it_a_request_is_refused_unless_its_puncher_is_staged() {
-        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let server = Server::start_sampled(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
         // Built before any is sent, so the server reads none until all are
         // sent: this test runs on one thread. Built before the handshakes
         // too: this many Noise messages take about a second in a debug build
@@ -6765,7 +6969,7 @@ mod server_session_tests {
     /// bounded.
     #[tokio::test]
     async fn past_the_ceiling_behind_it_even_a_staged_clients_round_is_refused() {
-        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let server = Server::start_sampled(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
         let (client, client_secret) = server.handshake().await;
         server.round(client, client_secret).await.expect("the client is answered");
         // All sent before the server reads any: this test runs on one thread.
@@ -6885,7 +7089,7 @@ mod server_session_tests {
     /// rounds cannot make it open a socket for each.
     #[tokio::test]
     async fn a_handshakes_rounds_share_one_puncher() {
-        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        let server = Server::start_sampled(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
         let (id, secret) = server.handshake().await;
         let mut ports = std::collections::HashSet::new();
         for _ in 0..8 {
@@ -6952,7 +7156,7 @@ mod server_session_tests {
         // Windows runner. Under a window no run outlasts, no handshake ends,
         // so no puncher closes but to make room.
         let window = Duration::from_secs(60 * 60);
-        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
         for _ in 0..MAX_PASSIVE_PUNCHERS + 8 {
             let (id, secret) = server.handshake().await;
             assert!(server.round(id, secret).await.is_some(), "answered, at the cap or below it");
@@ -6975,7 +7179,7 @@ mod server_session_tests {
     #[tokio::test]
     async fn past_the_cap_the_puncher_staged_first_is_closed() {
         let window = Duration::from_secs(60 * 60);
-        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
         let mut handshakes = Vec::new();
         for _ in 0..MAX_PASSIVE_PUNCHERS {
             handshakes.push(server.handshake().await);
@@ -7290,7 +7494,7 @@ mod server_session_tests {
     #[tokio::test]
     async fn a_staged_puncher_closes_when_its_window_ends() {
         let window = Duration::from_millis(500);
-        let server = Server::start(window, MAX_SERVER_HANDSHAKES).await;
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
         let (id, secret) = server.handshake().await;
         let port = puncher_port(&server.round(id, secret).await.expect("answered"));
         assert!(port_in_use(port), "the staged puncher holds its socket");

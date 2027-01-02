@@ -30,22 +30,55 @@ use tokio::sync::mpsc;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// A DHT node on loopback, with its address and its server events. A relay
-/// is `reachable`, as the nodes a server announces to are.
-async fn node(
-    rt: &UdxRuntime,
-    reachable: bool,
-) -> Result<(HyperDhtHandle, Ipv4Peer, mpsc::UnboundedReceiver<ServerEvent>), Box<dyn std::error::Error>>
-{
+/// A DHT node, with its address and its server events.
+type Node = (HyperDhtHandle, Ipv4Peer, mpsc::UnboundedReceiver<ServerEvent>);
+
+/// A DHT node on loopback. A relay is `reachable`, as the nodes a server
+/// announces to are.
+async fn node(rt: &UdxRuntime, reachable: bool) -> Result<Node, Box<dyn std::error::Error>> {
     let mut dht = DhtConfig::default();
     dht.bootstrap = vec![];
     dht.host = "127.0.0.1".to_string();
     dht.firewalled = !reachable;
+    spawn_node(rt, dht).await
+}
+
+async fn spawn_node(rt: &UdxRuntime, dht: DhtConfig) -> Result<Node, Box<dyn std::error::Error>> {
     let mut config = HyperDhtConfig::default();
     config.dht = dht;
     let (_task, handle, events) = spawn(rt, config).await?;
     let address = Ipv4Peer { host: "127.0.0.1".to_string(), port: handle.dht().local_port().await? };
     Ok((handle, address, events))
+}
+
+/// A firewalled node for a `run_server`, and the reachable nodes it knows:
+/// as many as its punchers' NAT sampling needs, three that each see a
+/// puncher at the same port. Node's server aborts a probe round whose
+/// puncher's NAT stays unknown, as it would with no node to ping.
+async fn server_node(rt: &UdxRuntime) -> Result<(Node, Vec<HyperDhtHandle>), Box<dyn std::error::Error>> {
+    let joining = |bootstrap: &[String], reachable: bool| {
+        let mut dht = DhtConfig::default();
+        dht.bootstrap = bootstrap.to_vec();
+        dht.host = "127.0.0.1".to_string();
+        dht.firewalled = !reachable;
+        if reachable {
+            // It joins other nodes' routing tables at once, as Node's testnet
+            // nodes (`ephemeral: false`) do.
+            dht.ephemeral = Some(false);
+        }
+        dht
+    };
+    let (first, first_address, _) = spawn_node(rt, joining(&[], true)).await?;
+    let bootstrap = [format!("{}:{}", first_address.host, first_address.port)];
+    let mut known = vec![first];
+    for _ in 0..2 {
+        let (joined, _, _) = spawn_node(rt, joining(&bootstrap, true)).await?;
+        joined.bootstrapped().await?;
+        known.push(joined);
+    }
+    let server = spawn_node(rt, joining(&bootstrap, false)).await?;
+    server.0.bootstrapped().await?;
+    Ok((server, known))
 }
 
 fn request(command: u64, target: [u8; 32], value: Vec<u8>) -> UserRequestParams {
@@ -130,7 +163,7 @@ async fn a_node_relay_passes_the_answers_on() {
 /// A handshake and a probe round with a `run_server`, each sent to the relay
 /// at `relay_address`.
 async fn relayed_handshake_and_round(rt: &UdxRuntime, relay_address: &Ipv4Peer) -> TestResult {
-    let (server, server_address, server_events) = node(rt, false).await?;
+    let ((server, server_address, server_events), known) = server_node(rt).await?;
     let (client, client_address, _client_events) = node(rt, false).await?;
 
     let server_key_pair = KeyPair::generate();
@@ -213,6 +246,9 @@ async fn relayed_handshake_and_round(rt: &UdxRuntime, relay_address: &Ipv4Peer) 
     let _ = server_task.await;
     client.destroy().await?;
     server.destroy().await?;
+    for node in known {
+        node.destroy().await?;
+    }
     Ok(())
 }
 
