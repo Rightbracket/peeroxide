@@ -3595,10 +3595,17 @@ mod tests {
         config.dht.dht.port = 0;
         let (_task, handle, mut conn_rx) = crate::spawn(config).await.unwrap();
 
-        handle.destroy().await.unwrap();
+        // Destroyed from a task: this one-thread runtime runs its tasks in
+        // turn, so the task looks as soon as destroy() returns. The test's
+        // own body is polled only once the ready tasks have run, which would
+        // let the swarm finish shutting down whenever destroy() returned.
+        let destroyed = tokio::spawn(async move {
+            handle.destroy().await.unwrap();
+            conn_rx.try_recv()
+        });
 
         assert!(
-            matches!(conn_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            matches!(destroyed.await.unwrap(), Err(mpsc::error::TryRecvError::Disconnected)),
             "the swarm is still running when destroy() returns"
         );
     }
