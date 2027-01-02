@@ -85,8 +85,24 @@ const MAX_SERVER_HANDSHAKES: usize = 1024;
 /// staged earlier never keep a new client waiting. A client slow to ask for
 /// its punch can lose its puncher this way. A running punch is never closed
 /// to make room: while every open puncher is punching, the round is not
-/// answered and opens nothing.
+/// answered and opens nothing. No one host runs more than
+/// [`MAX_PUNCHES_PER_HOST`] of the punches, and a first round asking to punch
+/// past that closes no puncher and is answered however full the cap is.
 const MAX_PASSIVE_PUNCHERS: usize = 32;
+
+/// The most punches [`run_server`] runs at once for any one host. A punch
+/// counts against both addresses the round that started it gives: the host
+/// that sent the round, and the client host the round names. Counting the
+/// sending host fits only while run_server names no relays for its clients
+/// to punch through: every client punching through a named relay would have
+/// its rounds arrive from that relay's host, and share its count. A round
+/// asking to punch past this is answered `ERROR_TRY_LATER`, as one refused
+/// the node's randomized-punch slot is, and ends its handshake: a puncher an
+/// earlier round staged closes, and a first round stages none and closes no
+/// other to make room. A running punch is never closed for it. A client's
+/// own punches to one server rarely overlap, and this leaves room for a few
+/// clients behind one NAT.
+const MAX_PUNCHES_PER_HOST: usize = 4;
 
 /// The most requests [`run_server`] holds while it stages a puncher. It
 /// stages one at a time and answers nothing else meanwhile, which can take
@@ -2842,6 +2858,17 @@ impl ServerSession {
         self.open_punchers.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// How many running punches count against `host`, whether or not their
+    /// handshake is still held.
+    fn punches_for(&self, host: &str) -> usize {
+        self.handshakes
+            .iter()
+            .filter_map(|(_, state)| state.passive.as_ref()?.task.as_ref())
+            .chain(&self.running)
+            .filter(|task| task.runs_for(host))
+            .count()
+    }
+
     /// When the oldest handshake's window ends, if one is held.
     fn next_end(&self) -> Option<tokio::time::Instant> {
         self.handshakes.front().map(|(ends, _)| *ends)
@@ -2877,10 +2904,12 @@ struct ServerPeerState {
 /// this one, as Node's server keeps one per handshake, so repeating rounds
 /// opens no more sockets.
 struct PassivePunch {
-    /// The staged puncher; `None` once a punching round has taken it, or
-    /// once it was closed to make room under the cap.
+    /// The staged puncher; `None` once a punching round has taken it, once
+    /// it was closed to make room under the cap, or when the handshake's
+    /// first round was refused before one was staged.
     puncher: Option<StagedPuncher>,
-    /// The puncher's place in the order the session staged its punchers.
+    /// The puncher's place in the order the session staged its punchers,
+    /// read only while it is staged.
     staged: u64,
     /// The addresses every reply for the handshake advertises.
     local_addrs: Vec<Ipv4Peer>,
@@ -2923,17 +2952,28 @@ impl Drop for OpenPuncher {
 /// The task running a handshake's taken puncher. Dropping it aborts the
 /// task, which drops the puncher and with it its sockets and any hold on the
 /// node's randomized-punch slot.
-struct PunchTask(JoinHandle<()>);
+struct PunchTask {
+    task: JoinHandle<()>,
+    /// The hosts the punch counts against, as [`MAX_PUNCHES_PER_HOST`]
+    /// describes: the one that sent its round, and the client host the round
+    /// named.
+    hosts: [String; 2],
+}
 
 impl PunchTask {
     fn is_finished(&self) -> bool {
-        self.0.is_finished()
+        self.task.is_finished()
+    }
+
+    /// Whether the punch is still running and counts against `host`.
+    fn runs_for(&self, host: &str) -> bool {
+        !self.is_finished() && self.hosts.iter().any(|counted| counted == host)
     }
 }
 
 impl Drop for PunchTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -2959,9 +2999,14 @@ impl Drop for PunchTask {
 /// to punch that would be a randomized punch while another holds the node's
 /// slot, or within 20 s of the last one, is answered `ERROR_TRY_LATER` and
 /// ends its handshake, as Node `hyperdht` 6.37 answers it when it offers no
-/// relay. Once a punch has ended, or could not start, its handshake is no
-/// longer answered. A punch runs on past its handshake's window and ends
-/// when the server stops.
+/// relay. At most 4 punches run at once for any one host, each counting
+/// against both the host that sent the round that started it and the client
+/// host that round names; a round asking to punch past that is answered
+/// `ERROR_TRY_LATER` and ends its handshake in the same way, even while every
+/// open puncher is punching, and as a handshake's first round it opens no
+/// puncher and closes none. Once a punch
+/// has ended, or could not start, its handshake is no longer answered. A
+/// punch runs on past its handshake's window and ends when the server stops.
 pub async fn run_server(
     event_rx: mpsc::UnboundedReceiver<ServerEvent>,
     config: ServerConfig,
@@ -3028,7 +3073,7 @@ async fn serve(
             }
             ServerEvent::PeerHolepunch {
                 msg,
-                from: _,
+                from,
                 peer_address,
                 target: _,
                 reply_tx,
@@ -3040,6 +3085,7 @@ async fn serve(
                     &dht,
                     session,
                     &msg,
+                    &from,
                     &peer_address,
                 );
                 let reply = hold_requests_while(handling, &mut event_rx, &mut waiting).await;
@@ -3078,7 +3124,9 @@ async fn hold_requests_while<T>(
     }
 }
 
-/// Answer a PEER_HOLEPUNCH round for a held handshake, or nothing.
+/// Answer a PEER_HOLEPUNCH round for a held handshake, or nothing. The round
+/// came from `from` and names `peer_address` as its client.
+#[allow(clippy::too_many_arguments)]
 async fn handle_server_holepunch(
     config: &ServerConfig,
     pool: &SocketPool,
@@ -3086,16 +3134,22 @@ async fn handle_server_holepunch(
     dht: &DhtHandle,
     session: &mut ServerSession,
     msg: &HolepunchMessage,
+    from: &Ipv4Peer,
     peer_address: &Ipv4Peer,
 ) -> Option<Vec<u8>> {
     session.retire();
     // The handshake keeps this place while the round is handled: only this
     // function touches the session meanwhile, and it adds or drops none.
     let (ends, index) = session.find(msg.id)?;
-    let state = &mut session.handshakes.get_mut(index)?.1;
-    let sp = SecurePayload::new(state.holepunch_secret);
+    let sp = SecurePayload::new(session.handshakes.get(index)?.1.holepunch_secret);
     let remote_hp = sp.decrypt(&msg.payload).ok()?;
+    // Staging starts no punch, so a share not reached before it is not
+    // reached after it either.
+    let hosts = [from.host.clone(), peer_address.host.clone()];
+    let past_share = remote_hp.punching
+        && hosts.iter().any(|host| session.punches_for(host) >= MAX_PUNCHES_PER_HOST);
 
+    let state = &mut session.handshakes.get_mut(index)?.1;
     if let Some(passive) = state.passive.as_mut() {
         if let (Some(staged), Some(addrs)) = (passive.puncher.as_mut(), &remote_hp.addresses) {
             staged.puncher.update_remote(
@@ -3105,6 +3159,25 @@ async fn handle_server_holepunch(
                 Some(peer_address.host.as_str()),
             );
         }
+    } else if past_share {
+        // Refused before it stages, the round opens no socket and closes no
+        // other handshake's puncher to make room, and is answered even while
+        // every place is punching. With no puncher, the handshake gets no
+        // more answers, as after a refusal below.
+        state.passive =
+            Some(PassivePunch { puncher: None, staged: 0, local_addrs: Vec::new(), task: None });
+        return encode_passive_reply(
+            config.firewall,
+            &sp,
+            peer_address,
+            &remote_hp,
+            Vec::new(),
+            ERROR_TRY_LATER,
+            false,
+            server_reply_mode(msg.mode),
+            msg.id,
+        )
+        .ok();
     } else {
         // Authenticated by its decrypt, the round may close another
         // handshake's puncher. Room is made before staging, so no more than
@@ -3138,12 +3211,14 @@ async fn handle_server_holepunch(
     let mut try_later = false;
     if remote_hp.punching {
         if let Some(mut staged) = passive.puncher.take() {
-            if staged.puncher.reserve_random_punch() {
-                passive.task = Some(PunchTask(tokio::spawn(run_passive_punch(staged))));
+            if !past_share && staged.puncher.reserve_random_punch() {
+                let task = tokio::spawn(run_passive_punch(staged));
+                passive.task = Some(PunchTask { task, hosts });
             } else {
-                // Node's server aborts the handshake here unless it offered a
-                // blind relay to fall back on, which run_server never does:
-                // the puncher closes, and the handshake gets no more answers.
+                // Node's server aborts a handshake whose punch it declines
+                // unless it offered a blind relay to fall back on, which
+                // run_server never does: the puncher closes, and the
+                // handshake gets no more answers.
                 staged.puncher.destroy();
                 try_later = true;
             }
@@ -5347,6 +5422,29 @@ mod server_session_tests {
     /// gives back as its remote token.
     const ROUND_TOKEN: [u8; 32] = [9u8; 32];
 
+    /// The two addresses a round gives the server: the node that sent it,
+    /// and the client it names.
+    struct Source {
+        from: Ipv4Peer,
+        client: Ipv4Peer,
+    }
+
+    impl Source {
+        /// The test client's round as a relay on loopback passes it on.
+        fn relayed() -> Self {
+            Self { from: relay_address(), client: client_address() }
+        }
+
+        /// A round sent from a node at host `from`, naming a client at host
+        /// `client`; a client sending its own round names its own host.
+        fn new(from: &str, client: &str) -> Self {
+            Self {
+                from: Ipv4Peer { host: from.into(), port: 49737 },
+                client: Ipv4Peer { host: client.into(), port: 40000 },
+            }
+        }
+    }
+
     impl Server {
         async fn start(window: Duration, capacity: usize) -> Self {
             Self::start_with(window, capacity, false, 0).await
@@ -5446,7 +5544,21 @@ mod server_session_tests {
             secret: [u8; 32],
             round: Round,
         ) -> Option<(u64, HolepunchPayload)> {
-            let reply = self.send_round_request(id, secret, round).await.expect("server answers")?;
+            self.send_round_from(id, secret, round, &Source::relayed()).await
+        }
+
+        /// A round as `send_round` sends, giving the addresses of `source`.
+        async fn send_round_from(
+            &self,
+            id: u64,
+            secret: [u8; 32],
+            round: Round,
+            source: &Source,
+        ) -> Option<(u64, HolepunchPayload)> {
+            let reply = self
+                .send_round_request_from(id, secret, round, source)
+                .await
+                .expect("server answers")?;
             let reply = decode_holepunch_msg_from_bytes(&reply).expect("decode round reply");
             let mode = reply.mode;
             let reply = SecurePayload::new(secret)
@@ -5463,6 +5575,20 @@ mod server_session_tests {
             id: u64,
             secret: [u8; 32],
             round: Round,
+        ) -> oneshot::Receiver<Option<Vec<u8>>> {
+            self.send_round_request_from(id, secret, round, &Source::relayed())
+        }
+
+        /// Send a round as `send_round_from` does, and the channel its answer
+        /// comes on. The round lists the test client's loopback address
+        /// whatever client host it names, as a client behind a NAT lists its
+        /// own: nothing the server sends leaves loopback.
+        fn send_round_request_from(
+            &self,
+            id: u64,
+            secret: [u8; 32],
+            round: Round,
+            source: &Source,
         ) -> oneshot::Receiver<Option<Vec<u8>>> {
             let payload = SecurePayload::new(secret)
                 .encrypt(&HolepunchPayload {
@@ -5484,10 +5610,10 @@ mod server_session_tests {
                         mode: round.mode,
                         id,
                         payload,
-                        peer_address: Some(client_address()),
+                        peer_address: Some(source.client.clone()),
                     },
-                    from: relay_address(),
-                    peer_address: client_address(),
+                    from: source.from.clone(),
+                    peer_address: source.client.clone(),
                     target: None,
                     reply_tx,
                 })
@@ -6014,6 +6140,215 @@ mod server_session_tests {
         assert!(reply.punching, "the server punches");
         assert!(runs_on(puncher_port(&reply)).await, "the client's punch runs");
         server.stop().await;
+    }
+
+    /// A round asking to punch, as a client behind a consistent NAT sends it.
+    const PUNCH: Round = Round { punching: true, ..PROBE };
+
+    /// A peer whose handshakes each ask to punch runs no more than one host's
+    /// share of punches at once: each round past it is answered try-later,
+    /// in the mode a relay passes on, and opens no puncher, while the
+    /// punches the peer already runs keep running. So with every other place
+    /// under the cap taken, another client is still answered, and punches.
+    #[tokio::test]
+    async fn a_client_punches_while_another_peer_floods_the_server_with_punches() {
+        // The held places stand for other hosts' punches, and leave exactly
+        // the places the peer's rounds ask for.
+        let flood_rounds = 2 * MAX_PUNCHES_PER_HOST;
+        let held = MAX_PASSIVE_PUNCHERS - flood_rounds;
+        let window = Duration::from_secs(60 * 60);
+        let server = Server::start_with(window, MAX_SERVER_HANDSHAKES, true, held).await;
+        // The peer sends its own rounds, naming itself; the client's come
+        // through a relay.
+        let peer = Source::new("198.51.100.7", "198.51.100.7");
+        let client = Source::new("192.0.2.1", "203.0.113.20");
+
+        let mut flood = Vec::new();
+        for _ in 0..flood_rounds {
+            let (id, secret) = server.handshake().await;
+            let answer = server.send_round_from(id, secret, PUNCH, &peer).await;
+            flood.push((id, secret, answer.expect("the flood is answered")));
+        }
+
+        let (id, secret) = server.handshake().await;
+        server.send_round_from(id, secret, PROBE, &client).await.expect("the client is answered");
+        let (_, reply) = server.send_round_from(id, secret, PUNCH, &client).await.expect("answered");
+        assert_eq!(reply.error, ERROR_NONE);
+        assert!(reply.punching, "the server punches for the client");
+        assert!(runs_on(puncher_port(&reply)).await, "and the client's punch runs");
+
+        let (within, past) = flood.split_at(MAX_PUNCHES_PER_HOST);
+        for (_, _, (_, reply)) in within {
+            assert_eq!(reply.error, ERROR_NONE);
+            assert!(reply.punching, "the server punches for the peer within its share");
+            assert!(port_in_use(puncher_port(reply)), "and the peer's punches run on");
+        }
+        for (id, secret, (mode, reply)) in past {
+            assert_eq!(reply.error, ERROR_TRY_LATER, "past its share the peer is told to try later");
+            assert!(!reply.punching, "the server does not punch");
+            assert_eq!(*mode, MODE_FROM_SERVER, "in the mode a relay passes on");
+            let probe = server.send_round_from(*id, *secret, PROBE, &peer).await;
+            assert!(probe.is_none(), "the refused handshake has ended");
+        }
+        // The held places are given up as the server stops; the punches' are
+        // not.
+        let session = server.stop().await;
+        assert_eq!(
+            session.punchers_open(),
+            MAX_PUNCHES_PER_HOST + 1,
+            "only the punches are open: the refused rounds opened no puncher"
+        );
+    }
+
+    /// A punch counts against both addresses its round gives: rounds one host
+    /// sends are held to its share whatever client each names, and rounds
+    /// naming one client are held to that client's share whichever node sent
+    /// each.
+    #[tokio::test]
+    async fn a_hosts_share_counts_the_rounds_it_sent_and_those_naming_it() {
+        let window = Duration::from_secs(60 * 60);
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
+        let sent_by_one: Vec<_> = (0..=MAX_PUNCHES_PER_HOST)
+            .map(|i| Source::new("198.51.100.7", &format!("192.0.2.{}", 10 + i)))
+            .collect();
+        let naming_one: Vec<_> = (0..=MAX_PUNCHES_PER_HOST)
+            .map(|i| Source::new(&format!("192.0.2.{}", 100 + i), "203.0.113.20"))
+            .collect();
+        for (sources, rounds) in [(sent_by_one, "sent by one host"), (naming_one, "naming one client")]
+        {
+            let (within, past) = sources.split_at(MAX_PUNCHES_PER_HOST);
+            for source in within {
+                let (id, secret) = server.handshake().await;
+                let (_, reply) =
+                    server.send_round_from(id, secret, PUNCH, source).await.expect("answered");
+                assert!(reply.punching, "rounds {rounds} punch within the share");
+            }
+            let (id, secret) = server.handshake().await;
+            let (_, reply) = server.send_round_from(id, secret, PUNCH, &past[0]).await.expect("answered");
+            assert_eq!(reply.error, ERROR_TRY_LATER, "rounds {rounds} are held to the share");
+        }
+        server.stop().await;
+    }
+
+    /// A punch that has ended no longer counts against its host, though its
+    /// handshake is still held: once the host's punches have ended, it
+    /// punches again.
+    #[tokio::test]
+    async fn a_hosts_share_returns_when_its_punches_end() {
+        // A consistent punch runs 11 s (`a_handshake_whose_punch_ended_is_not_answered`).
+        let punch_runs = Duration::from_secs(11);
+        let window = Duration::from_secs(60 * 60);
+        let server = Server::start_sampled(window, MAX_SERVER_HANDSHAKES).await;
+        let host = Source::new("198.51.100.7", "198.51.100.7");
+        let mut ports = Vec::new();
+        for _ in 0..MAX_PUNCHES_PER_HOST {
+            let (id, secret) = server.handshake().await;
+            let (_, reply) = server.send_round_from(id, secret, PUNCH, &host).await.expect("answered");
+            assert!(reply.punching, "the server punches");
+            ports.push(puncher_port(&reply));
+        }
+        let (id, secret) = server.handshake().await;
+        let (_, reply) = server.send_round_from(id, secret, PUNCH, &host).await.expect("answered");
+        assert_eq!(reply.error, ERROR_TRY_LATER, "past the share while the punches run");
+
+        for port in ports {
+            assert!(
+                port_freed_within(port, punch_runs + Duration::from_secs(3)).await,
+                "the punch ends"
+            );
+        }
+        let (id, secret) = server.handshake().await;
+        let (_, reply) = server.send_round_from(id, secret, PUNCH, &host).await.expect("answered");
+        assert_eq!(reply.error, ERROR_NONE);
+        assert!(reply.punching, "the host punches again once its punches have ended");
+        server.stop().await;
+    }
+
+    /// A handshake's first round asking to punch past its host's share is
+    /// refused before it stages a puncher, so with every place under the cap
+    /// taken it closes no other client's staged puncher, and that client
+    /// still punches.
+    #[tokio::test]
+    async fn a_round_past_a_hosts_share_leaves_a_staged_client_its_puncher() {
+        // The host's punches and the client's staged puncher take the places
+        // the held ones leave.
+        let held = MAX_PASSIVE_PUNCHERS - MAX_PUNCHES_PER_HOST - 1;
+        let window = Duration::from_secs(60 * 60);
+        let server = Server::start_with(window, MAX_SERVER_HANDSHAKES, true, held).await;
+        let host = Source::new("198.51.100.7", "198.51.100.7");
+        let client = Source::new("192.0.2.1", "203.0.113.20");
+        for _ in 0..MAX_PUNCHES_PER_HOST {
+            let (id, secret) = server.handshake().await;
+            let (_, reply) = server.send_round_from(id, secret, PUNCH, &host).await.expect("answered");
+            assert!(reply.punching, "the server punches within the host's share");
+        }
+        let (client_id, client_secret) = server.handshake().await;
+        server
+            .send_round_from(client_id, client_secret, PROBE, &client)
+            .await
+            .expect("the client's first round is answered");
+
+        let (id, secret) = server.handshake().await;
+        let (mode, reply) = server.send_round_from(id, secret, PUNCH, &host).await.expect("answered");
+        assert_eq!(reply.error, ERROR_TRY_LATER, "past its share the host is told to try later");
+        assert!(!reply.punching, "the server does not punch");
+        assert_eq!(mode, MODE_FROM_SERVER, "in the mode a relay passes on");
+        let probe = server.send_round_from(id, secret, PROBE, &host).await;
+        assert!(probe.is_none(), "the refused handshake has ended");
+
+        let (_, reply) = server
+            .send_round_from(client_id, client_secret, PUNCH, &client)
+            .await
+            .expect("the staged client is still answered");
+        assert_eq!(reply.error, ERROR_NONE);
+        assert!(reply.punching, "the server punches for the client");
+        assert!(runs_on(puncher_port(&reply)).await, "and the client's punch runs");
+        server.stop().await;
+    }
+
+    /// A host past its share is told to try later at whichever round of a
+    /// handshake first asks to punch: a later round closes the puncher an
+    /// earlier one staged, and a first round is answered even while every
+    /// open puncher is punching.
+    #[tokio::test]
+    async fn a_host_past_its_share_is_told_to_try_later_at_either_round() {
+        // The host's punches, its puncher staged past the share and then the
+        // client's punch take the places the held ones leave.
+        let held = MAX_PASSIVE_PUNCHERS - MAX_PUNCHES_PER_HOST - 1;
+        let window = Duration::from_secs(60 * 60);
+        let server = Server::start_with(window, MAX_SERVER_HANDSHAKES, true, held).await;
+        let host = Source::new("198.51.100.7", "198.51.100.7");
+        let client = Source::new("192.0.2.1", "203.0.113.20");
+        for _ in 0..MAX_PUNCHES_PER_HOST {
+            let (id, secret) = server.handshake().await;
+            let (_, reply) = server.send_round_from(id, secret, PUNCH, &host).await.expect("answered");
+            assert!(reply.punching, "the server punches within the host's share");
+        }
+
+        let (id, secret) = server.handshake().await;
+        server.send_round_from(id, secret, PROBE, &host).await.expect("a probe past the share is answered");
+        let (mode, reply) = server.send_round_from(id, secret, PUNCH, &host).await.expect("answered");
+        assert_eq!(reply.error, ERROR_TRY_LATER, "a later round past the share is told to try later");
+        assert!(!reply.punching, "the server does not punch");
+        assert_eq!(mode, MODE_FROM_SERVER, "in the mode a relay passes on");
+        let probe = server.send_round_from(id, secret, PROBE, &host).await;
+        assert!(probe.is_none(), "the refused handshake has ended");
+
+        let (id, secret) = server.handshake().await;
+        let (_, reply) = server.send_round_from(id, secret, PUNCH, &client).await.expect("answered");
+        assert!(reply.punching, "the client's punch takes the last place");
+        let (id, secret) = server.handshake().await;
+        let (_, reply) = server
+            .send_round_from(id, secret, PUNCH, &host)
+            .await
+            .expect("a first round past the share is answered with every place punching");
+        assert_eq!(reply.error, ERROR_TRY_LATER);
+        let session = server.stop().await;
+        assert_eq!(
+            session.punchers_open(),
+            MAX_PUNCHES_PER_HOST + 1,
+            "only the punches are open: the refused rounds left no puncher"
+        );
     }
 
     /// A staged puncher closes, letting go of its socket and its place under
