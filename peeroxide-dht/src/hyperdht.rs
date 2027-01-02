@@ -6908,7 +6908,7 @@ mod server_session_tests {
     /// client each names, and first rounds of handshakes naming one client
     /// are held to that client's share whichever node sent each. One past
     /// the share gets no reply.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_first_round_counts_against_both_hosts_its_handshake_gives() {
         let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
@@ -6941,7 +6941,7 @@ mod server_session_tests {
     /// first rounds of handshakes from different hosts are all held, though
     /// each comes from one relay and names one client, as every round
     /// through that relay would.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_first_round_is_not_counted_by_the_addresses_it_gives() {
         let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
@@ -6960,7 +6960,7 @@ mod server_session_tests {
     /// A first round refused past its host's share leaves its handshake
     /// held: sent again once a staging of one of the host's first rounds has
     /// ended, it is held.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_first_round_refused_past_its_hosts_share_is_held_when_sent_again() {
         let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
@@ -7012,7 +7012,7 @@ mod server_session_tests {
     /// round against the host that sent it alone. Such first rounds from more
     /// hosts than a share are all held, and one past one host's share gets no
     /// reply.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_first_round_of_a_handshake_naming_no_client_counts_against_its_sender() {
         let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
@@ -7042,7 +7042,7 @@ mod server_session_tests {
     /// client address its message names is not counted: first rounds of such
     /// handshakes from more hosts than a share, each naming one other host,
     /// are all held.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_first_round_of_a_direct_handshake_is_not_counted_by_the_client_it_names() {
         let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
@@ -7068,7 +7068,10 @@ mod server_session_tests {
 
     /// However the rounds are spread over handshakes and hosts, at most the
     /// bound's worth wait for their punchers, and one past it gets no reply.
-    #[tokio::test]
+    // The clock stays paused: a slow, busy machine can take longer than a
+    // handshake's window over these hundreds of Noise handshakes, and the
+    // first ones' rounds would then be dropped with their handshakes.
+    #[tokio::test(start_paused = true)]
     async fn past_the_bound_a_round_of_any_handshake_is_refused() {
         let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
         let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
