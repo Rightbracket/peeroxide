@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The swarm's holepunch server answers `ERROR_TRY_LATER` when the node's one randomized-punch slot is taken, instead of opening more sockets (see the `peeroxide-dht` changelog). Thanks to @ianfollett, whose pull request #82 first addressed the problem.
 - A peer found on a topic while every `max_peers` slot is taken waits in the dial queue and is dialled once a slot frees, as Node's hyperswarm queues every peer it finds. It was dropped, and dialled only once the topic's next lookup, about ten minutes later, found it again.
 - Of the peers found on topics that share the highest priority, the one dialled next is picked at random, as Node's hyperswarm takes one from its queue (`shuffled-priority-queue`). They were dialled in the order they were found.
+- Destroying a swarm stops the connections it accepted and is still setting up, as Node's hyperdht does when its server closes: their streams are destroyed, so their peers are told at once, and a setup pairing through a blind relay lets go of the relay. Such a setup ran on after `destroy()` until it finished or gave up, up to 20 s later, or 50 s through a relay, holding its socket meanwhile. A connection already set up is still delivered to the connection receiver.
 
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-v1.8.2...peeroxide-v1.8.3) - 2026-11-23
 

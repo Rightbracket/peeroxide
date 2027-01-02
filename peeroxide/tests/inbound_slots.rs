@@ -22,6 +22,7 @@ use peeroxide_dht::hyperdht_messages::{
 use peeroxide_dht::messages::Ipv4Peer;
 use peeroxide_dht::noise::Keypair as NoiseKeypair;
 use peeroxide_dht::noise_wrap::NoiseWrap;
+use peeroxide_dht::relay_service::{run_relay_server, RelayServiceConfig};
 use peeroxide_dht::rpc::{DhtConfig, UserRequestParams};
 use peeroxide_dht::secure_payload::SecurePayload;
 use peeroxide_dht::Router;
@@ -377,6 +378,101 @@ async fn the_oldest_connection_being_set_up_is_closed_and_destroyed_for_its_clie
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!newer.handle().is_closed(), "the newer setup is kept");
         net.destroy().await
+    })
+    .await;
+}
+
+/// Destroying the swarm stops a connection it is still setting up, as Node's
+/// hyperdht destroys the streams of handshakes not yet connected when its
+/// server closes: the client's stream is destroyed at once, not when the
+/// setup would give up, 20 s after it began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn destroying_the_swarm_closes_a_connection_being_set_up_for_its_client() {
+    with_timeout("setup on destroy", 60, async {
+        let net = Net::start(4, 0).await?;
+        let mut client = listening_open_claim(&net, 0).await?;
+        // The server's first packet on the stream it dialled: the setup is
+        // under way, and its stream connected to the client's.
+        tokio::time::timeout(Duration::from_secs(5), client.read())
+            .await
+            .map_err(|_| "the server sent nothing on the stream it dialled")??
+            .ok_or("the stream ended before the server sent anything")?;
+
+        net.server.destroy().await?;
+        tokio::time::timeout(Duration::from_secs(5), client.handle().closed())
+            .await
+            .map_err(|_| "the client's stream is still open 5 s after the swarm was destroyed")?;
+        net.destroy().await
+    })
+    .await;
+}
+
+/// Destroying the swarm stops a connection it is setting up through a blind
+/// relay too: its connection to the relay is closed at once, and the relay
+/// lets go of the pairing it holds for it, not when the pairing would give
+/// up, 15 s after it was asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn destroying_the_swarm_lets_go_of_a_relay_it_is_pairing_through() {
+    with_timeout("relay setup on destroy", 60, async {
+        let rt = UdxRuntime::new()?;
+        let (_, bs, _) = spawn(&rt, local_dht(vec![], false)).await?;
+        let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
+        let (_, relay_node, relay_events) = spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
+        relay_node.bootstrapped().await?;
+        let relay_keys = KeyPair::generate();
+        let relay_pk = relay_keys.public_key;
+        let relay_addr = std::net::SocketAddr::from(([127, 0, 0, 1], relay_node.local_port().await?));
+        let (relay, relay_task) =
+            run_relay_server(rt.handle(), relay_node.clone(), relay_keys, relay_events, RelayServiceConfig::default());
+
+        let mut config = SwarmConfig::default();
+        config.dht = local_dht(bootstrap.clone(), false);
+        config.relay_through = Some(relay_pk);
+        config.relay_address = Some(relay_addr);
+        let (_, server, _server_conns) = spawn_swarm(config).await?;
+        let server_pk = server.key_pair().public_key;
+        let server_addr = Ipv4Peer { host: "127.0.0.1".into(), port: server.dht().local_port().await? };
+        server.join([0x5a; 32], { let mut o = JoinOpts::default(); o.client = false; o }).await?;
+        server.flush().await?;
+
+        // A client whose handshake the server answers, and that never pairs
+        // at the relay.
+        let (_, client, _) = spawn(&rt, local_dht(bootstrap, true)).await?;
+        client.bootstrapped().await?;
+        let kp = KeyPair::generate();
+        let mut nw = NoiseWrap::new_initiator(
+            NoiseKeypair { public_key: kp.public_key, secret_key: kp.secret_key },
+            server_pk,
+        );
+        let request = Router::encode_client_handshake(nw.send(&client_noise_payload())?, None, Some(server_addr.clone()))?;
+        let value = request_via(&client, server_pk, &server_addr, PEER_HANDSHAKE, request)
+            .await?
+            .ok_or("no reply")?;
+        let reply = nw.recv(&decode_handshake_from_bytes(&value)?.noise)?;
+        assert!(reply.relay_through.is_some(), "the server pairs through the relay");
+        wait_for("the server's pairing at the relay", async || {
+            (relay.stats().pairings_pending == 1).then_some(())
+        })
+        .await?;
+
+        server.destroy().await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stats = relay.stats();
+                if stats.pairings_pending == 0 && stats.sessions_active == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the relay still holds the swarm's pairing 5 s after the swarm was destroyed")?;
+
+        relay_task.abort();
+        client.destroy().await?;
+        relay_node.destroy().await?;
+        bs.destroy().await?;
+        Ok(())
     })
     .await;
 }

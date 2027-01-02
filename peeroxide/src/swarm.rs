@@ -619,6 +619,11 @@ impl SwarmHandle {
     }
 
     /// Destroy the swarm, cancelling all discovery and closing connections.
+    ///
+    /// A connection the swarm accepted and is still setting up is closed,
+    /// and its peer's stream destroyed, as Node's hyperdht does when its
+    /// server closes. One already set up is still delivered to the
+    /// connection receiver.
     pub async fn destroy(&self) -> Result<(), SwarmError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(SwarmCommand::Destroy { reply_tx }).await;
@@ -898,7 +903,8 @@ struct InFlightHolepunch {
 struct InboundSetup {
     /// Set by whichever of the setup's task and the actor gets there first:
     /// the task, when the connection is set up and goes on to the
-    /// application, or the actor, when it closes the setup to make room.
+    /// application, or the actor, when it closes the setup, to make room or
+    /// as the swarm shuts down.
     claimed: Arc<AtomicBool>,
     remote_pk: [u8; 32],
     slot: SlotRelease,
@@ -906,10 +912,32 @@ struct InboundSetup {
 }
 
 impl InboundSetup {
-    /// Whether the connection was set up, or closed for room, and the setup
+    /// Whether the connection was set up, or the setup closed, and the setup
     /// holds no slot of its own any more.
     fn is_claimed(&self) -> bool {
         self.claimed.load(Ordering::SeqCst)
+    }
+
+    /// Close the setup, unless its connection is set up already and goes on
+    /// to the application, which its task then delivers. Returns whether it
+    /// was closed: its slot is then the caller's to let go of.
+    fn close(&self) -> bool {
+        if self.claimed.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.task.abort();
+        true
+    }
+}
+
+/// Close the setups under way as the swarm shuts down, as Node's
+/// `Server._clearAll` destroys the streams of handshakes not yet connected
+/// when its server closes. Left alone, one would run on until it finished or
+/// gave up, holding its socket, and its client, for up to
+/// `SERVER_RELAY_SETUP_TIMEOUT`.
+fn close_inbound_setups(setups: BTreeMap<u64, InboundSetup>) {
+    for setup in setups.into_values() {
+        setup.close();
     }
 }
 
@@ -1127,6 +1155,8 @@ impl SwarmActor {
             self.dht.unregister_server(&target);
             self.server_registered = false;
         }
+
+        close_inbound_setups(std::mem::take(&mut self.inbound_setups));
 
         let _ = self.dht.destroy().await;
     }
@@ -1553,11 +1583,10 @@ impl SwarmActor {
             return false;
         };
         // Set up as it is closed: the task frees the slot no more.
-        if setup.claimed.swap(true, Ordering::SeqCst) {
+        if !setup.close() {
             return true;
         }
         tracing::debug!("server: closing the oldest connection being set up to make room");
-        setup.task.abort();
         self.release_slot(setup.slot);
         true
     }
@@ -1588,7 +1617,7 @@ impl SwarmActor {
 
     /// Set up an accepted connection in a task, holding `slot` until it is
     /// set up and delivered, or fails. Until then the swarm may close it to
-    /// make room for a newer attempt.
+    /// make room for a newer attempt, or as it shuts down.
     fn start_inbound_setup(
         &mut self,
         remote_pk: [u8; 32],
@@ -1607,7 +1636,8 @@ impl SwarmActor {
             match setup.await {
                 Ok((conn, runtime)) => {
                     if task_claimed.swap(true, Ordering::SeqCst) {
-                        // Closed for room as it finished: its slot was let go of.
+                        // The actor closed it as it finished: to make room,
+                        // letting go of its slot, or as the swarm shut down.
                         conn.stream.get_ref().handle().destroy();
                         return;
                     }
@@ -3216,6 +3246,32 @@ mod tests {
         cache.prune();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.entries.capacity(), 0, "an empty cache releases its storage");
+    }
+
+    /// A connection set up before the swarm shuts down still goes on to the
+    /// application: closing the setups at shutdown leaves the task of one
+    /// that claimed its connection to deliver it.
+    #[tokio::test]
+    async fn shutdown_leaves_a_claimed_setup_to_deliver_its_connection() {
+        let (room_tx, room_rx) = oneshot::channel::<()>();
+        let (delivered_tx, delivered_rx) = oneshot::channel::<()>();
+        // Stands for a setup's task in `deliver`, waiting for room in the
+        // connection channel.
+        let task = tokio::spawn(async move {
+            let _ = room_rx.await;
+            let _ = delivered_tx.send(());
+        });
+        let setup = InboundSetup {
+            claimed: Arc::new(AtomicBool::new(true)),
+            remote_pk: [1; 32],
+            slot: ([1; 32], 0),
+            task,
+        };
+
+        close_inbound_setups(BTreeMap::from([(0, setup)]));
+
+        room_tx.send(()).expect("the claimed setup's task is still running");
+        delivered_rx.await.expect("the connection is delivered");
     }
 
     #[test]
