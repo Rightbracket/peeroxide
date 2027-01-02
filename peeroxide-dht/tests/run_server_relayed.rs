@@ -1,6 +1,7 @@
 //! A `run_server` answering requests that reached it through a relay: each
 //! answer has to cross the relay back to the client, which a relay does only
-//! for a server's reply in `MODE_FROM_SERVER`.
+//! for a server's reply in `MODE_FROM_SERVER`. A request the server has no
+//! answer for, or that the node's router drops, gets no response at all.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -13,13 +14,15 @@ use peeroxide_dht::hyperdht::{
     run_server, spawn, HyperDhtConfig, HyperDhtHandle, KeyPair, ServerConfig, ServerEvent,
 };
 use peeroxide_dht::hyperdht_messages::{
-    HolepunchPayload, NoisePayload, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT,
-    FIREWALL_RANDOM, FIREWALL_UNKNOWN, PEER_HANDSHAKE, PEER_HOLEPUNCH,
+    decode_handshake_from_bytes, decode_holepunch_msg_from_bytes, encode_handshake_to_bytes,
+    encode_holepunch_msg_to_bytes, HandshakeMessage, HolepunchMessage, HolepunchPayload,
+    NoisePayload, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_RANDOM,
+    FIREWALL_UNKNOWN, MODE_FROM_RELAY, PEER_HANDSHAKE, PEER_HOLEPUNCH,
 };
 use peeroxide_dht::messages::Ipv4Peer;
 use peeroxide_dht::noise::Keypair as NoiseKeypair;
 use peeroxide_dht::noise_wrap::NoiseWrap;
-use peeroxide_dht::rpc::{DhtConfig, UserRequestParams};
+use peeroxide_dht::rpc::{DhtConfig, DhtError, ResponseData, UserRequestParams};
 use peeroxide_dht::secure_payload::SecurePayload;
 use peeroxide_dht::socket_pool::SocketPool;
 use peeroxide_dht::Router;
@@ -310,4 +313,192 @@ async fn refused_relayed_round() -> TestResult {
     server.destroy().await?;
     relay.destroy().await?;
     Ok(())
+}
+
+/// How long a request that should go unanswered waits for a response, sent
+/// once. On loopback a node answers within milliseconds.
+const UNANSWERED_WAIT_MS: u64 = 2000;
+
+/// The response `from` gets to a request sent once to `to`, or `None` when
+/// none comes.
+async fn response_to(
+    from: &HyperDhtHandle,
+    to: &Ipv4Peer,
+    mut params: UserRequestParams,
+) -> Result<Option<ResponseData>, DhtError> {
+    params.timeout_ms = Some(UNANSWERED_WAIT_MS);
+    params.retries = Some(0);
+    match from.dht().request(params, &to.host, to.port).await {
+        Ok(response) => Ok(Some(response)),
+        Err(DhtError::RequestFailed(reason)) if reason == "timeout" => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A client's first handshake message to the server whose key is
+/// `server_public_key`, and the state to read the server's answer with.
+fn hello_to(server_public_key: [u8; 32]) -> Result<(NoiseWrap, Vec<u8>), Box<dyn std::error::Error>> {
+    let client_key_pair = KeyPair::generate();
+    let mut noise = NoiseWrap::new_initiator(
+        NoiseKeypair { public_key: client_key_pair.public_key, secret_key: client_key_pair.secret_key },
+        server_public_key,
+    );
+    let hello = noise.send(&NoisePayload {
+        version: 1,
+        error: ERROR_NONE,
+        firewall: FIREWALL_CONSISTENT,
+        holepunch: None,
+        addresses4: vec![],
+        addresses6: vec![],
+        udx: None,
+        secret_stream: None,
+        relay_through: None,
+        relay_addresses: None,
+    })?;
+    Ok((noise, hello))
+}
+
+/// A request `run_server` has no answer for, whether it comes straight from
+/// a client or from a relay, gets no response at all, as Node's router sends
+/// none: a client retries it as a lost packet, and a relay is sent nothing
+/// it did not ask for. Here the server cannot read a handshake made for
+/// another server's key, and holds no handshake with a round's id.
+#[tokio::test]
+async fn a_request_the_server_does_not_answer_gets_no_response() {
+    within_30_s(async {
+        let rt = UdxRuntime::new()?;
+        let (server, server_address, server_events) = node(&rt, false).await?;
+        let (client, client_address, _client_events) = node(&rt, false).await?;
+
+        let server_key_pair = KeyPair::generate();
+        let target = hash(&server_key_pair.public_key);
+        server.register_server(&target);
+        let server_task = tokio::spawn(run_server(
+            server_events,
+            ServerConfig::new(server_key_pair.clone(), FIREWALL_UNKNOWN),
+            UdxRuntime::new()?,
+            server.dht().clone(),
+        ));
+
+        // A handshake the server can read is answered, so the client hears
+        // it, and its reply gives the id of the handshake the server holds.
+        let (mut noise, hello) = hello_to(server_key_pair.public_key)?;
+        let value = Router::encode_client_handshake(hello, None, None)?;
+        let response = client
+            .dht()
+            .request(request(PEER_HANDSHAKE, target, value), &server_address.host, server_address.port)
+            .await?;
+        let reply = response.value.ok_or("a handshake the server can read is answered")?;
+        let handshake = client
+            .router()
+            .lock()
+            .map_err(|_| "router lock poisoned")?
+            .validate_handshake_reply(&reply, &server_address, &response.from)?;
+        let id = noise.recv(&handshake.noise)?.holepunch.ok_or("the reply names a holepunch id")?.id;
+        let secret = noise.finalize()?.holepunch_secret;
+
+        let (_, unreadable) = hello_to(KeyPair::generate().public_key)?;
+        let direct = Router::encode_client_handshake(unreadable.clone(), None, None)?;
+        let relayed = encode_handshake_to_bytes(&HandshakeMessage {
+            mode: MODE_FROM_RELAY,
+            noise: unreadable,
+            peer_address: Some(client_address.clone()),
+            relay_address: None,
+        })?;
+        let round = SecurePayload::new(secret).encrypt(&HolepunchPayload {
+            error: ERROR_NONE,
+            firewall: FIREWALL_CONSISTENT,
+            round: 0,
+            connected: false,
+            punching: false,
+            addresses: Some(vec![client_address.clone()]),
+            remote_address: None,
+            token: Some([7u8; 32]),
+            remote_token: None,
+        })?;
+        let unheld_round = encode_holepunch_msg_to_bytes(&HolepunchMessage {
+            mode: MODE_FROM_RELAY,
+            id: id + 1,
+            payload: round,
+            peer_address: Some(client_address),
+        })?;
+
+        let (direct, relayed, unheld_round) = tokio::join!(
+            response_to(&client, &server_address, request(PEER_HANDSHAKE, target, direct)),
+            response_to(&client, &server_address, request(PEER_HANDSHAKE, target, relayed)),
+            response_to(&client, &server_address, request(PEER_HOLEPUNCH, target, unheld_round)),
+        );
+        let direct = direct?;
+        assert!(direct.is_none(), "a direct handshake the server cannot read gets no response: {direct:?}");
+        let relayed = relayed?;
+        assert!(relayed.is_none(), "a relayed handshake the server cannot read gets no response: {relayed:?}");
+        let unheld_round = unheld_round?;
+        assert!(
+            unheld_round.is_none(),
+            "a round for a handshake the server does not hold gets no response: {unheld_round:?}"
+        );
+
+        server_task.abort();
+        let _ = server_task.await;
+        client.destroy().await?;
+        server.destroy().await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// A request the router drops, as one whose value does not decode or a
+/// relayed round for a server the node does not run, gets no response, not
+/// the unknown-command error it got before, as Node's router sends none. A
+/// client's handshake for a target the node has no route to is still
+/// answered, with the nodes closer to it, as in Node.
+#[tokio::test]
+async fn a_request_the_router_drops_gets_no_response() {
+    within_30_s(async {
+        let rt = UdxRuntime::new()?;
+        let (dht_node, node_address, _node_events) = node(&rt, true).await?;
+        let (client, client_address, _client_events) = node(&rt, false).await?;
+
+        let target = hash(&KeyPair::generate().public_key);
+        let (_, hello) = hello_to(KeyPair::generate().public_key)?;
+        let handshake = Router::encode_client_handshake(hello, None, None)?;
+        let round = Router::encode_client_holepunch(1, vec![9u8; 48], Some(client_address.clone()))?;
+        let truncated_handshake = handshake[..handshake.len() / 2].to_vec();
+        let truncated_round = round[..round.len() / 2].to_vec();
+        assert!(decode_handshake_from_bytes(&truncated_handshake).is_err(), "the handshake does not decode");
+        assert!(decode_holepunch_msg_from_bytes(&truncated_round).is_err(), "the round does not decode");
+        let relayed_round = encode_holepunch_msg_to_bytes(&HolepunchMessage {
+            mode: MODE_FROM_RELAY,
+            id: 1,
+            payload: vec![9u8; 48],
+            peer_address: Some(client_address),
+        })?;
+
+        let (unrouted, truncated_handshake, truncated_round, relayed_round) = tokio::join!(
+            response_to(&client, &node_address, request(PEER_HANDSHAKE, target, handshake)),
+            response_to(&client, &node_address, request(PEER_HANDSHAKE, target, truncated_handshake)),
+            response_to(&client, &node_address, request(PEER_HOLEPUNCH, target, truncated_round)),
+            response_to(&client, &node_address, request(PEER_HOLEPUNCH, target, relayed_round)),
+        );
+        let unrouted = unrouted?.ok_or("a handshake with no route is answered")?;
+        assert_eq!(unrouted.error, 0, "a handshake with no route is answered without an error");
+        assert!(unrouted.value.is_none(), "a handshake with no route is answered with closer nodes only");
+        let truncated_handshake = truncated_handshake?;
+        assert!(
+            truncated_handshake.is_none(),
+            "a handshake that does not decode gets no response: {truncated_handshake:?}"
+        );
+        let truncated_round = truncated_round?;
+        assert!(truncated_round.is_none(), "a round that does not decode gets no response: {truncated_round:?}");
+        let relayed_round = relayed_round?;
+        assert!(
+            relayed_round.is_none(),
+            "a relayed round for a server the node does not run gets no response: {relayed_round:?}"
+        );
+
+        client.destroy().await?;
+        dht_node.destroy().await?;
+        Ok(())
+    })
+    .await;
 }

@@ -318,7 +318,9 @@ pub enum ServerEvent {
         peer_address: Option<Ipv4Peer>,
         /// Optional DHT target associated with the request.
         target: Option<NodeId>,
-        /// Reply channel for the generated response.
+        /// Reply channel for the generated response. `None` leaves the
+        /// request unanswered: nothing is sent back, as Node's router does
+        /// when its server has no reply.
         reply_tx: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// A peer holepunch request that may need local server handling.
@@ -331,7 +333,8 @@ pub enum ServerEvent {
         peer_address: Ipv4Peer,
         /// Optional DHT target associated with the request.
         target: Option<NodeId>,
-        /// Reply channel for the generated response.
+        /// Reply channel for the generated response. `None` leaves the
+        /// request unanswered, as for a handshake.
         reply_tx: oneshot::Sender<Option<Vec<u8>>>,
     },
 }
@@ -4258,7 +4261,12 @@ fn handle_peer_handshake(
                             }
                             _ => req.reply(Some(value)),
                         },
-                        Ok(None) => req.reply(None),
+                        // The server has no answer, as for a handshake it
+                        // could not read or one shed under load. Node's
+                        // router then sends nothing: a direct client takes
+                        // it as a lost packet, and a relay is sent no
+                        // response it did not ask for.
+                        Ok(None) => req.release(),
                         Err(_) => req.error(1),
                     }
                 });
@@ -4272,7 +4280,9 @@ fn handle_peer_handshake(
         }
         HandshakeAction::Drop => {
             tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "handshake DROP");
-            drop(req);
+            // Dropped unanswered, the request would be answered
+            // ERR_UNKNOWN_COMMAND; Node's router sends nothing.
+            req.release();
         }
     }
 }
@@ -4448,7 +4458,9 @@ fn handle_peer_holepunch(
                             }
                             _ => req.reply(Some(value)),
                         },
-                        Ok(None) => req.reply(None),
+                        // As for a handshake: with no answer from the
+                        // server, Node's router sends nothing.
+                        Ok(None) => req.release(),
                         Err(_) => req.error(1),
                     }
                 });
@@ -4458,7 +4470,8 @@ fn handle_peer_holepunch(
         }
         HolepunchAction::Drop => {
             tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "holepunch DROP");
-            drop(req);
+            // As for a handshake, Node's router sends nothing.
+            req.release();
         }
     }
 }
