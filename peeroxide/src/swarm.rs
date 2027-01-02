@@ -3481,6 +3481,7 @@ mod tests {
                 joined: HashMap::new(),
                 next_joined: 0,
                 flush_waiters: Vec::new(),
+                destroy_reply: None,
                 connects: HashMap::new(),
                 pending_handshakes: HashMap::new(),
                 retry_tokens: HashMap::new(),
