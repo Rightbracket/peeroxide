@@ -2091,6 +2091,22 @@ impl HyperDhtHandle {
             remote_firewall = puncher.remote_firewall,
             "double randomized NATs, giving up the holepunch"
         );
+        self.give_up_holepunch(puncher, sp, hp_id, relay, target, round).await
+    }
+
+    /// End a dial's holepunch before it punches: destroy its puncher, which
+    /// frees any randomized-punch slot it reserved with no interval, and tell
+    /// the server the holepunch is aborted.
+    #[allow(clippy::too_many_arguments)]
+    async fn give_up_holepunch(
+        &self,
+        puncher: &mut Holepuncher,
+        sp: &SecurePayload,
+        hp_id: u64,
+        relay: &Ipv4Peer,
+        target: &[u8; 32],
+        round: u64,
+    ) -> HyperDhtError {
         puncher.destroy();
         self.send_holepunch_abort(sp, hp_id, relay, target, round).await;
         HyperDhtError::HolepunchFailed
@@ -2172,14 +2188,15 @@ impl HyperDhtHandle {
         // The flow below mirrors Node:
         //   1. Up to `HOLEPUNCH_MAX_PROBE_ROUNDS` probe rounds, each with
         //      `punching=false`. After every reply we feed the new info into
-        //      the Holepuncher via `update_remote(...)` and ask `analyze(false)`
-        //      whether the local NAT state is stable enough to punch.
+        //      the Holepuncher via `update_remote(...)`; the rounds end early
+        //      once a reply is verified, the local NAT is settled and the
+        //      server's firewall is known.
         //   2. A reply is only treated as "verified" when its `remote_token`
         //      echoes the token we sent on the same round — only the
         //      legitimate server could echo our random token through the
         //      encrypted FE-holder relay.
-        //   3. Once we have at least one verified remote address AND
-        //      `analyze(false)` is true we send a single final
+        //   3. Once we have at least one verified remote address, and both
+        //      firewalls are known (step 7), we send a single final
         //      `punching=true` round, then race the local `puncher.punch()`
         //      against incoming `HolepunchEvent::Connected`/`Aborted` events,
         //      bounded by `HOLEPUNCH_TOTAL_DEADLINE`. The punch goes ahead
@@ -2200,6 +2217,11 @@ impl HyperDhtHandle {
         //      behind random-class NATs, the dial sends the server an
         //      `ERROR_ABORTED` round and ends with `HolepunchFailed`, as Node's
         //      `HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`.
+        //   7. When the probe rounds end with the server's firewall, or the
+        //      dial's own NAT, still unknown, the dial sends the server an
+        //      `ERROR_ABORTED` round and ends with `HolepunchFailed`, as Node's
+        //      `HOLEPUNCH_PROBE_TIMEOUT`, before it takes the slot or sends
+        //      its final round.
 
         /// Maximum wall-clock time spent in the full holepunch flow (probes +
         /// final punch + waiting for Connected).
@@ -2255,7 +2277,6 @@ impl HyperDhtHandle {
         // State carried between probe rounds.
         let mut cached_reply_token: Option<[u8; 32]> = None;
         let mut verified_remote_addr: Option<Ipv4Peer> = None;
-        let mut stable = false;
         let mut last_round: u64 = 0;
 
         for round in 0u64..=u64::from(HOLEPUNCH_MAX_PROBE_ROUNDS) {
@@ -2392,19 +2413,12 @@ impl HyperDhtHandle {
                     .await);
             }
 
-            // Synchronous early-exit: if BOTH local NAT is settled (sampled
-            // enough to classify) AND remote firewall is settled AND we have
-            // a verified remote address, we can short-circuit the remaining
-            // probe rounds. We deliberately avoid `puncher.analyze(false).await`
-            // here because that awaits `nat.analyzing()` which can't resolve
-            // until `NAT_MIN_SAMPLES` samples have accumulated — calling it
-            // mid-loop would deadlock the loop's own sample-accumulation work.
-            // The post-loop `analyze(true)` provides the authoritative wait.
+            // With a verified address, a settled local NAT and a known server
+            // firewall, more probe rounds cannot change the punch.
             if verified_remote_addr.is_some()
                 && puncher.nat.is_settled()
                 && reply_hp.firewall != FIREWALL_UNKNOWN
             {
-                stable = true;
                 tracing::info!(
                     target: "peeroxide::_events::holepunch::nat_settled",
                     round,
@@ -2414,22 +2428,30 @@ impl HyperDhtHandle {
             }
         }
 
-        // Phase 3 MVP divergence from Node: skip the post-loop
-        // `puncher.analyze(true).await` gate. Node's gate relies on
-        // `Holepuncher.autoSample()` having fed 4+ unique DHT-node pings
-        // into the puncher's NAT sampler in parallel; we don't have
-        // autoSample yet, so the in-loop `puncher.nat.add(...)` from
-        // PEER_HOLEPUNCH replies is our only sample source. Each round
-        // here comes from the SAME FE-holder relay (same `from`), which
-        // `Nat::add`'s dedupe-by-from rejects after the first sample —
-        // leaving the puncher's NAT permanently UNKNOWN and the analyze
-        // gate hanging forever. Instead we rely on `verified_remote_addr`
-        // (set when a reply echoes back our outbound token) as the
-        // signal that we've identified a punchable target. The actual
-        // punch-success signal is `HolepunchEvent::Connected` emitted by
-        // the recv adapter, not the local NAT classification. Adding
-        // autoSample is tracked as future work for full Node parity.
-        let _ = stable; // suppress unused-write warning; loop still tracks it for future use
+        // Node's `probeRound` ends the dial here with
+        // `HOLEPUNCH_PROBE_TIMEOUT` when either firewall is still unknown
+        // once its `analyze` wait is over: `punch()` has no strategy for a
+        // NAT whose mapping is not known, so the final round would only ask
+        // the server to punch while this dial waits out its deadline. The
+        // classification is read directly, not through
+        // `Holepuncher::analyze`: `auto_sample` has run to its end before the
+        // rounds, where Node's sampling runs beside them, and `analyze`'s
+        // wait never ends when sampling stops short of `NAT_MIN_SAMPLES`
+        // without a consistent result. Node's `analyze(true)` would first
+        // reopen the socket and sample again; `Holepuncher::analyze` does
+        // not, so this dial gives up where Node's might still recover.
+        if firewall_unknown(&puncher) {
+            tracing::debug!(
+                round = last_round,
+                local_firewall = puncher.nat.firewall,
+                remote_firewall = puncher.remote_firewall,
+                "firewall still unknown after probing, giving up the holepunch"
+            );
+            let round = last_round.saturating_add(1);
+            return Err(self
+                .give_up_holepunch(&mut puncher, &sp, hp_id, relay, target, round)
+                .await);
+        }
 
         let Some(verified_addr) = verified_remote_addr else {
             tracing::warn!(
@@ -2889,6 +2911,12 @@ fn check_final_round_reply(reply: &HolepunchPayload) -> Result<(), HyperDhtError
 /// no holepunch can join.
 fn double_randomized(puncher: &Holepuncher) -> bool {
     puncher.remote_firewall >= FIREWALL_RANDOM && puncher.nat.firewall >= FIREWALL_RANDOM
+}
+
+/// Whether the server's firewall, or the dial's own NAT, is still
+/// unclassified, as Node's `probeRound` checks before it lets a dial punch.
+fn firewall_unknown(puncher: &Holepuncher) -> bool {
+    puncher.remote_firewall == FIREWALL_UNKNOWN || puncher.nat.firewall == FIREWALL_UNKNOWN
 }
 
 /// A dial that needs a randomized punch takes the node's one slot, shared
@@ -5238,8 +5266,9 @@ mod dial_random_punch_tests {
 /// final reply that decodes, decrypts, carries no error, says the server is
 /// punching and gives an address to punch at, as in Node's `connect.js`, and
 /// never sends that round when both it and the server are behind NATs that
-/// give each destination a new port. What the probe rounds tell the dial
-/// about its own NAT decides what that round says.
+/// give each destination a new port, or when its probe rounds leave either
+/// firewall unknown. What the probe rounds tell the dial about its own NAT
+/// decides what that round says.
 #[cfg(test)]
 mod dial_final_reply_tests {
     use super::*;
@@ -5255,6 +5284,12 @@ mod dial_final_reply_tests {
     /// probe runs for, and well past what a dial on loopback takes to reach
     /// its final round.
     const QUICK: Duration = Duration::from_secs(5);
+
+    /// Well past the waits a dial's probing can hold, 1 s after each of its
+    /// four probe replies when they say the server's firewall is unknown and
+    /// 2 s for NAT sampling pings that nobody answers, and well inside the
+    /// 30 s punch deadline that a dial which went on to punch would wait out.
+    const PAST_PROBING: Duration = Duration::from_secs(10);
 
     /// A documentation address (RFC 5737), which is not routed.
     fn unroutable() -> Ipv4Peer {
@@ -5558,7 +5593,8 @@ mod dial_final_reply_tests {
     /// DHT nodes on loopback, and a firewalled node that knows them: its dial
     /// puncher samples its own address from them and finds its NAT
     /// consistent, as behind a typical home router, or, from
-    /// [`Net::behind_random_nat`]'s nodes, random-class.
+    /// [`Net::behind_random_nat`]'s nodes, random-class, or, from
+    /// [`Net::with_silent_nodes`]' nodes, nothing at all.
     struct Net {
         rt: UdxRuntime,
         samplers: Vec<DhtHandle>,
@@ -5653,6 +5689,27 @@ mod dial_final_reply_tests {
                 nat_nodes.push(task);
             }
             Self::knowing(rt, Vec::new(), nat_nodes, &ports).await
+        }
+
+        /// A dialer whose nodes never answer, as nodes gone from the network
+        /// while still in its routing table: its dial puncher gets no sample
+        /// of its own address from them, and the one relay's probe replies
+        /// give it one, too few to classify its NAT.
+        async fn with_silent_nodes() -> Self {
+            let rt = UdxRuntime::new().expect("runtime");
+            let mut silent = Vec::new();
+            let mut ports = Vec::new();
+            for _ in 0..crate::nat::NAT_MIN_SAMPLES {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.expect("node socket");
+                ports.push(socket.local_addr().expect("node address").port());
+                // Bound but never read, so pings to it go unanswered rather
+                // than fail at once.
+                silent.push(tokio::spawn(async move {
+                    let _socket = socket;
+                    std::future::pending::<()>().await;
+                }));
+            }
+            Self::knowing(rt, Vec::new(), silent, &ports).await
         }
 
         /// A firewalled dialer whose routing table holds the loopback nodes
@@ -5887,6 +5944,45 @@ mod dial_final_reply_tests {
         assert!(matches!(dialed, Err(HyperDhtError::HolepunchFailed)));
         assert_eq!(server.rounds().last().map(|r| r.error), Some(ERROR_ABORTED));
         assert!(net.slot_is_free(), "the dial's slot is free, with no interval");
+        net.destroy(server).await;
+    }
+
+    /// A server whose every probe reply says its firewall is unknown leaves
+    /// the dial no punch to choose: as Node's `probeRound` does with
+    /// `HOLEPUNCH_PROBE_TIMEOUT`, it ends after its probe rounds, never asks
+    /// the server to punch and tells it the holepunch is aborted, where it
+    /// used to send its final round and wait out its 30 s punch deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_ends_when_the_servers_firewall_stays_unknown() {
+        let net = Net::new().await;
+        let last = FinalReply::Punching { firewall: FIREWALL_CONSISTENT };
+        let server = server(&net.rt, FIREWALL_UNKNOWN, unroutable(), last).await;
+
+        let dialed =
+            timeout(PAST_PROBING, net.dial(&server)).await.expect("the dial ends without punching");
+        assert!(matches!(dialed, Err(HyperDhtError::HolepunchFailed)));
+        let rounds = server.rounds();
+        assert!(!rounds.iter().any(|r| r.punching), "the dial asked the server to punch");
+        assert_eq!(rounds.last().map(|r| r.error), Some(ERROR_ABORTED));
+        net.destroy(server).await;
+    }
+
+    /// A dial whose nodes never answer its NAT sampling cannot classify its
+    /// own NAT after its probe rounds, so it ends there, as Node's
+    /// `probeRound` does with `HOLEPUNCH_PROBE_TIMEOUT`, rather than ask a
+    /// server behind a consistent NAT to punch and wait out its deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_ends_when_its_own_nat_stays_unknown() {
+        let net = Net::with_silent_nodes().await;
+        let last = FinalReply::Punching { firewall: FIREWALL_CONSISTENT };
+        let server = server(&net.rt, FIREWALL_CONSISTENT, unroutable(), last).await;
+
+        let dialed =
+            timeout(PAST_PROBING, net.dial(&server)).await.expect("the dial ends without punching");
+        assert!(matches!(dialed, Err(HyperDhtError::HolepunchFailed)));
+        let rounds = server.rounds();
+        assert!(!rounds.iter().any(|r| r.punching), "the dial asked the server to punch");
+        assert_eq!(rounds.last().map(|r| r.error), Some(ERROR_ABORTED));
         net.destroy(server).await;
     }
 
