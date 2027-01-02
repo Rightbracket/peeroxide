@@ -101,6 +101,30 @@ const MAX_PASSIVE_PUNCHERS: usize = 32;
 /// staged punchers.
 const MAX_STAGINGS: usize = 4;
 
+/// The most rounds [`run_server`] holds for one handshake until its puncher
+/// is staged, its first round included. A round past this is answered at
+/// once with no reply, and is not decrypted. A client waits for each round's
+/// answer before it sends the next, and sends a request at most 3 more times
+/// when no answer comes, as Node's `dht-rpc` does, so its own rounds stay
+/// within this.
+const MAX_ROUNDS_HELD_PER_HANDSHAKE: usize = 4;
+
+/// The most first rounds counting against any one host that [`run_server`]
+/// holds until their handshakes' punchers are staged, those being staged
+/// included. A first round counts against both hosts its handshake gives:
+/// the one that sent the handshake, which had to get its reply for any round
+/// to follow, and the client host a relay named for it. A handshake a relay
+/// passed on was sent by the relay's host, so the clients whose handshakes
+/// came through one relay share its count. The addresses a round itself
+/// gives are not counted, since a round needs no reply to be sent from
+/// anywhere. A first round past this is answered at once with no
+/// reply, and its handshake can send it again once a staging of one of the
+/// host's first rounds has ended. So one host holds no more than this many
+/// times [`MAX_ROUNDS_HELD_PER_HANDSHAKE`] rounds, and the first round of a
+/// handshake that gives other hosts waits behind no more than this many of
+/// its first rounds, as many as are staged at once.
+const MAX_FIRST_ROUNDS_PER_HOST: usize = MAX_STAGINGS;
+
 /// The most punches [`run_server`] runs at once for any one host. A punch
 /// counts against both addresses the round that started it gives: the host
 /// that sent the round, and the client host the round names. Counting the
@@ -118,8 +142,10 @@ const MAX_PUNCHES_PER_HOST: usize = 4;
 /// The most requests [`run_server`] lets wait, in each of two places, while
 /// remote peers send as fast as they like. One is the rounds held until
 /// their handshakes' punchers are staged, a first round waiting for its
-/// staging to start included: a round past this is answered at once with no
-/// reply. The other is the requests on its channel not yet read, which pile
+/// staging to start included, within each handshake's
+/// [`MAX_ROUNDS_HELD_PER_HANDSHAKE`] and each host's
+/// [`MAX_FIRST_ROUNDS_PER_HOST`]: a round past this is answered at once with
+/// no reply. The other is the requests on its channel not yet read, which pile
 /// up only when they come faster than it can answer them: while this many
 /// wait behind the one it reads, a handshake, or a round for a handshake
 /// that has no puncher yet, is answered with no reply as it is read, and a
@@ -3093,6 +3119,16 @@ impl ServerSession {
             .sum()
     }
 
+    /// How many first rounds counting against `host` are held until their
+    /// handshakes' punchers are staged.
+    fn first_rounds_for(&self, host: &str) -> usize {
+        self.handshakes
+            .iter()
+            .filter(|(_, state)| state.staging.is_some())
+            .filter(|(_, state)| state.hosts.iter().any(|counted| counted == host))
+            .count()
+    }
+
     /// Where the handshake whose first round has waited longest for its
     /// staging to start is held, if one waits.
     fn next_to_stage(&self) -> Option<usize> {
@@ -3127,6 +3163,12 @@ struct ServerPeerState {
     client_address: Ipv4Peer,
     local_stream_id: u32,
     remote_udx: Option<UdxInfo>,
+    /// The hosts the handshake's first round counts against while it is
+    /// held, as [`MAX_FIRST_ROUNDS_PER_HOST`] describes: the one that sent
+    /// the handshake, and the client host a relay named for it. A handshake
+    /// no relay passed on, or one whose relay named no client, gives its
+    /// sender for both.
+    hosts: [String; 2],
     /// The handshake's one puncher, opened by its first PEER_HOLEPUNCH round.
     passive: Option<PassivePunch>,
     /// The first round and those after it, held from the first round until
@@ -3287,8 +3329,12 @@ impl Drop for PunchTask {
 /// rounds of handshakes that have their puncher, are answered while punchers
 /// are being staged. A first round past the 4 waits for a staging to end,
 /// and a round that comes for a handshake whose puncher is being staged waits
-/// with it; each is answered once the puncher is staged. At most 1024 rounds
-/// wait, and one past that is answered at once with no reply. When all 32
+/// with it; each is answered once the puncher is staged. At most 4 rounds
+/// wait for any one handshake, its first round included, and at most 4 first
+/// rounds for any one host, each counting against both the host that sent
+/// its handshake and the client host a relay named for that handshake. At
+/// most 1024 rounds wait in all, and a round past any of these is answered at
+/// once with no reply; a first round refused so can be sent again. When all 32
 /// punchers are open, a first round, as its staging starts, closes the
 /// puncher staged longest ago that is not yet punching, whose handshake is
 /// answered no more, and gets no reply only while every open puncher is
@@ -3432,10 +3478,12 @@ fn receive_round(
     let Some((_, index)) = session.find(msg.id) else { return false };
     let Some((_, state)) = session.handshakes.get(index) else { return false };
     let has_puncher = state.passive.is_some();
-    // A round for a handshake whose puncher has closed gets no reply however
-    // it decrypts, so it costs no decrypt.
+    // A round for a handshake whose puncher has closed, or one past the
+    // rounds its handshake may have held, gets no reply however it decrypts,
+    // so it costs no decrypt.
     let closed = state.passive.as_ref().is_some_and(|passive| !passive.is_open());
-    if closed || overloaded && !has_puncher {
+    let held_for_it = state.staging.as_ref().map_or(0, |staging| staging.rounds.len());
+    if closed || held_for_it >= MAX_ROUNDS_HELD_PER_HANDSHAKE || overloaded && !has_puncher {
         return false;
     }
     let Ok(payload) = SecurePayload::new(state.holepunch_secret).decrypt(&msg.payload) else {
@@ -3453,6 +3501,11 @@ fn receive_round(
         && [&round.from.host, &round.peer_address.host]
             .iter()
             .any(|host| session.punches_for(host) >= MAX_PUNCHES_PER_HOST);
+    let hosts_full = held_for_it == 0
+        && session.handshakes.get(index).is_some_and(|(_, state)| {
+            let full = |host: &String| session.first_rounds_for(host) >= MAX_FIRST_ROUNDS_PER_HOST;
+            state.hosts.iter().any(full)
+        });
     let Some((_, state)) = session.handshakes.get_mut(index) else { return false };
     if let Some(staging) = state.staging.as_mut() {
         if held < MAX_WAITING_REQUESTS {
@@ -3480,7 +3533,7 @@ fn receive_round(
         );
         round.answer.send(reply.ok());
         false
-    } else if held < MAX_WAITING_REQUESTS {
+    } else if held < MAX_WAITING_REQUESTS && !hosts_full {
         state.staging = Some(Staging { rounds: vec![round], queued: session.queued, task: None });
         session.queued += 1;
         true
@@ -3751,6 +3804,10 @@ fn handle_server_handshake(
     };
 
     let reply = handshake_reply(&msg, from, noise_reply.clone())?;
+    let client_host = match &msg.peer_address {
+        Some(client) if is_relayed(msg.mode) => client.host.clone(),
+        _ => from.host.clone(),
+    };
 
     session.insert(ServerPeerState {
         hello,
@@ -3760,6 +3817,7 @@ fn handle_server_handshake(
         client_address: from.clone(),
         local_stream_id,
         remote_udx: remote_payload.udx.clone(),
+        hosts: [from.host.clone(), client_host],
         passive: None,
         staging: None,
     });
@@ -6194,10 +6252,78 @@ mod server_session_tests {
     }
 
     fn handshake(config: &ServerConfig, session: &mut ServerSession) -> (u64, [u8; 32]) {
+        handshake_from(config, session, &Source::relayed())
+    }
+
+    /// A handshake as `handshake` makes, sent by the node `source` gives and
+    /// naming its client, as a relay passes one on.
+    fn handshake_from(
+        config: &ServerConfig,
+        session: &mut ServerSession,
+        source: &Source,
+    ) -> (u64, [u8; 32]) {
         let (nw, msg) = client_hello(config.key_pair.public_key);
-        let reply = handle_server_handshake(config, session, msg, &relay_address(), None)
+        let msg = HandshakeMessage { peer_address: Some(source.client.clone()), ..msg };
+        let reply = handle_server_handshake(config, session, msg, &source.from, None)
             .expect("the server answers the handshake");
         client_finish(nw, &reply)
+    }
+
+    /// A PEER_HOLEPUNCH round as `round` describes, naming handshake `id` and
+    /// encrypted with `secret`, as the node `source` gives sends it naming
+    /// its client, and the channel its answer comes on. The round lists the
+    /// test client's loopback address whatever client host it names, as a
+    /// client behind a NAT lists its own: nothing the server sends leaves
+    /// loopback.
+    fn round_event(
+        id: u64,
+        secret: [u8; 32],
+        round: Round,
+        source: &Source,
+    ) -> (ServerEvent, oneshot::Receiver<Option<Vec<u8>>>) {
+        let payload = SecurePayload::new(secret)
+            .encrypt(&HolepunchPayload {
+                error: ERROR_NONE,
+                firewall: round.firewall,
+                round: 0,
+                connected: false,
+                punching: round.punching,
+                addresses: Some(vec![client_address()]),
+                remote_address: None,
+                token: Some(ROUND_TOKEN),
+                remote_token: None,
+            })
+            .expect("encrypt round");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let event = ServerEvent::PeerHolepunch {
+            msg: HolepunchMessage {
+                mode: round.mode,
+                id,
+                payload,
+                peer_address: Some(source.client.clone()),
+            },
+            from: source.from.clone(),
+            peer_address: source.client.clone(),
+            target: None,
+            reply_tx,
+        };
+        (event, reply_rx)
+    }
+
+    /// Hand `session` a probe round for handshake `id` as `round_event`
+    /// builds it, read with nothing waiting behind it, and the channel its
+    /// answer comes on. No staging starts: a first round held stays waiting
+    /// for one.
+    fn hold_round(
+        config: &ServerConfig,
+        session: &mut ServerSession,
+        id: u64,
+        secret: [u8; 32],
+        source: &Source,
+    ) -> oneshot::Receiver<Option<Vec<u8>>> {
+        let (event, answer) = round_event(id, secret, PROBE, source);
+        receive(config, session, event, 0);
+        answer
     }
 
     /// The holepunch secret the session holds for handshake `id`, while its
@@ -6423,12 +6549,22 @@ mod server_session_tests {
         /// Send the server a client's first handshake message, `msg`, as a
         /// relay hands it on, and the channel its answer comes on.
         fn send_hello(&self, msg: HandshakeMessage) -> oneshot::Receiver<Option<Vec<u8>>> {
+            self.send_hello_from(msg, &Source::relayed())
+        }
+
+        /// Send `msg` as `send_hello` does, from the node `source` gives and
+        /// naming its client.
+        fn send_hello_from(
+            &self,
+            msg: HandshakeMessage,
+            source: &Source,
+        ) -> oneshot::Receiver<Option<Vec<u8>>> {
             let (reply_tx, reply_rx) = oneshot::channel();
             self.events
                 .send(ServerEvent::PeerHandshake {
-                    msg,
-                    from: relay_address(),
-                    peer_address: Some(client_address()),
+                    msg: HandshakeMessage { peer_address: Some(source.client.clone()), ..msg },
+                    from: source.from.clone(),
+                    peer_address: Some(source.client.clone()),
                     target: None,
                     reply_tx,
                 })
@@ -6437,9 +6573,15 @@ mod server_session_tests {
         }
 
         async fn handshake(&self) -> (u64, [u8; 32]) {
+            self.handshake_from(&Source::relayed()).await
+        }
+
+        /// A handshake as `handshake` makes, sent by the node `source` gives
+        /// and naming its client.
+        async fn handshake_from(&self, source: &Source) -> (u64, [u8; 32]) {
             let (nw, msg) = client_hello(self.key);
             let reply = self
-                .send_hello(msg)
+                .send_hello_from(msg, source)
                 .await
                 .expect("server answers")
                 .expect("the server replies to the handshake");
@@ -6496,10 +6638,8 @@ mod server_session_tests {
             self.send_round_request_from(id, secret, round, &Source::relayed())
         }
 
-        /// Send a round as `send_round_from` does, and the channel its answer
-        /// comes on. The round lists the test client's loopback address
-        /// whatever client host it names, as a client behind a NAT lists its
-        /// own: nothing the server sends leaves loopback.
+        /// Send a round as `send_round_from` does, built as `round_event`
+        /// builds it, and the channel its answer comes on.
         fn send_round_request_from(
             &self,
             id: u64,
@@ -6507,34 +6647,8 @@ mod server_session_tests {
             round: Round,
             source: &Source,
         ) -> oneshot::Receiver<Option<Vec<u8>>> {
-            let payload = SecurePayload::new(secret)
-                .encrypt(&HolepunchPayload {
-                    error: ERROR_NONE,
-                    firewall: round.firewall,
-                    round: 0,
-                    connected: false,
-                    punching: round.punching,
-                    addresses: Some(vec![client_address()]),
-                    remote_address: None,
-                    token: Some(ROUND_TOKEN),
-                    remote_token: None,
-                })
-                .expect("encrypt round");
-            let (reply_tx, reply_rx) = oneshot::channel();
-            self.events
-                .send(ServerEvent::PeerHolepunch {
-                    msg: HolepunchMessage {
-                        mode: round.mode,
-                        id,
-                        payload,
-                        peer_address: Some(source.client.clone()),
-                    },
-                    from: source.from.clone(),
-                    peer_address: source.client.clone(),
-                    target: None,
-                    reply_tx,
-                })
-                .expect("server running");
+            let (event, reply_rx) = round_event(id, secret, round, source);
+            self.events.send(event).expect("server running");
             reply_rx
         }
 
@@ -6748,33 +6862,277 @@ mod server_session_tests {
     }
 
     /// Rounds that come for a handshake while its puncher is being staged
-    /// wait with its first round, up to the bound, and are answered once it
-    /// is staged; one past the bound is answered at once with no reply. The
-    /// server answers handshakes meanwhile.
+    /// wait with its first round, up to the handshake's share, and are
+    /// answered once it is staged; each past the share is answered at once
+    /// with no reply. So a handshake's rounds, as many as the bound on all
+    /// held rounds, leave another client's first round held and answered.
+    /// The server answers handshakes meanwhile.
     #[tokio::test]
-    async fn past_the_bound_a_round_waiting_for_its_puncher_is_refused() {
+    async fn past_its_handshakes_share_a_round_waiting_for_its_puncher_is_refused() {
         let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
         // A node that never answers holds the puncher's staging until the
         // ping to it times out.
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
         add_node(&server.dht, silent.local_addr().expect("silent address").port());
         let (id, secret) = server.handshake().await;
+        let client = Source::new("192.0.2.1", "203.0.113.20");
+        let (other, other_secret) = server.handshake_from(&client).await;
 
         let mut first = server.send_round_request(id, secret, PROBE);
         // Answered after the server has read the first round, so the rounds
         // sent after this wait with it, not on the channel.
         server.handshake().await;
         assert!(unanswered(&mut first), "a handshake is answered while the puncher is being staged");
-        // The first round counts under the bound.
+        // The first round counts under the share and under the bound. These
+        // and the other client's first round are as many as the bound, so each
+        // is read with fewer than it behind and none is shed as overload.
         let mut waiting: Vec<_> =
-            (0..MAX_WAITING_REQUESTS).map(|_| server.send_round_request(id, secret, PROBE)).collect();
-        let refused = waiting.pop().expect("one past the bound");
-        assert_eq!(refused.await.expect("server answers"), None, "past the bound, no reply");
+            (1..MAX_WAITING_REQUESTS).map(|_| server.send_round_request(id, secret, PROBE)).collect();
+        let other_first = server.send_round_request_from(other, other_secret, PROBE, &client);
+        let refused = waiting.split_off(MAX_ROUNDS_HELD_PER_HANDSHAKE - 1);
+        for answer in refused {
+            assert_eq!(answer.await.expect("server answers"), None, "past the share, no reply");
+        }
         assert!(unanswered(&mut first), "given while the puncher is still being staged");
         for answer in std::iter::once(first).chain(waiting) {
             let reply = answer.await.expect("server answers");
             assert!(reply.is_some(), "each waiting round is answered once the puncher is staged");
         }
+        let reply = other_first.await.expect("server answers");
+        assert!(reply.is_some(), "another client's first round is held and answered");
+        server.stop().await;
+    }
+
+    /// A first round counts against both hosts its handshake gives: first
+    /// rounds of handshakes one host sent are held to its share whatever
+    /// client each names, and first rounds of handshakes naming one client
+    /// are held to that client's share whichever node sent each. One past
+    /// the share gets no reply.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_round_counts_against_both_hosts_its_handshake_gives() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let sent_by_one: Vec<_> = (0..=MAX_FIRST_ROUNDS_PER_HOST)
+            .map(|i| Source::new("198.51.100.7", &format!("192.0.2.{}", 10 + i)))
+            .collect();
+        let naming_one: Vec<_> = (0..=MAX_FIRST_ROUNDS_PER_HOST)
+            .map(|i| Source::new(&format!("192.0.2.{}", 100 + i), "203.0.113.20"))
+            .collect();
+        for (sources, handshakes) in [(sent_by_one, "sent by one host"), (naming_one, "naming one client")]
+        {
+            let mut answers: Vec<_> = sources
+                .iter()
+                .map(|source| {
+                    let (id, secret) = handshake_from(&config, &mut session, source);
+                    hold_round(&config, &mut session, id, secret, &Source::relayed())
+                })
+                .collect();
+            let mut past = answers.split_off(MAX_FIRST_ROUNDS_PER_HOST);
+            assert!(
+                answers.iter_mut().all(unanswered),
+                "first rounds of handshakes {handshakes} are held within the share"
+            );
+            let refused = past[0].try_recv();
+            assert_eq!(refused, Ok(None), "one past the share of handshakes {handshakes} gets no reply");
+        }
+    }
+
+    /// The addresses a round itself gives are not counted against any share:
+    /// first rounds of handshakes from different hosts are all held, though
+    /// each comes from one relay and names one client, as every round
+    /// through that relay would.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_round_is_not_counted_by_the_addresses_it_gives() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let relay = Source::new("192.0.2.1", "203.0.113.20");
+        let mut answers: Vec<_> = (0..2 * MAX_FIRST_ROUNDS_PER_HOST)
+            .map(|i| {
+                let client = format!("198.51.100.{}", 10 + i);
+                let source = Source::new(&client, &client);
+                let (id, secret) = handshake_from(&config, &mut session, &source);
+                hold_round(&config, &mut session, id, secret, &relay)
+            })
+            .collect();
+        assert!(answers.iter_mut().all(unanswered), "every first round is held");
+    }
+
+    /// A first round refused past its host's share leaves its handshake
+    /// held: sent again once a staging of one of the host's first rounds has
+    /// ended, it is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_round_refused_past_its_hosts_share_is_held_when_sent_again() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let host = Source::new("198.51.100.7", "198.51.100.7");
+        let held: Vec<_> = (0..MAX_FIRST_ROUNDS_PER_HOST)
+            .map(|_| {
+                let (id, secret) = handshake_from(&config, &mut session, &host);
+                (id, hold_round(&config, &mut session, id, secret, &host))
+            })
+            .collect();
+        let (id, secret) = handshake_from(&config, &mut session, &host);
+        let mut refused = hold_round(&config, &mut session, id, secret, &host);
+        assert_eq!(refused.try_recv(), Ok(None), "past the host's share, no reply");
+
+        let (ended, _) = &held[0];
+        finish_staging(&config, &mut session, *ended, None);
+        let mut again = hold_round(&config, &mut session, id, secret, &host);
+        assert!(unanswered(&mut again), "sent again once a staging has ended, the first round is held");
+    }
+
+    /// A first round held until its handshake's window ends no longer counts
+    /// against its host: a first round refused past the host's share is held
+    /// when sent again once the windows of the host's held first rounds have
+    /// ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_hosts_share_is_free_again_once_its_first_rounds_windows_end() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let host = Source::new("198.51.100.7", "198.51.100.7");
+        let _held: Vec<_> = (0..MAX_FIRST_ROUNDS_PER_HOST)
+            .map(|_| {
+                let (id, secret) = handshake_from(&config, &mut session, &host);
+                hold_round(&config, &mut session, id, secret, &host)
+            })
+            .collect();
+        let half = SERVER_HANDSHAKE_WINDOW / 2;
+        tokio::time::advance(half).await;
+        let (id, secret) = handshake_from(&config, &mut session, &host);
+        let mut refused = hold_round(&config, &mut session, id, secret, &host);
+        assert_eq!(refused.try_recv(), Ok(None), "past the host's share, no reply");
+
+        tokio::time::advance(SERVER_HANDSHAKE_WINDOW - half).await;
+        let mut again = hold_round(&config, &mut session, id, secret, &host);
+        assert!(unanswered(&mut again), "once the held first rounds' windows end, it is held");
+    }
+
+    /// A handshake that names no client, as one a client sends the server
+    /// itself does, or one a relay passes on naming none, counts its first
+    /// round against the host that sent it alone. Such first rounds from more
+    /// hosts than a share are all held, and one past one host's share gets no
+    /// reply.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_round_of_a_handshake_naming_no_client_counts_against_its_sender() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let mut naming_none = |host: &str, mode: u64| {
+            let (nw, msg) = client_hello(config.key_pair.public_key);
+            let msg = HandshakeMessage { mode, peer_address: None, ..msg };
+            let from = Ipv4Peer { host: host.into(), port: 49737 };
+            let reply = handle_server_handshake(&config, &mut session, msg, &from, None)
+                .expect("the server answers the handshake");
+            let (id, secret) = client_finish(nw, &reply);
+            hold_round(&config, &mut session, id, secret, &Source::new(host, host))
+        };
+        for mode in [MODE_FROM_CLIENT, MODE_FROM_RELAY] {
+            let mut answers: Vec<_> = (0..2 * MAX_FIRST_ROUNDS_PER_HOST)
+                .map(|i| naming_none(&format!("198.51.100.{}", 10 + i + 20 * mode as usize), mode))
+                .collect();
+            assert!(answers.iter_mut().all(unanswered), "first rounds from different hosts are all held");
+        }
+        let mut of_one: Vec<_> =
+            (0..=MAX_FIRST_ROUNDS_PER_HOST).map(|_| naming_none("192.0.2.1", MODE_FROM_CLIENT)).collect();
+        let mut past = of_one.split_off(MAX_FIRST_ROUNDS_PER_HOST);
+        assert!(of_one.iter_mut().all(unanswered), "one host's first rounds are held within its share");
+        assert_eq!(past[0].try_recv(), Ok(None), "one past the host's share gets no reply");
+    }
+
+    /// A handshake sent straight to the server comes from its client, so a
+    /// client address its message names is not counted: first rounds of such
+    /// handshakes from more hosts than a share, each naming one other host,
+    /// are all held.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_round_of_a_direct_handshake_is_not_counted_by_the_client_it_names() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        let named = Ipv4Peer { host: "203.0.113.20".into(), port: 49737 };
+        let mut answers: Vec<_> = (0..2 * MAX_FIRST_ROUNDS_PER_HOST)
+            .map(|i| {
+                let (nw, msg) = client_hello(config.key_pair.public_key);
+                let msg = HandshakeMessage {
+                    mode: MODE_FROM_CLIENT,
+                    peer_address: Some(named.clone()),
+                    ..msg
+                };
+                let host = format!("198.51.100.{}", 10 + i);
+                let from = Ipv4Peer { host: host.clone(), port: 49737 };
+                let reply = handle_server_handshake(&config, &mut session, msg, &from, None)
+                    .expect("the server answers the handshake");
+                let (id, secret) = client_finish(nw, &reply);
+                hold_round(&config, &mut session, id, secret, &Source::new(&host, &host))
+            })
+            .collect();
+        assert!(answers.iter_mut().all(unanswered), "every first round is held");
+    }
+
+    /// However the rounds are spread over handshakes and hosts, at most the
+    /// bound's worth wait for their punchers, and one past it gets no reply.
+    // The clock stays paused: a slow, busy machine can take longer than a
+    // handshake's window over these hundreds of Noise handshakes, and the
+    // first ones' rounds would then be dropped with their handshakes.
+    #[tokio::test(start_paused = true)]
+    async fn past_the_bound_a_round_of_any_handshake_is_refused() {
+        let config = ServerConfig::new(KeyPair::generate(), FIREWALL_CONSISTENT);
+        let mut session = ServerSession::new(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES);
+        // Each host's handshakes take its share of first rounds, and each
+        // handshake its share of rounds, so these hosts hold the bound.
+        let hosts =
+            MAX_WAITING_REQUESTS / (MAX_FIRST_ROUNDS_PER_HOST * MAX_ROUNDS_HELD_PER_HANDSHAKE);
+        let mut answers = Vec::new();
+        for i in 0..hosts {
+            let address = format!("10.0.{}.{}", i / 250, 1 + i % 250);
+            let host = Source::new(&address, &address);
+            for _ in 0..MAX_FIRST_ROUNDS_PER_HOST {
+                let (id, secret) = handshake_from(&config, &mut session, &host);
+                for _ in 0..MAX_ROUNDS_HELD_PER_HANDSHAKE {
+                    answers.push(hold_round(&config, &mut session, id, secret, &host));
+                }
+            }
+        }
+        assert_eq!(answers.len(), MAX_WAITING_REQUESTS);
+        assert!(answers.iter_mut().all(unanswered), "rounds up to the bound are held");
+        let another = Source::new("192.0.2.1", "203.0.113.20");
+        let (id, secret) = handshake_from(&config, &mut session, &another);
+        let mut past = hold_round(&config, &mut session, id, secret, &another);
+        assert_eq!(past.try_recv(), Ok(None), "one past the bound gets no reply");
+    }
+
+    /// While stagings wait on a node that never answers, one host's first
+    /// rounds for many handshakes hold up no other client for longer than
+    /// its share's stagings: a client at another host has its first round
+    /// answered within its window, and then punches.
+    #[tokio::test]
+    async fn a_client_is_answered_though_one_host_sent_many_first_rounds_before_it() {
+        let server = Server::start(SERVER_HANDSHAKE_WINDOW, MAX_SERVER_HANDSHAKES).await;
+        // Each staging waits for the ping to this node to time out, about
+        // 1 s, so without the host's share the client's first round would
+        // wait behind as many stagings as run in two of its windows.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        add_node(&server.dht, silent.local_addr().expect("silent address").port());
+        let host = Source::new("198.51.100.7", "198.51.100.7");
+        let client = Source::new("192.0.2.1", "203.0.113.20");
+        let many = 2 * SERVER_HANDSHAKE_WINDOW.as_secs() as usize * MAX_STAGINGS;
+        let mut handshakes = Vec::new();
+        for _ in 0..many {
+            handshakes.push(server.handshake_from(&host).await);
+        }
+        let (id, secret) = server.handshake_from(&client).await;
+
+        let _first_rounds: Vec<_> = handshakes
+            .iter()
+            .map(|&(id, secret)| server.send_round_request_from(id, secret, PROBE, &host))
+            .collect();
+        server
+            .send_round_from(id, secret, PROBE, &client)
+            .await
+            .expect("the client's first round is answered");
+        let (_, reply) = server
+            .send_round_from(id, secret, PUNCH, &client)
+            .await
+            .expect("the client's punching round is answered");
+        assert_eq!(reply.error, ERROR_NONE);
+        assert!(reply.punching, "the server punches for the client");
         server.stop().await;
     }
 
@@ -6798,17 +7156,25 @@ mod server_session_tests {
         }
         let (client, client_secret) = server.handshake().await;
         server.round(client, client_secret).await.expect("the client is answered");
+        // Two hosts, each sending its share's worth of first rounds, send
+        // twice as many as are staged at once.
+        let hosts =
+            [Source::new("198.51.100.7", "198.51.100.7"), Source::new("198.51.100.8", "198.51.100.8")];
         let mut burst = Vec::new();
-        for _ in 0..2 * MAX_STAGINGS {
-            burst.push(server.handshake().await);
+        for host in &hosts {
+            for _ in 0..MAX_FIRST_ROUNDS_PER_HOST {
+                burst.push((server.handshake_from(host).await, host));
+            }
         }
         // From here a staging waits on a node that never answers, so none of
         // the burst's ends while the client is answered.
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
         add_node(&server.dht, silent.local_addr().expect("silent address").port());
 
-        let mut staging: Vec<_> =
-            burst.iter().map(|&(id, secret)| server.send_round_request(id, secret, PROBE)).collect();
+        let mut staging: Vec<_> = burst
+            .iter()
+            .map(|&((id, secret), host)| server.send_round_request_from(id, secret, PROBE, host))
+            .collect();
         let (_, reply) = server
             .send_round(client, client_secret, PUNCH)
             .await
