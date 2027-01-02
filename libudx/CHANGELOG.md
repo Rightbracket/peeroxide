@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `libudx` requires tokio 1.41 or later, where it accepted any 1.x: the workspace's crates share one tokio requirement, and `peeroxide-dht` needs 1.41.
+
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/libudx-v1.8.2...libudx-v1.8.3) - 2026-11-23
 
 ### Other

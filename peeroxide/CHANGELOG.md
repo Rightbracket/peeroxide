@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `peeroxide` requires tokio 1.41 or later, where it accepted any 1.x, as `peeroxide-dht` does (see its changelog).
 - When a swarm has no free `max_peers` slot, a new peer that connects to it is admitted by closing the connection the swarm accepted longest ago whose peer has not yet connected: a staged holepunch first, then a connection being set up. A holepunch that is running is not closed, and no one host runs more than 4 at once; a handshake that finds no room stages no puncher. A dial waiting for a slot takes one freed for a new client before that client does.
 - A handshake or holepunch round the swarm's server does not answer, such as one it cannot read, gets no response at all, as from Node's hyperswarm server (see the `peeroxide-dht` changelog). It was sent an empty response.
 - A dial sends its handshake again after 1 s with no answer, up to 3 times, as Node's hyperswarm does, so a handshake a busy server sheds or the network loses no longer costs the dial 10 s and a failure (see the `peeroxide-dht` changelog).
