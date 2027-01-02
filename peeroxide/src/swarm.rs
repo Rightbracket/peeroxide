@@ -1844,9 +1844,10 @@ impl SwarmActor {
         self.room_at(occupancy, taken, explicit)
     }
 
-    /// [`Self::dial_has_room`] for a peer that sees `taken` slots taken. It
-    /// never holds for fewer slots than for more, and it holds for a peer
-    /// joined by hand wherever it does for one found on a topic.
+    /// [`Self::dial_has_room`] for a peer that sees `taken` slots taken.
+    /// Where it holds for some number of slots taken, it holds for any
+    /// fewer; and where it holds for a peer found on a topic, it holds for
+    /// one joined by hand.
     fn room_at(&self, occupancy: &Occupancy, taken: usize, explicit: bool) -> bool {
         let max = self.config.max_peers;
         if explicit {
@@ -1862,25 +1863,32 @@ impl SwarmActor {
     }
 
     /// Whether a peer in the dial queue may have room for a dial, judged
-    /// without reading the queue, in time that does not grow with it: from
-    /// the fewest slots any queued peer sees taken, which leaves out the
-    /// promises to that peer, under the rule for peers joined by hand when
-    /// one is queued, and for peers found on topics when none is. It holds
-    /// whenever [`Self::dial_has_room`] holds for a peer the pass may dial.
+    /// without reading the queue, in time that grows with the peers joined
+    /// by hand but not with the peers found: each queued peer joined by hand
+    /// as the pass judges it, and the peers found on topics from the fewest
+    /// slots any of them sees taken, which leaves out the promises to that
+    /// peer. It holds whenever [`Self::dial_has_room`] holds for a peer the
+    /// pass may dial.
     fn queue_may_have_room(&self, occupancy: &Occupancy) -> bool {
         let candidate = |pk: &[u8; 32]| {
             Some(pk) != self.admitting.as_ref()
                 && self.peers.get(pk).is_some_and(|info| info.queued)
         };
+        if self
+            .joined
+            .iter()
+            .any(|pk| candidate(pk) && self.dial_has_room(occupancy, pk, true))
+        {
+            return true;
+        }
         let own = occupancy
             .promised_to
             .iter()
-            .filter(|(pk, _)| candidate(pk))
+            .filter(|(pk, _)| candidate(pk) && !self.joined.contains(*pk))
             .map(|(_, promised)| *promised)
             .max()
             .unwrap_or(0);
-        let explicit = self.joined.iter().any(candidate);
-        self.room_at(occupancy, occupancy.taken - own, explicit)
+        self.room_at(occupancy, occupancy.taken - own, false)
     }
 
     /// Take out of the dial queue the peers not to be dialled, those that
@@ -3586,6 +3594,42 @@ mod tests {
         swarm.join_peer(second);
         assert_eq!(swarm.actor.dialing, HashSet::from([first, second]), "a free slot: dialled");
         assert_eq!(swarm.queued(), found.iter().copied().collect(), "the peers found still wait");
+    }
+
+    /// The dial pass reads the queue while some peer in it has room, each
+    /// judged by its own rule. With eight slots, seven held, a peer joined by
+    /// hand and a peer found on a topic queued, and a staged holepunch from
+    /// one of them holding the last slot: the peer joined by hand has room
+    /// only on the slot of its own holepunch, and the peer found has none
+    /// either way, past its share of half the slots for one peer joined
+    /// (Node's `_withinMaxPeers`).
+    #[tokio::test]
+    async fn the_dial_pass_reads_the_queue_only_while_a_peer_in_it_has_room() {
+        let mut swarm = Actor::start(8, 8).await;
+        let joined = rand::random();
+        swarm.join_peer(joined);
+        let topic = [0x74; 32];
+        swarm.join(topic);
+        let found = rand::random();
+        swarm.find(topic, &[found]);
+        assert_eq!(swarm.queued(), HashSet::from([joined, found]), "no slot: both wait");
+
+        // The slots seven connections and a staged holepunch from `peer`
+        // count, which a unit test cannot stage.
+        let punch_from = |peer: [u8; 32]| Occupancy {
+            taken: 8,
+            promised_to: HashMap::from([(peer, 1)]),
+            joined: 1,
+            unconnected_joined: usize::from(peer != joined),
+        };
+        assert!(
+            !swarm.actor.queue_may_have_room(&punch_from(found)),
+            "the peer found holds the last slot: neither peer has room"
+        );
+        assert!(
+            swarm.actor.queue_may_have_room(&punch_from(joined)),
+            "the peer joined by hand holds the last slot: it has room"
+        );
     }
 
     #[test]

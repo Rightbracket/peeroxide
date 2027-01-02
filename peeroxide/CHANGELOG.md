@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- While no peer in the dial queue can have a `max_peers` slot, the swarm does not sort or read the queue, as Node's hyperswarm stops its dial loop at once; the slots in use are counted from the dials in flight and the peers joined by hand, not from every peer the swarm knows.
+- While no peer in the dial queue can have a `max_peers` slot, the swarm does not sort or read the queue, as Node's hyperswarm stops its dial loop at once; the slots in use are counted from the dials in flight and the peers joined by hand, not from every peer the swarm knows. A queued peer that connects in while no queued peer has a slot stays queued, as in Node's hyperswarm, and so is dialled in turn once that connection ends, instead of only when its topic's next lookup finds it again.
 
 ### Fixed
 
